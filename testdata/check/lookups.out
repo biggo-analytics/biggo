@@ -1,0 +1,209 @@
+error: `recode` takes a value and a map, as in `recode(code, { "M": "male" })`, and can take a value for all that the map does not have
+ --> check/lookups.bgo:6:17
+  |
+6 | t |> derive(y = recode(code)) |> print()
+  |                 ^^^^^^^^^^^^
+
+error: `recode` takes a map, whose keys stand in quotes, as in `{ "M": "male" }`; this is a record
+ --> check/lookups.bgo:7:30
+  |
+7 | t |> derive(y = recode(code, { a: 1 })) |> print()
+  |                              ^^^^^^^^
+
+error: `recode` takes a map after the value, as in `{ "M": "male" }`, found list<string>
+ --> check/lookups.bgo:8:30
+  |
+8 | t |> derive(y = recode(code, ["a"])) |> print()
+  |                              ^^^^^
+
+error: the keys of this map are string, found int
+ --> check/lookups.bgo:9:24
+  |
+9 | t |> derive(y = recode(n, m)) |> print()
+  |                        ^
+
+error: "code" is a string, the same for every row; for the column write `code`, without quotes
+  --> check/lookups.bgo:10:24
+   |
+10 | t |> derive(y = recode("code", m)) |> print()
+   |                        ^^^^^^
+
+error: the values of this map are int, and what stands for all others is string
+  --> check/lookups.bgo:11:33
+   |
+11 | t |> derive(y = recode(code, m, "none")) |> print()
+   |                                 ^^^^^^
+
+error: the values of this map are int, and what stands for all others is float
+  --> check/lookups.bgo:12:33
+   |
+12 | t |> derive(y = recode(code, m, 0.5)) |> print()
+   |                                 ^^^
+
+error: the map cannot depend on a column
+  --> check/lookups.bgo:13:37
+   |
+13 | t |> derive(y = recode(code, { "a": code })) |> print()
+   |                                     ^^^^
+
+error: `recode` does not take named arguments
+  --> check/lookups.bgo:14:33
+   |
+14 | t |> derive(y = recode(code, m, default = 0)) |> print()
+   |                                 ^^^^^^^
+
+error: the values of this map are int, and what stands for all others is string
+  --> check/lookups.bgo:15:22
+   |
+15 | print(recode("a", m, "none"), recode(1, m))
+   |                      ^^^^^^
+
+error: the keys of this map are string, found int
+  --> check/lookups.bgo:15:38
+   |
+15 | print(recode("a", m, "none"), recode(1, m))
+   |                                      ^
+
+error: expected int, found int?
+  --> check/lookups.bgo:16:20
+   |
+16 | let missing: int = recode("b", m)
+   |                    ^^^^^^^^^^^^^^
+
+error: `cut` takes a number and the edges of the ranges, as in `cut(age, [0, 18, 65])`, and can take a list with a label for each range
+  --> check/lookups.bgo:18:17
+   |
+18 | t |> derive(y = cut(n)) |> print()
+   |                 ^^^^^^
+
+error: `cut` expects a number, found string
+  --> check/lookups.bgo:19:21
+   |
+19 | t |> derive(y = cut(code, [1])) |> print()
+   |                     ^^^^
+
+error: the edges of `cut` are a list of numbers, as in `[0, 18, 65]`, found int
+  --> check/lookups.bgo:20:24
+   |
+20 | t |> derive(y = cut(n, 5)) |> print()
+   |                        ^
+
+error: the edges of `cut` are numbers that are never null, as in `[0, 18, 65]`, found string
+  --> check/lookups.bgo:21:24
+   |
+21 | t |> derive(y = cut(n, ["1"])) |> print()
+   |                        ^^^^^
+
+error: `cut` needs at least one edge, as in `[0, 18, 65]`
+  --> check/lookups.bgo:22:24
+   |
+22 | t |> derive(y = cut(n, [])) |> print()
+   |                        ^^
+
+error: the edges of `cut` go up, and 3 does not come before 2
+  --> check/lookups.bgo:23:24
+   |
+23 | t |> derive(y = cut(n, [3, 2])) |> print()
+   |                        ^^^^^^
+
+error: the edges of `cut` go up, and 2 does not come before 2
+  --> check/lookups.bgo:24:24
+   |
+24 | t |> derive(y = cut(n, [2, 2])) |> print()
+   |                        ^^^^^^
+
+error: 2 edges make 2 ranges, the last of which is 2 or more, and there is 1 label
+  --> check/lookups.bgo:25:32
+   |
+25 | t |> derive(y = cut(n, [1, 2], ["a"])) |> print()
+   |                                ^^^^^
+
+error: the labels of `cut` are a list of strings, one for each range, found list<int>
+  --> check/lookups.bgo:26:32
+   |
+26 | t |> derive(y = cut(n, [1, 2], [1, 2])) |> print()
+   |                                ^^^^^^
+
+error: the edges of `cut` cannot depend on a column
+  --> check/lookups.bgo:27:25
+   |
+27 | t |> derive(y = cut(n, [n, 2])) |> print()
+   |                         ^
+
+error: the labels of `cut` cannot depend on a column
+  --> check/lookups.bgo:28:33
+   |
+28 | t |> derive(y = cut(n, [0, 2], [code, "b"])) |> print()
+   |                                 ^^^^
+
+error: the edges of `cut` go up, and 2 does not come before 1
+  --> check/lookups.bgo:29:14
+   |
+29 | print(cut(1, [2, 1]))
+   |              ^^^^^^
+
+error: `json_get` takes 2 arguments
+  --> check/lookups.bgo:31:17
+   |
+31 | t |> derive(y = json_get(code)) |> print()
+   |                 ^^^^^^^^^^^^^^
+
+error: `json_get` expects a string, found int
+  --> check/lookups.bgo:32:26
+   |
+32 | t |> derive(y = json_get(n, "a")) |> print()
+   |                          ^
+
+error: `json_get` expects a string, found int
+  --> check/lookups.bgo:33:32
+   |
+33 | t |> derive(y = json_get(code, 1)) |> print()
+   |                                ^
+
+error: the path of `json_get` cannot depend on a column
+  --> check/lookups.bgo:34:17
+   |
+34 | t |> derive(y = json_get(code, code)) |> print()
+   |                 ^^^^^^^^^^^^^^^^^^^^
+
+error: an empty string is no path into a JSON value; `$` is the whole value, and a path looks like `user.name` or `items[0].price`
+  --> check/lookups.bgo:35:32
+   |
+35 | t |> derive(y = json_get(code, "")) |> print()
+   |                                ^^
+
+error: `a..b` is no path into a JSON value: a name is missing; a path looks like `user.name` or `items[0].price`
+  --> check/lookups.bgo:36:32
+   |
+36 | t |> derive(y = json_get(code, "a..b")) |> print()
+   |                                ^^^^^^
+
+error: `a[b]` is no path into a JSON value: brackets hold the place of an item, counted from 0, or a name in quotes; a path looks like `user.name` or `items[0].price`
+  --> check/lookups.bgo:37:32
+   |
+37 | t |> derive(y = json_get(code, "a[b]")) |> print()
+   |                                ^^^^^^
+
+error: `a[0` is no path into a JSON value: a bracket is not closed; a path looks like `user.name` or `items[0].price`
+  --> check/lookups.bgo:38:36
+   |
+38 | t |> derive(y = try_json_get(code, "a[0")) |> print()
+   |                                    ^^^^^
+
+error: `mode` needs a column to work on, as in `mode(x)`
+  --> check/lookups.bgo:41:14
+   |
+41 | t |> agg(y = mode()) |> print()
+   |              ^^^^^^
+
+error: `mode` takes one column
+  --> check/lookups.bgo:42:14
+   |
+42 | t |> agg(y = mode(n, 2)) |> print()
+   |              ^^^^^^^^^^
+
+error: `mode` works on many rows: it is used in `agg`, or in `window` for a value on each row
+  --> check/lookups.bgo:43:17
+   |
+43 | t |> derive(y = mode(n)) |> print()
+   |                 ^^^^^^^

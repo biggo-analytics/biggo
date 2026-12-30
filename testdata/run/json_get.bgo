@@ -1,0 +1,27 @@
+// Values out of JSON that stands in a column of strings.
+
+let order = "{ \"id\": 7, \"to\": { \"name\": \"Ann \\u0e01\", \"zip\": null }, \"items\": [{ \"sku\": \"a-1\", \"price\": 1.50 }, { \"sku\": \"b-2\" }], \"paid\": true, \"odd.name\": \"x\", \"id\": 8 }"
+print(json_get(order, "id"), json_get(order, "to.name"), json_get(order, "to.zip"), json_get(order, "to.city"))
+print(json_get(order, "items[0].price"), json_get(order, "items[1].price"), json_get(order, "items[5]"))
+print(json_get(order, "items[1]"), json_get(order, "to"), json_get(order, "paid"))
+print(json_get(order, "[\"odd.name\"]"), json_get(order, "$.items[0]['sku']"), json_get("[1, [2, 3]]", "[1][0]"))
+// Nothing stands below a number or a text, and the whole value has a path of its own.
+print(json_get(order, "id.x"), json_get(order, "to[0]"), json_get("\"text\"", "$"), json_get("null", "$"))
+// The text of a number is a number.
+print(to_float(json_get(order, "items[0].price") ?? "0") * 2)
+
+let rows = from_rows([
+  { id: 1, body: "{\"user\": {\"name\": \"Ann\"}, \"n\": 3}" },
+  { id: 2, body: "{\"user\": {\"name\": \"Bob\"}}" },
+  { id: 3, body: null },
+  { id: 4, body: "{\"user\": 5, \"n\": \"4\"}" },
+])
+rows
+|> derive(name = json_get(body, "user.name"), n = to_int(json_get(body, "n") ?? "0"), user = json_get(body, "user"))
+|> drop(body)
+|> print()
+let texts = ["{\"a\": 1}", "", "{\"a\": 1", "a", "{\"a\": 1} x", "{'a': 1}"]
+print(map(texts, fn(text) { try_json_get(text, "a") }))
+let raw = from_rows(map(texts, fn(text) { { text: text } }))
+raw |> derive(a = try_json_get(text, "a")) |> print()
+raw |> derive(a = json_get(text, "a")) |> print()

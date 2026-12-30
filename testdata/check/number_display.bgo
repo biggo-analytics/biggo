@@ -1,0 +1,16 @@
+// Mistakes in how `print` and the reports are told to show numbers.
+
+let t = from_rows([{ n: 1, x: 0.5 }])
+
+print(t, decimals = 16)
+print(t, decimals = -1)
+print(t, decimals = 2.0)
+print(t, digits = 2)
+print(decimals = 2, t)
+print(t, decimals = 2, decimals = 3)
+print(t, rows = -1, decimals = 2)
+print(to_markdown(t, 2))
+print(to_html(t, rows = 2))
+write_markdown(t, "out/t.md", 2)
+write_html(t, "out/t.html", decimals = 99)
+print(to_json(t, decimals = 2))

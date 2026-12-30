@@ -17,11 +17,12 @@ use arrow::datatypes::{
 use arrow::error::ArrowError;
 use biggo_plan::read::Unread;
 use biggo_plan::{
-    BinaryOp, DataType, Expr, ExprKind, Name, Quoted, Scalar, ScalarFn, Zone, scalar, variable_name,
+    BinaryOp, DataType, Expr, ExprKind, Name, Quoted, Scalar, ScalarFn, Zone, scalar, text,
+    variable_name,
 };
 
 use crate::convert::{arrow_type, decimals, scalar_array, scalar_at};
-use crate::{Error, Result, fields};
+use crate::{Error, Result, fields, json_get, lookups};
 
 /// The value of an expression for a batch: one value per row, or a single value that holds
 /// for every row.
@@ -200,6 +201,9 @@ fn evaluate(expr: &Expr, batch: &RecordBatch) -> Result<Col> {
             binary(*op, left, right, batch.num_rows())
         }
         ExprKind::If(cond, then, otherwise) => conditional(batch, cond, then, otherwise),
+        // A map or a list among the arguments has no array.
+        ExprKind::Call(ScalarFn::Recode, args) => lookups::recode(args, expr.ty.dtype, batch),
+        ExprKind::Call(ScalarFn::Cut, args) => lookups::cut(args, batch),
         ExprKind::Call(func, args) => {
             let mut values = Vec::with_capacity(args.len());
             for arg in args {
@@ -650,6 +654,28 @@ fn durations(array: &ArrayRef, unit: i64) -> Result<ArrayRef> {
     Ok(Arc::new(micros))
 }
 
+/// The text of each value for people to read. Numbers with a fraction have as many `decimals`
+/// as are asked for.
+pub(crate) fn shown(array: &ArrayRef, decimals: Option<i64>) -> Result<ArrayRef> {
+    let Some(decimals) = decimals else {
+        return to_strings(array);
+    };
+    let strings: StringArray = match array.data_type() {
+        ArrowType::Float64 => {
+            let values = array.as_primitive::<Float64Type>().iter();
+            let shown = |value| text::format_float(value, decimals, "");
+            values.map(|value| value.map(shown)).collect()
+        }
+        ArrowType::Decimal128(..) => {
+            let values = array.as_primitive::<Decimal128Type>().iter();
+            let shown = |value| text::format_exact(value, scalar::DECIMAL_SCALE, decimals, "");
+            values.map(|value| value.map(shown)).collect()
+        }
+        _ => return to_strings(array),
+    };
+    Ok(Arc::new(strings))
+}
+
 /// The text of each value, as `print` shows it.
 pub fn to_strings(array: &ArrayRef) -> Result<ArrayRef> {
     let strings: StringArray = match array.data_type() {
@@ -852,6 +878,10 @@ fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Res
         ScalarFn::ToFloat | ScalarFn::ToDecimal | ScalarFn::ToDate | ScalarFn::ToDateTime => {
             let zone = zone(args.first())?;
             first.map(|array| convert(array, dtype, zone, false))
+        }
+        ScalarFn::JsonGet | ScalarFn::TryJsonGet => {
+            args.insert(0, first);
+            json_get::call(&args, func == ScalarFn::TryJsonGet)
         }
         ScalarFn::Substring
         | ScalarFn::Replace

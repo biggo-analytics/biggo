@@ -1,0 +1,47 @@
+(let order "{ \"id\": 7, \"to\": { \"name\": \"Ann \\u0e01\", \"zip\": null }, \"items\": [{ \"sku\": \"a-1\", \"price\": 1.50 }, { \"sku\": \"b-2\" }], \"paid\": true, \"odd.name\": \"x\", \"id\": 8 }")
+(call print
+  (call json_get order "id")
+  (call json_get order "to.name")
+  (call json_get order "to.zip")
+  (call json_get order "to.city"))
+(call print
+  (call json_get order "items[0].price")
+  (call json_get order "items[1].price")
+  (call json_get order "items[5]"))
+(call print
+  (call json_get order "items[1]")
+  (call json_get order "to")
+  (call json_get order "paid"))
+(call print
+  (call json_get order "[\"odd.name\"]")
+  (call json_get order "$.items[0]['sku']")
+  (call json_get "[1, [2, 3]]" "[1][0]"))
+(call print
+  (call json_get order "id.x")
+  (call json_get order "to[0]")
+  (call json_get "\"text\"" "$")
+  (call json_get "null" "$"))
+(call print
+  (* (call to_float (?? (call json_get order "items[0].price") "0")) 2))
+(let rows
+  (call from_rows
+    (list
+      (record (id: 1) (body: "{\"user\": {\"name\": \"Ann\"}, \"n\": 3}"))
+      (record (id: 2) (body: "{\"user\": {\"name\": \"Bob\"}}"))
+      (record (id: 3) (body: null))
+      (record (id: 4) (body: "{\"user\": 5, \"n\": \"4\"}")))))
+(|> rows
+  (call derive
+    (name: (call json_get body "user.name"))
+    (n: (call to_int (?? (call json_get body "n") "0")))
+    (user: (call json_get body "user")))
+  (call drop body)
+  (call print))
+(let texts (list "{\"a\": 1}" "" "{\"a\": 1" "a" "{\"a\": 1} x" "{'a': 1}"))
+(call print
+  (call map texts (lambda (text) (block (call try_json_get text "a")))))
+(let raw
+  (call from_rows
+    (call map texts (lambda (text) (block (record (text: text)))))))
+(|> raw (call derive (a: (call try_json_get text "a"))) (call print))
+(|> raw (call derive (a: (call json_get text "a"))) (call print))

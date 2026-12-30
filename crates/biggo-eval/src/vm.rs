@@ -802,7 +802,13 @@ impl<W: Write> Vm<W> {
     }
 
     /// The text that shows a table: its first rows, or in explain mode its plan.
-    fn show_table(&mut self, frame: &Frame, plan: &Arc<Plan>, rows: usize) -> Result<String> {
+    fn show_table(
+        &mut self,
+        frame: &Frame,
+        plan: &Arc<Plan>,
+        rows: usize,
+        decimals: Option<i64>,
+    ) -> Result<String> {
         if let Plan::Group { .. } = &**plan {
             return Ok("<grouped table; call agg(...) on it to get rows>\n".to_string());
         }
@@ -811,9 +817,20 @@ impl<W: Write> Vm<W> {
         }
         self.before_query(frame, plan)?;
         let width = self.screen.and_then(|width| width());
-        match biggo_exec::format_table(plan, rows, width) {
+        match biggo_exec::format_table(plan, rows, decimals, width) {
             Ok(text) => Ok(text),
             Err(err) => self.refuse(frame, err),
+        }
+    }
+
+    /// How many decimals a call wants numbers to be shown with, if it says so.
+    fn decimals(&self, frame: &Frame, wanted: &Value) -> Result<Option<i64>> {
+        match wanted {
+            Value::Int(count) => match biggo_plan::text::decimals(*count) {
+                Ok(count) => Ok(Some(count)),
+                Err(message) => self.fail(frame, message),
+            },
+            _ => Ok(None),
         }
     }
 
@@ -870,9 +887,10 @@ impl<W: Write> Vm<W> {
             },
             Builtin::WriteJson => biggo_exec::json_to(plan, &mut self.out),
             Builtin::WriteMarkdown | Builtin::WriteHtml => {
+                let digits = self.decimals(frame, &args[2])?;
                 let text = match builtin {
-                    Builtin::WriteMarkdown => biggo_exec::to_markdown(plan),
-                    _ => biggo_exec::to_html(plan),
+                    Builtin::WriteMarkdown => biggo_exec::to_markdown(plan, digits),
+                    _ => biggo_exec::to_html(plan, digits),
                 };
                 match text {
                     Ok(text) => {
@@ -927,19 +945,24 @@ impl<W: Write> Vm<W> {
         };
         let path = |index: usize| frame.proto.module.dir.join(&*text(index));
         match builtin {
-            Builtin::Print | Builtin::Echo | Builtin::PrintRows => {
-                // The number of rows to show of a table comes first, when the call has one.
-                let (shown, args) = match (builtin, &args[..]) {
-                    (Builtin::PrintRows, [Value::Int(rows), values @ ..]) => {
-                        match usize::try_from(*rows) {
-                            Ok(rows) => (rows, values),
-                            Err(_) => {
-                                let message = format!("`rows` cannot be negative, found {rows}");
-                                return self.fail(frame, message);
-                            }
-                        }
+            Builtin::Print | Builtin::Echo | Builtin::PrintWith => {
+                // How many rows and how many decimals to show comes first, when the call says it.
+                let (shown, digits, args) = match (builtin, &args[..]) {
+                    (Builtin::PrintWith, [rows, digits, values @ ..]) => {
+                        let rows = match rows {
+                            Value::Int(rows) => match usize::try_from(*rows) {
+                                Ok(rows) => rows,
+                                Err(_) => {
+                                    let message =
+                                        format!("`rows` cannot be negative, found {rows}");
+                                    return self.fail(frame, message);
+                                }
+                            },
+                            _ => PREVIEW_ROWS,
+                        };
+                        (rows, self.decimals(frame, digits)?, values)
                     }
-                    _ => (PREVIEW_ROWS, &args[..]),
+                    _ => (PREVIEW_ROWS, None, &args[..]),
                 };
                 let mut text = String::new();
                 for (index, arg) in args.iter().enumerate() {
@@ -949,7 +972,7 @@ impl<W: Write> Vm<W> {
                             if !text.is_empty() && !text.ends_with('\n') {
                                 text.push('\n');
                             }
-                            text.push_str(&self.show_table(frame, plan, shown)?);
+                            text.push_str(&self.show_table(frame, plan, shown, digits)?);
                         }
                         _ => {
                             if index > 0 && !text.ends_with('\n') {
@@ -957,7 +980,7 @@ impl<W: Write> Vm<W> {
                             }
                             match builtin {
                                 Builtin::Echo => text.push_str(&arg.repr().to_string()),
-                                _ => text.push_str(&arg.to_string()),
+                                _ => text.push_str(&arg.shown(digits).to_string()),
                             }
                         }
                     }
@@ -1023,8 +1046,14 @@ impl<W: Write> Vm<W> {
                         false => biggo_exec::write_json(&plan, &target),
                     },
                     Builtin::WriteExcel => biggo_exec::write_excel(&plan, &target, &text(2)),
-                    Builtin::WriteMarkdown => biggo_exec::write_markdown(&plan, &target),
-                    Builtin::WriteHtml => biggo_exec::write_html(&plan, &target),
+                    Builtin::WriteMarkdown => {
+                        let digits = self.decimals(frame, &args[2])?;
+                        biggo_exec::write_markdown(&plan, &target, digits)
+                    }
+                    Builtin::WriteHtml => {
+                        let digits = self.decimals(frame, &args[2])?;
+                        biggo_exec::write_html(&plan, &target, digits)
+                    }
                     _ => match server {
                         Some(server) => {
                             biggo_exec::write_server(&plan, &server, &text(2), truth(3))
@@ -1097,9 +1126,10 @@ impl<W: Write> Vm<W> {
             Builtin::ToMarkdown | Builtin::ToHtml => {
                 let plan = table(0);
                 self.before_query(frame, &plan)?;
+                let digits = self.decimals(frame, &args[1])?;
                 let text = match builtin {
-                    Builtin::ToMarkdown => biggo_exec::to_markdown(&plan),
-                    _ => biggo_exec::to_html(&plan),
+                    Builtin::ToMarkdown => biggo_exec::to_markdown(&plan, digits),
+                    _ => biggo_exec::to_html(&plan, digits),
                 };
                 match text {
                     Ok(text) => Ok(Value::Str(text.into())),

@@ -1,0 +1,20 @@
+// `decimals` says how many digits numbers with a fraction are shown with. Their values stay.
+
+let t = from_rows([
+  { name: "a", share: 0.123456, price: 12.5d, n: 3 },
+  { name: "b", share: 1234.5, price: 0.005d, n: 4 },
+  { name: "c", share: -0.001, price: null, n: 5 },
+  { name: "d", share: 0.0 / 0.0, price: 100d, n: 6 },
+])
+print(t, decimals = 2)
+print(t, decimals = 0, rows = 2)
+print(t, rows = 1)
+print(1.0 / 3.0, 2.005d, [1.5, 2.25], { a: 1.0, b: "x" }, { "k": 0.5d }, 7, "x", @2026-01-01, decimals = 1)
+print(describe(t |> select(share)), decimals = 3)
+print(to_markdown(t, decimals = 1))
+print(to_html(t |> take(1), decimals = 1))
+write_markdown(t |> take(1), "-", decimals = 3)
+write_html(t |> take(1) |> select(share), "out/number_display.html", decimals = 1)
+print(contains(read_text("out/number_display.html"), "<td class=\"n\">0.1</td>"))
+let places = 16
+print(0.5, decimals = places)

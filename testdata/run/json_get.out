@@ -1,0 +1,32 @@
+8 Ann ก null null
+1.50 null null
+{ "sku": "b-2" } { "name": "Ann \u0e01", "zip": null } true
+x a-1 2
+null null text null
+3.0
++----+------+---+-----------------+
+| id | name | n | user            |
++----+------+---+-----------------+
+|  1 | Ann  | 3 | {"name": "Ann"} |
+|  2 | Bob  | 0 | {"name": "Bob"} |
+|  3 | null | 0 | null            |
+|  4 | null | 4 | 5               |
++----+------+---+-----------------+
+["1", null, null, null, null, null]
++------------+------+
+| text       | a    |
++------------+------+
+| {"a": 1}   | 1    |
+|            | null |
+| {"a": 1    | null |
+| a          | null |
+| {"a": 1} x | null |
+| {'a': 1}   | null |
++------------+------+
+error: an empty string is not JSON
+  --> run/json_get.bgo:27:19
+   |
+27 | raw |> derive(a = json_get(text, "a")) |> print()
+   |                   ^^^^^^^^^^^^^^^^^^^
+   = in the row with text = ""
+   = `try_json_get` gives null instead

@@ -196,7 +196,17 @@ fn written(negative: bool, whole: &str, fraction: &str, separator: &str) -> Stri
 }
 
 /// The most digits after the point that a formatted number can have.
-pub const MAX_DECIMALS: i64 = 15;
+const MAX_DECIMALS: i64 = 15;
+
+/// The number of digits that a program wants after the point, or what is wrong with it.
+pub fn decimals(count: i64) -> Result<i64, String> {
+    match (0..=MAX_DECIMALS).contains(&count) {
+        true => Ok(count),
+        false => Err(format!(
+            "the number of decimals is from 0 to {MAX_DECIMALS}, not {count}"
+        )),
+    }
+}
 
 /// A float with `decimals` digits after the point, rounded as `round` rounds, and with
 /// `separator` between the thousands.

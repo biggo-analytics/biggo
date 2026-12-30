@@ -218,9 +218,15 @@ fn thousands(number: usize) -> String {
     text
 }
 
-/// Runs `plan` and draws its first `most` rows as a text table. With the width of a
-/// terminal, it is made to fit there, and larger ones say how many rows they have.
-pub fn format_table(plan: &Arc<Plan>, most: usize, screen: Option<usize>) -> Result<String> {
+/// Runs `plan` and draws its first `most` rows as a text table, in which numbers with a
+/// fraction have as many `decimals` as are asked for. With the width of a terminal, it is made
+/// to fit there, and larger ones say how many rows they have.
+pub fn format_table(
+    plan: &Arc<Plan>,
+    most: usize,
+    decimals: Option<i64>,
+    screen: Option<usize>,
+) -> Result<String> {
     let batches = collect(&Arc::new(Plan::Limit {
         input: plan.clone(),
         skip: 0,
@@ -233,7 +239,7 @@ pub fn format_table(plan: &Arc<Plan>, most: usize, screen: Option<usize>) -> Res
         let mut cells = Vec::with_capacity(rows);
         for batch in &batches {
             let count = batch.num_rows().min(rows - cells.len());
-            let texts = expr::to_strings(&batch.column(index).slice(0, count))?;
+            let texts = expr::shown(&batch.column(index).slice(0, count), decimals)?;
             let texts = texts.as_string::<i32>().iter();
             cells.extend(texts.map(|text| visible(text.unwrap_or("null")).into_owned()));
         }
@@ -306,7 +312,7 @@ mod tests {
             ("n", Int, &counts),
         ]);
         assert_eq!(
-            format_table(&plan, 5, None).unwrap(),
+            format_table(&plan, 5, None, None).unwrap(),
             "\
 +---------+-----------+------+
 |   share | name      |    n |
@@ -317,6 +323,15 @@ mod tests {
 +---------+-----------+------+
 "
         );
+        let shown = format_table(&plan, 5, Some(1), None).unwrap();
+        assert!(
+            shown.contains("|    0.3 | ที่นี่        |    5 |\n|   null |"),
+            "{shown}"
+        );
+        assert!(shown.contains("| 1234.5 |"), "{shown}");
+        let whole = format_table(&plan, 5, Some(0), None).unwrap();
+        assert!(whole.contains("|     0 | ที่นี่ "), "{whole}");
+        assert!(whole.contains("|  1235 | "), "{whole}");
     }
 
     #[test]
@@ -333,11 +348,11 @@ mod tests {
             ("price", Int, &numbers),
             ("remark", Str, &long),
         ]);
-        let wide = format_table(&plan, 5, None).unwrap();
+        let wide = format_table(&plan, 5, None, None).unwrap();
         assert!(wide.contains("for quite some time"));
-        assert_eq!(format_table(&plan, 5, Some(200)).unwrap(), wide);
+        assert_eq!(format_table(&plan, 5, None, Some(200)).unwrap(), wide);
         assert_eq!(
-            format_table(&plan, 5, Some(60)).unwrap(),
+            format_table(&plan, 5, None, Some(60)).unwrap(),
             "\
 +---------+-------------------+---------+------------------+
 |      id | note              |   price | remark           |
@@ -348,7 +363,7 @@ mod tests {
 "
         );
         assert_eq!(
-            format_table(&plan, 5, Some(40)).unwrap(),
+            format_table(&plan, 5, None, Some(40)).unwrap(),
             "\
 +---------+---+------------------------+
 |      id | … | remark                 |
@@ -360,7 +375,7 @@ mod tests {
 "
         );
         // However narrow the terminal is, the first column is there.
-        let narrow = format_table(&plan, 5, Some(5)).unwrap();
+        let narrow = format_table(&plan, 5, None, Some(5)).unwrap();
         assert!(
             narrow.starts_with("+---------+---+\n|      id | … |"),
             "{narrow}"
@@ -373,7 +388,7 @@ mod tests {
         let many: Vec<Scalar> = (0..1200).map(Scalar::Int).collect();
         let plan = table(&[("n", DataType::Int, &many)]);
         let last = |plan: &Arc<Plan>, most, screen| {
-            let text = format_table(plan, most, screen).unwrap();
+            let text = format_table(plan, most, None, screen).unwrap();
             text.lines().last().unwrap().to_string()
         };
         assert_eq!(last(&plan, 50, None), "... 50 of 1,200 rows are shown");

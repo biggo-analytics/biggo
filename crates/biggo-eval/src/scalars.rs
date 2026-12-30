@@ -6,7 +6,7 @@
 
 use biggo_plan::{Date, ScalarFn, scalar, text as strings};
 
-use crate::value::{Decimal, Value};
+use crate::value::{Decimal, Key, Value};
 
 const MICROS: [(ScalarFn, i64); 4] = [
     (ScalarFn::Days, 86_400_000_000),
@@ -14,6 +14,23 @@ const MICROS: [(ScalarFn, i64); 4] = [
     (ScalarFn::Minutes, 60_000_000),
     (ScalarFn::Seconds, 1_000_000),
 ];
+
+/// `recode(value, mapping)`, and with what stands for a value that the map does not have.
+fn recode(args: &[Value]) -> Option<Value> {
+    let (value, mapping, default) = match args {
+        [value, mapping] => (value, mapping, &Value::Null),
+        [value, mapping, default] => (value, mapping, default),
+        _ => return None,
+    };
+    let Value::Map(map) = mapping else {
+        return None;
+    };
+    if matches!(value, Value::Null) {
+        return Some(Value::Null);
+    }
+    let found = map.get(&Key::from_value(value)?);
+    Some(found.unwrap_or(default).clone())
+}
 
 /// Applies `func` to `args` if it is a case computed here: `None` sends the call to the
 /// engine. An error is the message to stop the program with.
@@ -26,6 +43,10 @@ pub fn call(func: ScalarFn, args: &[Value]) -> Option<Result<Value, String>> {
     // out; the engine works those out.
     if matches!(func, NullIf | Concat) {
         return None;
+    }
+    // A default that is null does not make the value of a key null.
+    if func == Recode {
+        return recode(args).map(Ok);
     }
     // Every other function gives null for a null argument.
     if args.iter().any(|arg| matches!(arg, Value::Null)) {

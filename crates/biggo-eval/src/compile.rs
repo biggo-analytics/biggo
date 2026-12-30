@@ -309,9 +309,13 @@ impl Compiler {
             }
             ExprKind::Scalar(func, args) => {
                 let count = self.exprs(args);
+                // The type of a map or a list is that of the values in it.
                 let types = args.iter().map(|arg| {
-                    arg.ty
-                        .to_col()
+                    let ty = match arg.ty.split_null().0 {
+                        Type::Map(_, item) | Type::List(item) => item,
+                        _ => &arg.ty,
+                    };
+                    ty.to_col()
                         .expect("the checker only passes column types to scalar functions")
                 });
                 self.proto.scalars.push(ScalarSite {

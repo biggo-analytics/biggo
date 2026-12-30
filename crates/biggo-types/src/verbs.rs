@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use biggo_plan::{
-    self as plan, AggCall, AggFn, ColType, CsvOptions, DataType, Extra, Field, Format, Origin,
-    ReadOptions, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, Zone, dates,
-    source, text,
+    self as plan, AggCall, AggFn, ColType, CsvOptions, DataType, Extra, Field, Format, JsonPath,
+    Origin, Reach, ReadOptions, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn,
+    Zone, dates, source, text,
 };
 use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp, Date, ExprId};
@@ -152,7 +152,7 @@ pub(crate) fn is_builtin_name(name: &str) -> bool {
 
 /// A column expression while it is being lowered: either it reads no column, and the program
 /// can compute it ahead of the query, or it is an expression over columns.
-enum Lowered {
+pub(crate) enum Lowered {
     Free(Expr),
     Col(plan::Expr),
 }
@@ -217,7 +217,7 @@ pub(crate) fn pass_through(field: &Field) -> (Arc<str>, plan::Expr) {
     )
 }
 
-/// An argument that a call which reads or writes a file takes by name.
+/// An argument that a call takes by name, as those do that read or write a file.
 #[derive(Clone, Copy)]
 struct FileOption {
     name: &'static str,
@@ -262,6 +262,16 @@ const APPEND: FileOption = FileOption {
     name: "append",
     what: "`append`",
     ty: || Type::Bool,
+};
+const ROWS: FileOption = FileOption {
+    name: "rows",
+    what: "`rows`",
+    ty: || Type::Int,
+};
+const DECIMALS: FileOption = FileOption {
+    name: "decimals",
+    what: "the number of decimals",
+    ty: || Type::Int,
 };
 const NULLS: FileOption = FileOption {
     name: "nulls",
@@ -328,6 +338,7 @@ fn all_options(takes: &[FileOption], given: Given, span: Span) -> Vec<Expr> {
             "encoding" => ExprKind::Str("utf-8".into()),
             "sheet" => ExprKind::Str("Sheet1".into()),
             "append" => ExprKind::Bool(false),
+            "rows" | "decimals" => ExprKind::Null,
             name => unreachable!("`{name}` is an option of functions that read"),
         };
         Expr::new(kind, (option.ty)(), span)
@@ -442,7 +453,7 @@ fn agg_type(
             }
             ColType::new(arg.dtype, maybe_empty)
         }
-        AggFn::First | AggFn::Last => ColType::new(arg.dtype, maybe_empty),
+        AggFn::First | AggFn::Last | AggFn::Mode => ColType::new(arg.dtype, maybe_empty),
         AggFn::Corr
         | AggFn::Cov
         | AggFn::Slope
@@ -763,6 +774,8 @@ impl Cx<'_> {
         }
     }
 
+    /// Checks an expression and lowers it. Values it takes from the program are appended to
+    /// `params`.
     pub(crate) fn plan_expr(&mut self, expr: Expr, params: &mut Vec<Expr>) -> Option<plan::Expr> {
         let lowered = self.lower(expr, params)?;
         self.finish(lowered, params)
@@ -941,6 +954,17 @@ impl Cx<'_> {
                 Box::new(|next| ExprKind::If(next(), next(), Some(next()))),
                 Box::new(|next| plan::ExprKind::If(next(), next(), next())),
             ),
+            ExprKind::Scalar(func @ (ScalarFn::Recode | ScalarFn::Cut), args) => {
+                return self.lower_lookup(func, args, ty, span, params);
+            }
+            // What a map has for a column is what `recode` gives for it.
+            ExprKind::Index(mapping, key)
+                if matches!(mapping.ty.split_null().0, Type::Map(..))
+                    && key.find_column_use().is_some() =>
+            {
+                let args = vec![*key, *mapping];
+                return self.lower_lookup(ScalarFn::Recode, args, ty, span, params);
+            }
             ExprKind::Scalar(func, args) => {
                 return match self.lower_all(args, turns, params)? {
                     Ok(args) => {
@@ -954,6 +978,7 @@ impl Cx<'_> {
                             ScalarFn::Hash => &[(1, "the seed")],
                             ScalarFn::ParseNumber => &[(1, "the decimal mark")],
                             ScalarFn::Like | ScalarFn::RegexCount => &[(1, "the pattern")],
+                            ScalarFn::JsonGet | ScalarFn::TryJsonGet => &[(1, "the path")],
                             ScalarFn::FormatPercent => &[(1, "the number of decimals")],
                             ScalarFn::FormatNumber => {
                                 &[(1, "the number of decimals"), (2, "the separator")]
@@ -1103,15 +1128,19 @@ impl Cx<'_> {
                 extract.aggs.push((name.clone(), call));
                 ExprKind::Column(name)
             }
-            ExprKind::Window(func, arg, offset) => {
+            ExprKind::Window(func, arg, reach) => {
                 let arg = match arg {
                     Some(arg) => Some(self.plan_expr(*arg, extract.params)?),
                     None => None,
                 };
+                let reach = match reach {
+                    Reach::Rows(rows) => Reach::Rows(rows),
+                    Reach::Time(time) => Reach::Time(self.plan_expr(*time, extract.params)?),
+                };
                 let call = WindowCall {
                     func,
                     arg,
-                    offset,
+                    reach,
                     ty: self.col_type(&ty, span)?,
                     origin: Origin::at(span),
                 };
@@ -1141,6 +1170,7 @@ impl Cx<'_> {
                 }
                 ExprKind::Scalar(func, extracted)
             }
+            ExprKind::Index(mapping, key) => ExprKind::Index(mapping, recur(self, key)?),
             ExprKind::Block(stmts, Some(value)) if stmts.is_empty() => {
                 return self.extract(*value, extract);
             }
@@ -1163,47 +1193,27 @@ impl Cx<'_> {
     }
 
     fn print(&mut self, call: &Call) -> Expr {
-        // `rows = n`, after the values, is how many rows of a table are shown.
-        let (values, rows) = match call.args.split_last() {
-            Some((last, values))
-                if last
-                    .name
-                    .is_some_and(|name| &*self.text(name.name) == "rows") =>
-            {
-                (values, Some(last.value))
-            }
-            _ => (call.args, None),
+        let values = call.args.iter().take_while(|arg| arg.name.is_none());
+        let values: Vec<Expr> = values.map(|arg| self.plain(arg.value)).collect();
+        // How the values are shown is said by name, after them.
+        let takes = &[ROWS, DECIMALS];
+        let Some((_, given)) = self.file_args(call, takes, true) else {
+            return Expr::error(call.span);
         };
-        let ok = match values.iter().find_map(|arg| arg.name) {
-            Some(name) => {
-                let message = "the only named argument of `print` is `rows`, the number of rows \
-                               to show of a table, and it comes last";
-                self.error(name.span, message);
-                false
-            }
-            None => true,
-        };
-        let mut args: Vec<Expr> = values.iter().map(|arg| self.plain(arg.value)).collect();
-        let rows = rows.map(|rows| self.scalar_arg(rows, Type::Int, "`rows`"));
-        if !ok || args.iter().any(|arg| arg.ty.is_error()) || matches!(rows, Some(None)) {
+        if values.iter().any(|arg| arg.ty.is_error()) {
             return Expr::error(call.span);
         }
-        if let Some(grouped) = args.iter().find(|arg| matches!(arg.ty, Type::Grouped(_))) {
+        if let Some(grouped) = values.iter().find(|arg| matches!(arg.ty, Type::Grouped(_))) {
             return self.error(
                 grouped.span,
                 "a grouped table has no rows to print; call `agg` first",
             );
         }
-        let builtin = match rows.flatten() {
-            Some(rows) if written_int(&rows).is_some_and(|rows| rows < 0) => {
-                return self.error(rows.span, "`rows` cannot be negative");
-            }
-            Some(rows) => {
-                args.insert(0, rows);
-                Builtin::PrintRows
-            }
-            None => Builtin::Print,
+        let (builtin, mut args) = match given.is_empty() {
+            true => (Builtin::Print, Vec::new()),
+            false => (Builtin::PrintWith, all_options(takes, given, call.span)),
         };
+        args.extend(values);
         Expr::new(ExprKind::Builtin(builtin, args), Type::Unit, call.span)
     }
 
@@ -1338,6 +1348,7 @@ impl Cx<'_> {
             Builtin::WriteCsv => &[DELIMITER, ENCODING, APPEND],
             Builtin::WriteJson | Builtin::WriteSqlite => &[APPEND],
             Builtin::WriteExcel => &[SHEET],
+            Builtin::WriteMarkdown | Builtin::WriteHtml => &[DECIMALS],
             _ => &[],
         };
         let Some((positional, given)) = self.file_args(call, takes, true) else {
@@ -1485,9 +1496,15 @@ impl Cx<'_> {
                     form.and_then(|form| form.reads(option.name == "datetime_format"))
                 }
                 (ExprKind::Str(what), "on_error") => ReadOptions::lenient(what).map(drop),
-                (_, "skip") if written_int(&value).is_some_and(|lines| lines < 0) => {
-                    Err("`skip` cannot be negative".to_string())
+                (_, name @ ("skip" | "rows"))
+                    if written_int(&value).is_some_and(|count| count < 0) =>
+                {
+                    Err(format!("`{name}` cannot be negative"))
                 }
+                (_, "decimals") => match written_int(&value) {
+                    Some(count) => text::decimals(count).map(drop),
+                    None => Ok(()),
+                },
                 (ExprKind::Str(_), "file_name") => Ok(()),
                 (_, "file_name") => Err("the column that takes the file name must be written \
                                          out, as in `file_name = \"source\"`"
@@ -1532,8 +1549,22 @@ impl Cx<'_> {
         let Some((table, schema)) = self.table_arg(call, 0) else {
             return Expr::error(call.span);
         };
-        if call.args.len() != 1 {
-            let message = format!("`{}` takes only a table", call.name);
+        let takes: &[FileOption] = match builtin {
+            Builtin::ToMarkdown | Builtin::ToHtml => &[DECIMALS],
+            _ => &[],
+        };
+        let Some((positional, given)) = self.file_args(call, takes, true) else {
+            return Expr::error(call.span);
+        };
+        if positional.len() != 1 {
+            let message = match takes.is_empty() {
+                true => format!("`{}` takes only a table", call.name),
+                false => format!(
+                    "`{}` takes a table, and can take {} by name",
+                    call.name,
+                    option_names(takes)
+                ),
+            };
             return self.error(call.span, message);
         }
         let ty = match builtin {
@@ -1543,7 +1574,9 @@ impl Cx<'_> {
             Builtin::ToMarkdown | Builtin::ToHtml => Type::Str,
             _ => Type::Unit,
         };
-        Expr::new(ExprKind::Builtin(builtin, vec![table]), ty, call.span)
+        let mut args = vec![table];
+        args.extend(all_options(takes, given, call.span));
+        Expr::new(ExprKind::Builtin(builtin, args), ty, call.span)
     }
 
     /// `histogram(t, column)` or `histogram(t, column, bins)`: how the values of a numeric
@@ -2811,7 +2844,8 @@ impl Cx<'_> {
             }
             // A partition always has at least one row.
             _ => {
-                let kind = ExprKind::Window(WindowFn::Agg(func), arg.map(Box::new), 1);
+                let arg = arg.map(Box::new);
+                let kind = ExprKind::Window(WindowFn::Agg(func), arg, Reach::Rows(1));
                 (kind, agg_type(func, ty, None, true))
             }
         };
@@ -2929,10 +2963,26 @@ impl Cx<'_> {
 
     /// Checks a call to a window function inside `window`.
     fn window_call(&mut self, func: WindowFn, call: &Call) -> Expr {
-        if !self.all_positional(call, call.args) {
+        let name = call.name;
+        // The functions of a moving window can take a length of time instead of a number of rows.
+        let over = call.args.last().filter(|arg| {
+            let name = arg.name.map(|name| self.text(name.name));
+            func.moves() && name.is_some_and(|name| &*name == "over")
+        });
+        let args = &call.args[..call.args.len() - usize::from(over.is_some())];
+        if func.moves()
+            && let Some(other) = args.iter().find_map(|arg| arg.name)
+        {
+            let message = format!(
+                "`{name}` has no argument `{}`; the one it takes by name is `over`, the length of \
+                 time that it looks back",
+                self.text(other.name)
+            );
+            return self.error(other.span, message);
+        }
+        if !self.all_positional(call, args) {
             return Expr::error(call.span);
         }
-        let name = call.name;
         if matches!(func, WindowFn::Agg(agg) if agg.extra() != Extra::Nothing) {
             let message = format!("`{name}` works in `agg`, not in `window`");
             return self.error(call.span, message);
@@ -2944,7 +2994,7 @@ impl Cx<'_> {
             .schema
             .clone();
         use WindowFn::*;
-        let (value, rows) = match (func, call.args) {
+        let (value, rows) = match (func, args) {
             (RowNumber | Rank | DenseRank | PercentRank | CumCount | Agg(AggFn::Count), []) => {
                 (None, None)
             }
@@ -2961,20 +3011,23 @@ impl Cx<'_> {
                 | FillForward | FillBackward | Agg(_),
                 [value],
             ) => (Some(value), None),
-            (
-                Lag | Lead | MovingAvg | MovingSum | MovingMin | MovingMax | Diff | PctChange,
-                [value, rows],
-            ) => (Some(value), Some(rows)),
-            (MovingAvg | MovingSum | MovingMin | MovingMax, _) => {
-                let message = format!("`{name}` takes a column and a number of rows");
+            (Lag | Lead | Diff | PctChange, [value, rows]) => (Some(value), Some(rows)),
+            (MovingCount, []) if over.is_some() => (None, None),
+            (_, [value]) if func.moves() && over.is_some() => (Some(value), None),
+            (_, [value, rows]) if func.moves() && over.is_none() => (Some(value), Some(rows)),
+            _ if func.moves() => {
+                let message = format!(
+                    "`{name}` takes a column, and either a number of rows, as in `{name}(x, 7)`, \
+                     or a length of time, as in `{name}(x, over = days(7))`"
+                );
                 return self.error(call.span, message);
             }
             _ => return self.error(call.span, format!("`{name}` takes one column")),
         };
-        let offset = match rows {
-            None => 1,
+        let reach = match rows {
+            None => Reach::Rows(1),
             Some(rows) => match self.ast.expr(rows.value) {
-                ast::Expr::Int(rows) if *rows >= 1 => *rows as usize,
+                ast::Expr::Int(rows) if *rows >= 1 => Reach::Rows(*rows as usize),
                 _ => {
                     let span = self.ast.span(rows.value);
                     let what = if func == Ntile { "groups" } else { "rows" };
@@ -2984,6 +3037,26 @@ impl Cx<'_> {
                     return self.error(span, message);
                 }
             },
+        };
+        let reach = match over {
+            None => reach,
+            Some(over) => {
+                let Some(time) = self.checked_in(&schema, Mode::Row, over.value) else {
+                    return Expr::error(call.span);
+                };
+                if let Some(column) = time.find_column_use() {
+                    let message = format!("`over` of `{name}` cannot depend on a column");
+                    return self.error(column.span, message);
+                }
+                if time.ty != Type::Duration {
+                    let message = format!(
+                        "`over` is a length of time, such as `days(7)`, found {}",
+                        time.ty
+                    );
+                    return self.error(time.span, message);
+                }
+                Reach::Time(Box::new(time))
+            }
         };
         let arg = match value {
             Some(value) => match self.checked_in(&schema, Mode::Row, value.value) {
@@ -3001,7 +3074,7 @@ impl Cx<'_> {
         };
         let numeric = arg_ty.is_some_and(is_number);
         let ty = match (func, arg_ty) {
-            (RowNumber | Rank | DenseRank | Ntile | CumCount, _) => {
+            (RowNumber | Rank | DenseRank | Ntile | CumCount | MovingCount, _) => {
                 Ok(ColType::required(DataType::Int))
             }
             (PercentRank, _) => Ok(ColType::required(DataType::Float)),
@@ -3018,6 +3091,8 @@ impl Cx<'_> {
             (MovingAvg | CumMean, Some(arg)) if numeric => {
                 Ok(ColType::new(DataType::Float, arg.nullable))
             }
+            // The first row of a partition has nothing to differ from.
+            (MovingStddev, Some(_)) if numeric => Ok(ColType::nullable(DataType::Float)),
             // The first rows of a partition have no earlier row to compare with.
             (Diff, Some(arg)) if numeric => Ok(ColType::nullable(arg.dtype)),
             // The time from one moment to the next, as subtracting them gives.
@@ -3029,16 +3104,17 @@ impl Cx<'_> {
                 }),
             ) => Ok(ColType::nullable(DataType::Duration)),
             (PctChange, Some(_)) if numeric => Ok(ColType::nullable(DataType::Float)),
-            (CumSum | MovingAvg | MovingSum | CumMean | Diff | PctChange, Some(arg)) => {
-                Err(format!("`{name}` needs numbers, found {arg}"))
-            }
+            (
+                CumSum | MovingAvg | MovingSum | MovingStddev | CumMean | Diff | PctChange,
+                Some(arg),
+            ) => Err(format!("`{name}` needs numbers, found {arg}")),
             // A partition always has at least one row.
             (Agg(agg), arg) => agg_type(agg, arg, None, true),
             _ => Err(format!("`{name}` needs a column")),
         };
         match ty {
             Ok(ty) => {
-                let kind = ExprKind::Window(func, arg.map(Box::new), offset);
+                let kind = ExprKind::Window(func, arg.map(Box::new), reach);
                 Expr::new(kind, Type::from_col(ty), call.span)
             }
             Err(message) => self.error(call.span, message),
@@ -3132,6 +3208,13 @@ impl Cx<'_> {
         if windows.is_empty() {
             let message = "`window` needs at least one window function, as in `n = row_number()`";
             return self.error(call.span, message);
+        }
+        for (_, func) in &windows {
+            if matches!(func.reach, Reach::Time(_))
+                && let Err(message) = in_time(&order)
+            {
+                return self.error(func.origin.span.unwrap_or(call.span), message);
+            }
         }
 
         let mut fields = schema.fields.clone();
@@ -3349,6 +3432,8 @@ impl Cx<'_> {
                 return Expr::new(ExprKind::Scalar(func, args), Type::Str, call.span);
             }
             ScalarFn::NullIf => return self.null_if(call, args),
+            ScalarFn::Recode => return self.recode(call, args),
+            ScalarFn::Cut => return self.cut(call, args),
             _ => {}
         }
         let wants: &[Want] = match func {
@@ -3399,7 +3484,11 @@ impl Cx<'_> {
             ScalarFn::Trunc => &[Want::Fraction],
             ScalarFn::ParseNumber if named.is_some() => &[Want::Str, Want::Str],
             ScalarFn::ParseNumber => &[Want::Str],
-            ScalarFn::Greatest | ScalarFn::Least | ScalarFn::NullIf => {
+            ScalarFn::Greatest
+            | ScalarFn::Least
+            | ScalarFn::NullIf
+            | ScalarFn::Recode
+            | ScalarFn::Cut => {
                 unreachable!("checked above")
             }
             ScalarFn::Weekday
@@ -3486,7 +3575,9 @@ impl Cx<'_> {
                 &[Want::Str, Want::Int, Want::Str]
             }
             ScalarFn::PadLeft | ScalarFn::PadRight => &[Want::Str, Want::Int],
-            ScalarFn::IndexOf | ScalarFn::RegexMatch => &[Want::Str, Want::Str],
+            ScalarFn::IndexOf | ScalarFn::RegexMatch | ScalarFn::JsonGet | ScalarFn::TryJsonGet => {
+                &[Want::Str, Want::Str]
+            }
             ScalarFn::RegexExtract if args.len() == 3 => &[Want::Str, Want::Str, Want::Count],
             ScalarFn::RegexExtract => &[Want::Str, Want::Str],
         };
@@ -3661,16 +3752,18 @@ impl Cx<'_> {
         {
             return self.error(args[1].span, message);
         }
+        if matches!(func, ScalarFn::JsonGet | ScalarFn::TryJsonGet)
+            && let ExprKind::Str(path) = &args[1].kind
+            && let Err(message) = JsonPath::new(path)
+        {
+            return self.error(args[1].span, message);
+        }
         let formats = matches!(func, ScalarFn::FormatNumber | ScalarFn::FormatPercent);
         if formats
             && let Some(decimals) = args.get(1)
             && let Some(count) = written_int(decimals)
-            && !(0..=text::MAX_DECIMALS).contains(&count)
+            && let Err(message) = text::decimals(count)
         {
-            let message = format!(
-                "the number of decimals is from 0 to {}, not {count}",
-                text::MAX_DECIMALS
-            );
             return self.error(decimals.span, message);
         }
         if regex && let ExprKind::Str(pattern) = &args[1].kind {
@@ -3765,7 +3858,9 @@ impl Cx<'_> {
             | ScalarFn::FormatNumber
             | ScalarFn::FormatPercent
             | ScalarFn::Sha256
-            | ScalarFn::Md5 => Str,
+            | ScalarFn::Md5
+            | ScalarFn::JsonGet
+            | ScalarFn::TryJsonGet => Str,
             ScalarFn::Length
             | ScalarFn::IndexOf
             | ScalarFn::Year
@@ -3809,7 +3904,11 @@ impl Cx<'_> {
             | ScalarFn::TimeBucket
             | ScalarFn::FromUnix => DateTime,
             ScalarFn::ToDecimal | ScalarFn::TryToDecimal => Decimal,
-            ScalarFn::Greatest | ScalarFn::Least | ScalarFn::NullIf => {
+            ScalarFn::Greatest
+            | ScalarFn::Least
+            | ScalarFn::NullIf
+            | ScalarFn::Recode
+            | ScalarFn::Cut => {
                 unreachable!("checked above")
             }
             ScalarFn::Days | ScalarFn::Hours | ScalarFn::Minutes | ScalarFn::Seconds => Duration,
@@ -3830,6 +3929,8 @@ impl Cx<'_> {
                 | ScalarFn::ParseNumber
                 | ScalarFn::TryParseDate
                 | ScalarFn::TryParseDateTime
+                | ScalarFn::JsonGet
+                | ScalarFn::TryJsonGet
         );
         let nullable = (nullable || partial) && func != ScalarFn::IsNull;
         let ty = Type::from_col(ColType::new(dtype, nullable));
@@ -3943,6 +4044,31 @@ fn calls_window(expr: &Expr) -> bool {
     let mut found = matches!(expr.kind, ExprKind::Window(..));
     expr.for_each_child(&mut |child| found |= calls_window(child));
     found
+}
+
+/// Whether the rows of a window are in an order of time, by which `over` can go. An error says
+/// what is missing.
+fn in_time(order: &[SortKey]) -> Result<(), String> {
+    let Some(key) = order.first() else {
+        return Err(
+            "`over` goes by the time of the rows, and `window` has no `order`, as in \
+                    `order = day`"
+                .into(),
+        );
+    };
+    let (key, ty) = (&key.expr, key.expr.ty);
+    match ty.dtype {
+        DataType::Date | DataType::DateTime if !ty.nullable => Ok(()),
+        DataType::Date | DataType::DateTime => Err(format!(
+            "`over` goes by the time of the rows, and `{key}`, the first of `order`, can be null; \
+             leave out the rows without a time first, as with `drop_nulls`"
+        )),
+        _ => Err(format!(
+            "`over` goes by the time of the rows, and `{key}`, the first of `order`, is {} and \
+             not a date or a datetime",
+            ty.dtype.with_article()
+        )),
+    }
 }
 
 fn is_number(ty: ColType) -> bool {

@@ -110,12 +110,7 @@ fn written(func: ScalarFn, args: &[Col], rows: usize) -> Result<Col> {
     let (Some(decimals), Some(separator)) = (decimals, separator) else {
         return Ok(result(single, new_null_array(&ArrowType::Utf8, rows)));
     };
-    if !(0..=text::MAX_DECIMALS).contains(&decimals) {
-        return Err(Error::new(format!(
-            "the number of decimals is from 0 to {}, not {decimals}",
-            text::MAX_DECIMALS
-        )));
-    }
+    let decimals = text::decimals(decimals).map_err(Error::new)?;
     let percent = func == ScalarFn::FormatPercent;
     let end = |mut text: String| {
         if percent {

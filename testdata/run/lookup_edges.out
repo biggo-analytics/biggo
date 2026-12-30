@@ -1,0 +1,9 @@
++---+-------+
+| n | range |
++---+-------+
+error: the edges of `cut` go up, and 10 does not come before 5
+ --> run/lookup_edges.bgo:6:51
+  |
+6 | from_rows([{ n: 1 }, { n: 7 }]) |> derive(range = cut(n, edges)) |> print()
+  |                                                   ^^^^^^^^^^^^^
+  = in the row with n = 1

@@ -1,0 +1,34 @@
+(let t
+  (call from_rows
+    (list
+      (record (name: "a") (share: 0.123456) (price: 12.5d) (n: 3))
+      (record (name: "b") (share: 1234.5) (price: 0.005d) (n: 4))
+      (record (name: "c") (share: (- 0.001)) (price: null) (n: 5))
+      (record (name: "d") (share: (/ 0.0 0.0)) (price: 100d) (n: 6)))))
+(call print t (decimals: 2))
+(call print t (decimals: 0) (rows: 2))
+(call print t (rows: 1))
+(call print
+  (/ 1.0 3.0)
+  2.005d
+  (list 1.5 2.25)
+  (record (a: 1.0) (b: "x"))
+  (map ("k" 0.5d))
+  7
+  "x"
+  @2026-01-01
+  (decimals: 1))
+(call print (call describe (|> t (call select share))) (decimals: 3))
+(call print (call to_markdown t (decimals: 1)))
+(call print (call to_html (|> t (call take 1)) (decimals: 1)))
+(call write_markdown (|> t (call take 1)) "-" (decimals: 3))
+(call write_html
+  (|> t (call take 1) (call select share))
+  "out/number_display.html"
+  (decimals: 1))
+(call print
+  (call contains
+    (call read_text "out/number_display.html")
+    "<td class=\"n\">0.1</td>"))
+(let places 16)
+(call print 0.5 (decimals: places))

@@ -301,9 +301,11 @@ the work is divided.
 
 **Window** (`window.rs`): sorts by partition and order, finds the partition boundaries with a
 vectorized comparison of adjacent rows, computes each function in that order (one core per
-function), then puts the results back in the original row order. If the next step keeps only the first
-rows of each partition, as `where(place <= 3)` does after `place = row_number()`, each batch gives only
-its own first rows, as for a top-n.
+function), then puts the results back in the original row order. A window of a length of time is a
+first and a last row for each row. Its sums are put together of parts, and never by taking away what
+has left the window, which would leave an error of a large float behind. If the next step keeps only
+the first rows of each partition, as `where(place <= 3)` does after `place = row_number()`, each
+batch gives only its own first rows, as for a top-n.
 
 ### Reproducible results
 
@@ -416,6 +418,9 @@ You do not need to touch the VM: scalar values are computed through the same pat
 called often on single values, the VM can compute it itself (`biggo-eval/src/scalars.rs`), with
 the same one-value function from `text.rs`; the test `scalar_functions_agree_with_the_engine`
 then holds the two to the same answers.
+
+A function that takes a list or a map, such as `recode` and `cut`, takes it whole, as one value of
+the program: a column cannot hold one. See `lookups.rs` in `biggo-types` and in `biggo-exec`.
 
 **An aggregate**: add it to `AggFn`, give its type in `agg_type`, and add an accumulator to `Acc`
 (`new`, `update`, `merge`, `finish`). `merge` must give the same result as updating continuously.

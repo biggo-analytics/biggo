@@ -1,0 +1,5 @@
+error: `over` is a length of time above zero, not 00:00:00
+ --> run/moving_window_over.bgo:4:62
+  |
+4 | from_rows([{ day: @2026-01-01 }]) |> window(order = day, n = moving_count(over = back)) |> print()
+  |                                                              ^^^^^^^^^^^^^^^^^^^^^^^^^

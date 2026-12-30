@@ -86,6 +86,40 @@ true false 3.14159 1.0 180.0
 - `max` and `min` work down a column, in `agg`; `greatest` and `least` work across the values of
   one row.
 
+### Codes and ranges
+
+| Function | Takes | Returns | Meaning |
+| --- | --- | --- | --- |
+| `recode(x, mapping)` | key of the map, `map` | value of the map, nullable | What the map has for `x`; null for what it does not have |
+| `recode(x, mapping, default)` | the same, and a value | value of the map | The same, with `default` for what the map does not have |
+| `cut(x, edges)` | number, list of numbers | `string?` | The name of the range that `x` falls in, such as `"18 to 64"`. Each edge begins a range, and the last range has no end |
+| `cut(x, edges, labels)` | the same, and a list of strings | `string?` | The same, with a name of your own for each range |
+
+```biggo
+let sexes = { "M": "male", "F": "female" }
+print(recode("M", sexes), recode("X", sexes), recode("X", sexes, "other"))
+
+let steps = [0, 18, 65]
+print(cut(17, steps), cut(18, steps), cut(80, steps), cut(-1, steps), cut(17, steps, ["child", "adult", "senior"]))
+print(cut(9.99, [0, 10, 50]), cut(10.0, [0, 10, 50]), cut(3, [1, 2, 3, 4]))
+```
+
+```text output
+male null other
+0 to 17 18 to 64 65 or more null child
+0 to <10 10 to <50 3
+```
+
+- The map, the edges and the labels are values of the program and not columns. The default can be a
+  column: `recode(country, names, country)` keeps what the map does not have. On a column,
+  `names[country]` is the same as `recode(country, names)`.
+- `recode` of null is null, with a default too: `recode(code, names, "other") ?? "missing"`.
+- `cut` is null below the first edge, and for "not a number". The edges have to go up.
+- A range of whole numbers is named by the first and the last number in it. In others the end does
+  not belong to the range, which the sign `<` says: `10.0` is not in `"0 to <10"`.
+- The ranges are strings, and sort as strings do. To show them in their order see
+  [Labels for codes and ranges](04-tables.md#labels-for-codes-and-ranges).
+
 ### string
 
 | Function | Returns | Meaning |
@@ -102,6 +136,8 @@ true false 3.14159 1.0 180.0
 | `like(s, pattern)` | `bool` | Whether `s` fits a SQL pattern: `%` is any run of characters, `_` any one |
 | `format_number(x, decimals)`, `format_number(x, decimals, separator)` | `string` | A number with that many digits after the point and `,` between thousands, or another separator |
 | `format_percent(x)`, `format_percent(x, decimals)` | `string` | A share as so many in a hundred: `0.125` as `"12.5%"` |
+| `json_get(s, path)` | `string?` | What stands at `path` in the JSON text `s`, such as `"user.name"` or `"items[0].price"`; null if there is nothing |
+| `try_json_get(s, path)` | `string?` | The same, and null where `s` is not JSON, which stops the program in `json_get` |
 | `sha256(s)`, `md5(s)` | `string` | The digest of the text, as 64 and as 32 hexadecimal digits |
 | `contains(s, part)` | `bool` | `s` has `part` inside it |
 | `starts_with(s, part)` | `bool` | `s` starts with `part` |
@@ -173,6 +209,11 @@ true true false ba7816bf8f01
   strings and gives null as soon as one is null.
 - `like` matches the whole string and tells upper case from lower. Write `\%` or `\_` for a
   percent sign or an underscore as such. For anything more, there is `regex_match`.
+- `json_get` gives a string without its quotes, and any other value as it is written: `1.50`,
+  `true`, `{"a": 1}`. A JSON `null` is null. Items are counted from 0, a name with a point in it is
+  written in brackets and quotes (`["first.name"]`), and `$` is the whole value. The path is a value
+  of the program, not a column. Details:
+  [JSON inside a column](05-data-sources.md#json-inside-a-column).
 - `reverse`, `left`, `right` and `title` go by characters. A letter made of several, such as a
   Thai consonant with a vowel above it, is taken apart by `reverse`.
 - `sha256` and `md5` give the same digest as every other tool does for the same UTF-8 text.
@@ -460,6 +501,7 @@ group to a single value, and skip nulls.
 | `arg_max(x, by)`, `arg_min(x, by)` | any, any except `bool` | type of `x`: the value of `x` in the row where `by` is largest or smallest |
 | `weighted_mean(x, weight)` | number, number | `float` the mean in which each value counts as much as its weight |
 | `min(x)` `max(x)` | any except `bool` | same type |
+| `mode(x)` | any | same type; the value that occurs most often, and of several such the smallest |
 | `first(x)` `last(x)` | any | same type; the value of the first / last row of the group |
 | `corr(y, x)` | number, number | `float?` Pearson correlation |
 | `cov(y, x)` | number, number | `float?` sample covariance |
@@ -563,6 +605,10 @@ Used only inside `window(...)`. They give one value per row.
 | `moving_avg(x, n)` | `float` | Average of the latest `n` rows |
 | `moving_sum(x, n)` | type of `x` | Their sum |
 | `moving_min(x, n)`, `moving_max(x, n)` | type of `x` | The smallest and the largest of them |
+| `moving_stddev(x, n)` | `float?` | Their standard deviation, as `stddev` gives it |
+| `moving_count(x, n)` | `int` | The number of non-null values of `x` in them |
+| `moving_avg(x, over = t)`, `moving_sum(x, over = t)`, `moving_min(x, over = t)`, `moving_max(x, over = t)`, `moving_stddev(x, over = t)`, `moving_count(x, over = t)` | the same | The same of the rows of a length of time up to this one, such as `over = days(7)` |
+| `moving_count(over = t)` | `int` | The number of rows in that time |
 | any aggregate | same as the aggregate | Its value over the whole partition |
 
 ```biggo
@@ -597,6 +643,8 @@ read_csv<Visit>("data/visits.csv")
 
 - "So far" and "the latest `n` rows" follow the `order` of the window, and stop at the edges of
   the partition. Without an `order`, rows are taken in the order of the table.
+- `over` goes by the first column of `order`, a `date` or a `datetime` that is never null. Details:
+  [The last days](04-tables.md#the-last-days-over).
 - Nulls are passed over: `cum_mean`, `moving_sum` and the others work on the values that are
   there, and give null only where there is none yet. `diff` and `pct_change` are null when either
   of the two values is null, and in the first rows of a partition.
@@ -793,7 +841,7 @@ Details: [Working with tables](04-tables.md)
 | `remove(m, k)` | `map<K, V>` | A new map without the key `k` |
 | `merge(a, b)` | `map<K, V>` | The entries of both maps; where both have a key, the value is that of `b` |
 | `entries(m)` | `list<{key: K, value: V}>` | The entries as records, in the order they were inserted |
-| `xs[i]`, `m[k]`, `xs + ys` | | (operators) Indexing and list concatenation |
+| `xs[i]`, `m[k]`, `xs + ys` | | (operators) Indexing and list concatenation. The key of a map can be a column |
 | `to_rows(t)` | `list<{...}>` | The rows of a table as a list of records |
 | `from_rows(xs)`, `from_rows<T>(xs)` | table | A table from a list of records |
 
@@ -890,8 +938,9 @@ Details: [statistics](04-tables.md#statistics)
 | Function | Meaning |
 | --- | --- |
 | `print(a, b, ...)`, `print(t, rows = n)` | Prints the values separated by spaces, then a newline; a table is run and its first 50 rows are printed, or its first `n`. On a terminal, a wide table is made to fit |
-| `to_markdown(t)`, `to_html(t)` | The whole table as the text of a Markdown table, or of an HTML `<table>` |
-| `write_markdown(t, path)`, `write_html(t, path)` | Writes the whole table as a Markdown file, or as a page that a browser opens |
+| `print(..., decimals = n)` | Prints with `n` digits after the point in every `float` and `decimal`, from 0 to 15 |
+| `to_markdown(t)`, `to_html(t)` | The whole table as the text of a Markdown table, or of an HTML `<table>`. They take `decimals = n` too |
+| `write_markdown(t, path)`, `write_html(t, path)` | Writes the whole table as a Markdown file, or as a page that a browser opens. They take `decimals = n` too |
 | `explain(t)` | Prints the query's plan, both before and after it is optimized, without running it |
 | `fail(message)` | Stops the program with the message as its error. It can be written where a value of any type is wanted |
 | `assert(cond)`, `assert(cond, message)` | Stops the program with an error if `cond` is not `true` |
@@ -965,6 +1014,7 @@ let totals = from_rows([
   { branch: "east", units: 7, share: 0.155 },
 ])
 print(totals, rows = 2)
+print(totals |> derive(per_day = units / 31), decimals = 2)
 print(to_markdown(totals |> derive(share = format_percent(share, 1))))
 write_html(totals, "out/totals.html")
 ```
@@ -977,6 +1027,13 @@ write_html(totals, "out/totals.html")
 | south  |    17 | 0.378 |
 +--------+-------+-------+
 ... 2 of 3 rows are shown
++--------+-------+-------+---------+
+| branch | units | share | per_day |
++--------+-------+-------+---------+
+| north  |    21 |  0.47 |    0.68 |
+| south  |    17 |  0.38 |    0.55 |
+| east   |     7 |  0.16 |    0.23 |
++--------+-------+-------+---------+
 | branch | units | share |
 | --- | ---: | --- |
 | north | 21 | 46.7% |
@@ -992,8 +1049,11 @@ write_html(totals, "out/totals.html")
 - `to_html` gives the `<table>` alone, to put inside a page of your own; cells of numbers have
   the class `n`. `write_html` writes a whole page with a plain style, titled with the name of
   the file.
-- To choose how numbers look, format them into text first, with `format_number` or
-  `format_percent`.
+- `decimals` changes how numbers are shown and not what they are: they are rounded as `round` does
+  it, halves away from zero, when they are printed. Whole numbers stay as they are, and so do
+  numbers inside of strings.
+- For a separator between thousands, or a percent sign, format the numbers of a column into text
+  first, with `format_number` or `format_percent`.
 
 ## Keywords and operators
 

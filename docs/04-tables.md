@@ -335,6 +335,87 @@ print(sales |> derive(qty = qty * 10, big = qty >= 5) |> take(2))
 Within a single `derive`, a later column can use a column declared before it. In the example above,
 `big = qty >= 5` sees the `qty` that has already been multiplied by 10.
 
+### Labels for codes and ranges
+
+`recode` looks a value up in a map, and `cut` gives the range that a number falls in:
+
+```biggo
+let areas = { "north": "N", "south": "S" }
+
+sales
+  |> select(
+    region,
+    area = recode(region, areas),              // null for a region that the map does not have
+    kept = recode(region, areas, region),      // or a default, here the region itself
+    qty,
+    range = cut(qty, [0, 5, 10]),
+    size = cut(qty, [0, 5, 10], ["small", "medium", "large"]),
+  )
+  |> take(6)
+  |> print()
+```
+
+```text output
++--------+------+------+-----+------------+--------+
+| region | area | kept | qty | range      | size   |
++--------+------+------+-----+------------+--------+
+| north  | N    | N    |  10 | 10 or more | large  |
+| north  | N    | N    |   3 | 0 to 4     | small  |
+| south  | S    | S    |   0 | 0 to 4     | small  |
+| south  | S    | S    |   5 | 5 to 9     | medium |
+| north  | N    | N    |   7 | 5 to 9     | medium |
+| east   | null | east |   2 | 0 to 4     | small  |
++--------+------+------+-----+------------+--------+
+```
+
+The map and the edges are ordinary values. They can come from another table: this reads the names of
+the products from one that has them.
+
+```biggo
+let names = from_rows([
+  { code: "widget", name: "Widget, blue" },
+  { code: "gizmo", name: "Gizmo (new)" },
+])
+let none: map<string, string> = {}
+let by_code = fold(to_rows(names), none, fn(all, row) { put(all, row.code, row.name) })
+print(sales |> derive(name = by_code[product]) |> count_by(product, name))
+```
+
+```text output
++---------+--------------+-------+
+| product | name         | count |
++---------+--------------+-------+
+| widget  | Widget, blue |     5 |
+| gadget  | null         |     3 |
+| gizmo   | Gizmo (new)  |     2 |
++---------+--------------+-------+
+```
+
+For a table with many codes, or with more than one column to look up, a [join](#join) is the better
+way.
+
+Ranges are strings, so `sort(range)` would put `"10 or more"` before `"5 to 9"`. The smallest number
+of each range has them in their order:
+
+```biggo
+sales
+  |> group(range = cut(qty, [0, 5, 10]))
+  |> agg(orders = count(), units = sum(qty), from = min(qty))
+  |> sort(from)
+  |> drop(from)
+  |> print()
+```
+
+```text output
++------------+--------+-------+
+| range      | orders | units |
++------------+--------+-------+
+| 0 to 4     |      6 |    11 |
+| 5 to 9     |      2 |    12 |
+| 10 or more |      2 |    22 |
++------------+--------+-------+
+```
+
 ## Sorting
 
 ```biggo
@@ -415,6 +496,7 @@ The available aggregates:
 | `weighted_mean(x, weight)` | Mean in which each value counts as much as its weight (`float`) | Numbers |
 | `min(x)` `max(x)` | Smallest/largest value | Any type except `bool` |
 | `arg_min(x, by)` `arg_max(x, by)` | Value of `x` in the row where `by` is smallest/largest | Any type, by any type except `bool` |
+| `mode(x)` | The value that occurs most often; of several such, the smallest | Any type |
 | `first(x)` `last(x)` | Value of the first/last row of the group | Any type |
 | `count_if(cond)` | Number of rows where the condition is true | `bool` |
 | `any(cond)` `all(cond)` | Whether the condition is true in some row, or in every row | `bool` |
@@ -786,6 +868,8 @@ log
 | `cum_count(x)` `cum_mean(x)` `cum_min(x)` `cum_max(x)` | Number, mean, smallest and largest of the values so far |
 | `moving_avg(x, n)` | Mean of this row and the `n − 1` rows before it |
 | `moving_sum(x, n)` `moving_min(x, n)` `moving_max(x, n)` | Sum, smallest and largest of the same rows |
+| `moving_stddev(x, n)` `moving_count(x, n)` | Standard deviation of the same rows, and how many of them have a value |
+| `moving_sum(x, over = days(7))` and the others | The same of [the rows of the last 7 days](#the-last-days-over) |
 | `sum` `mean` `min` `max` `count` etc. | The aggregate of the whole partition, repeated on every row |
 
 - `by` and `order` take a single column or a list: `by = [site, region]`, `order = [desc(visits), day]`
@@ -859,6 +943,50 @@ union(
 
 A sale from before the first price has none. `is_sale` comes second in `order`, so that a price holds
 from the day on that it is dated.
+
+### The last days: over
+
+The last 7 rows are the last 7 days only if there is one row for every day. With `over`, a function
+that begins with `moving_` takes the rows of a length of time, however many those are:
+
+```biggo
+sales
+  |> window(
+    order = date,
+    units = moving_sum(qty, over = days(30)),
+    orders = moving_count(over = days(30)),
+    three = moving_sum(qty, 3),
+  )
+  |> select(date, product, qty, units, orders, three)
+  |> sort(date)
+  |> print()
+```
+
+```text output
++------------+---------+-----+-------+--------+-------+
+| date       | product | qty | units | orders | three |
++------------+---------+-----+-------+--------+-------+
+| 2025-12-30 | widget  |   4 |     4 |      1 |     4 |
+| 2026-01-05 | widget  |  10 |    14 |      2 |    14 |
+| 2026-01-17 | gadget  |   3 |    17 |      3 |    17 |
+| 2026-01-20 | widget  |   0 |    17 |      4 |    13 |
+| 2026-02-02 | gadget  |   5 |    18 |      4 |     8 |
+| 2026-02-14 | widget  |   7 |    15 |      4 |    12 |
+| 2026-02-20 | gizmo   |   2 |    14 |      3 |    14 |
+| 2026-03-01 | widget  |  12 |    26 |      4 |    21 |
+| 2026-03-09 | gadget  |   1 |    22 |      4 |    15 |
+| 2026-03-15 | gizmo   |   1 |    23 |      5 |    14 |
++------------+---------+-----+-------+--------+-------+
+```
+
+- The time is that of the first column of `order`, a `date` or a `datetime`. It may not be null:
+  leave out the rows without a time first, with `drop_nulls`.
+- The rows are those of the time that ends with this row. With `over = days(7)`, the window of the
+  8th has the rows of the 2nd to the 8th, and not those of the 1st.
+- All rows of the same time have the same window, which has all of them in it, unlike a window of so
+  many rows.
+- `over` is any [`duration`](03-types.md#dates-and-times-date-datetime-duration) above zero, such as
+  `hours(1)`, and a value of the program. With `order = desc(day)` the window has the days to come.
 
 ## union, intersect and except
 

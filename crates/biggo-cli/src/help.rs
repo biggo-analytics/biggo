@@ -315,7 +315,7 @@ mod tests {
         assert!(dates.contains("\n  start_of_week(d)"), "{dates}");
         let wrong = list_of("colours").unwrap_err();
         assert!(
-            wrong.contains("the groups are null, Numbers, string"),
+            wrong.contains("the groups are null, Numbers, Codes and ranges, string"),
             "{wrong}"
         );
     }

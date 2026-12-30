@@ -45,13 +45,13 @@ catalog below, a line that starts with `[x]` is done, and a row of a table is st
 | --- | --- |
 | Language | Static typing throughout, functions, lambdas, `match`, lists, records, maps, `import`, functions of the program on columns, functions over any table that has the columns they name |
 | Types | `int` `float` `bool` `string` `date` `datetime` `duration` `decimal`, and a nullable form of each |
-| Library | About 245 built-in functions: math, safe conversion, dates and calendars, strings and regular expressions, aggregates, window functions, lists and maps |
+| Library | About 260 built-in functions: math, safe conversion, dates and calendars, strings and regular expressions, aggregates, window functions, lists and maps |
 | Tables | `where` `select` `derive` `group` + `agg` `join` (7 kinds) `sort` `window` `pivot` `unpivot` `explode` `union` `intersect` `except` `distinct` `sample`, and statistics (`corr` `linreg` `describe` `histogram`) |
 | Data sources | CSV (any delimiter and encoding, titles, no header, texts for null, numbers and dates in another form), Excel, Parquet, JSON (lines or one array), SQLite, PostgreSQL, MySQL, many files by a pattern, files packed with gzip or Zstandard, standard input; `biggo infer` writes the row type of a file |
 | Output | `print`, Markdown and HTML, and a `write_` function for CSV, Excel, Parquet, JSON Lines, SQLite, PostgreSQL and MySQL; rows added to a file or a table; standard output |
 | Engine | Column-at-a-time execution on Apache Arrow, a rule-based optimizer, every stage in parallel, the same result and the same errors for any number of threads |
 | Tools | `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` (errors, hover, completion, formatting), and a VS Code extension |
-| Testing | About 300 automated tests. One runs the 140 example programs in the documentation and compares their output with what the documentation shows; 90 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, and read damaged files; two read and write a real PostgreSQL and a real MySQL server in CI |
+| Testing | About 300 automated tests. One runs the 150 example programs in the documentation and compares their output with what the documentation shows; 100 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, and read damaged files; two read and write a real PostgreSQL and a real MySQL server in CI |
 
 The main limitations today, which the rest of the plan comes from:
 
@@ -148,14 +148,12 @@ unless its row says otherwise.
 
 Exists: `+ - * / %`, comparisons, `in` and `not in`, `and` `or` `not`, `??`, `if`, `match`,
 `is_null`, `abs` `round` `trunc` `floor` `ceil` `sqrt` `sign` `div` `pow` `exp` `ln` `log10` `log2`
-`log`, `greatest` `least` `clamp` `between`, `is_nan` `is_finite`, `pi` and the trigonometric
-functions, `to_int` `to_float` `to_decimal` `to_string` `to_date` `to_datetime` `to_bool` and the
+`log`, `greatest` `least` `clamp` `between`, `recode` `cut`, `is_nan` `is_finite`, `pi` and the
+trigonometric functions, `to_int` `to_float` `to_decimal` `to_string` `to_date` `to_datetime` `to_bool` and the
 `try_` form of each, `parse_number`, `null_if`, raw strings.
 
 | Feature | Result | What it does | Priority |
 | --- | --- | --- | --- |
-| `recode(x, mapping)`, `recode(x, mapping, default)` | value type of the map | Replaces codes by labels with a map: `recode(sex, { "M": "male", "F": "female" })` | Should |
-| `cut(x, edges)`, `cut(x, edges, labels)` | `string?` | The range a number falls in, for age groups, price bands and the like: `cut(age, [0, 18, 65])` | Should |
 | interpolated strings: `f"total: {x}"` | `string` | Values written into text without `+` and `to_string` | Should |
 
 - [x] `in` and `not in`, `greatest` and `least`, `null_if`, the `try_` conversions and `to_bool`
@@ -163,6 +161,7 @@ functions, `to_int` `to_float` `to_decimal` `to_string` `to_date` `to_datetime` 
       `div`, `trunc`, `clamp`, `between`, `is_nan`, `is_finite`, `pi` and trigonometry
 - [x] `parse_number`, and raw strings such as `r"\d+"`
 - [x] `hash`, a stable number for a value
+- [x] `recode`, which replaces codes by labels with a map, and `cut`, the range that a number falls in
 
 ### 2. Dates and times
 
@@ -192,12 +191,11 @@ Exists: date and datetime literals, `year` `month` `day` `hour` `minute` `second
 Exists: `length` `lower` `upper` `title` `trim` `trim_left` `trim_right` `contains` `starts_with`
 `ends_with` `index_of` `like` `substring` `left` `right` `replace` `split` `split_part` `pad_left`
 `pad_right` `repeat` `reverse` `concat` `format_number` `format_percent` `sha256` `md5`
-`regex_match` `regex_extract` `regex_replace` `regex_count`, and `+`. Tables print with their
+`regex_match` `regex_extract` `regex_replace` `regex_count`, `json_get`, and `+`. Tables print with their
 columns lined up by display width, for Thai and other scripts too.
 
 | Feature | Result | What it does | Priority |
 | --- | --- | --- | --- |
-| `json_get(s, path)` | `string?` | A value out of JSON text that sits in a string column | Should |
 | `levenshtein(a, b)`, `similarity(a, b)` | `int`, `float` | How alike two strings are, for matching names that are spelled differently | Later |
 | `normalize(s)`, `remove_accents(s)` | `string` | One Unicode form for text that looks the same | Later |
 
@@ -207,39 +205,41 @@ columns lined up by display width, for Thai and other scripts too.
 - [x] `trim_left`, `trim_right`, trimming other characters, `left`, `right`, `repeat`, `reverse`,
       `title`
 - [x] `sha256`, `md5`
+- [x] `json_get` and `try_json_get`, a value out of JSON text that sits in a string column
 
 ### 4. Aggregates
 
 Exists: `sum` `mean` `min` `max` `count` `count_distinct` `first` `last` `median` `quantile`
 `stddev` `variance` `stddev_pop` `variance_pop` `product` `count_if` `any` `all` `count_null`
-`string_agg` `arg_max` `arg_min` `weighted_mean` `corr` `cov` `slope` `intercept`.
+`string_agg` `arg_max` `arg_min` `weighted_mean` `mode` `corr` `cov` `slope` `intercept`.
 
 | Feature | Result | What it does | Priority |
 | --- | --- | --- | --- |
-| `mode(x)` | type of `x` | The most frequent value | Should |
 | `skewness(x)`, `kurtosis(x)` | `float?` | The shape of a distribution | Later |
 | `approx_count_distinct(x)` | `int` | A fast estimate for very many distinct values | Later |
 
 - [x] `quantile`, `variance`, `stddev_pop`, `variance_pop`, `product`
 - [x] `count_if`, `any`, `all`, `count_null`, `string_agg`
 - [x] `arg_max`, `arg_min`, `weighted_mean`
+- [x] `mode`, the most frequent value
 
 ### 5. Window functions
 
 Exists: `row_number` `rank` `dense_rank` `percent_rank` `ntile`, `lag` `lead` `diff` `pct_change`,
 `fill_forward` `fill_backward`, `cumsum` `cum_count` `cum_min` `cum_max` `cum_mean`, `moving_avg`
-`moving_sum` `moving_min` `moving_max`, and every aggregate of one column over a whole partition.
+`moving_sum` `moving_min` `moving_max` `moving_stddev` `moving_count`, by a number of rows or by a length
+of time, and every aggregate of one column over a whole partition.
 
 | Feature | Result | What it does | Priority |
 | --- | --- | --- | --- |
-| `moving_stddev(x, n)` | `float?` | Volatility over the last `n` rows | Should |
-| windows by time: `moving_avg(x, over = days(7))` | | The last 7 days, however many rows that is | Should |
 | `cume_dist()` | `float` | The share of rows at or below this one | Later |
 | `ewm_mean(x, alpha)` | `float?` | An exponentially weighted mean | Later |
 
 - [x] `diff`, `pct_change`, `fill_forward`, `fill_backward`
 - [x] `cum_count`, `cum_min`, `cum_max`, `cum_mean`, `moving_sum`, `moving_min`, `moving_max`
 - [x] `dense_rank`, `percent_rank`, `ntile`
+- [x] `moving_stddev`, `moving_count`, and windows by time: `moving_avg(x, over = days(7))` is that of
+      the last 7 days, however many rows those are
 
 ### 6. Table operations
 
@@ -335,11 +335,11 @@ and HTML, and the `write_` functions of the file formats.
 
 | Feature | What it does | Priority |
 | --- | --- | --- |
-| number display | How many decimal places a `float` column prints with | Should |
 | charts | Functions that write a chart from a table as an SVG or HTML file | Later |
 | a Jupyter kernel | biggo in notebooks | Later |
 
-- [x] `print(t, rows = n)` for more or fewer rows than 50
+- [x] `print(t, rows = n)` for more or fewer rows than 50, and `print(t, decimals = n)` for the digits
+      after the point, which the Markdown and HTML functions take too
 - [x] Tables that fit the width of the terminal, with numbers to the right and the number of rows
 - [x] `to_markdown(t)`, `to_html(t)`, `write_markdown(t, path)`, `write_html(t, path)`
 

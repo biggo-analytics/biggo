@@ -34,6 +34,16 @@ What is new in each version, and what a program that was written for the one bef
   whole table.
 - [`complete` and `date_range`](docs/04-tables.md#rows-for-what-did-not-happen) add the rows for days,
   months or products without any.
+- [Windows by time](docs/04-tables.md#the-last-days-over): `moving_sum(x, over = days(7))` adds up the last 7
+  days, however many rows those are. So do `moving_avg`, `moving_min` and `moving_max`, and the new
+  `moving_stddev` and `moving_count`.
+- [`recode` and `cut`](docs/04-tables.md#labels-for-codes-and-ranges): labels for codes, by a map, and the range
+  that a number falls in, as in `cut(age, [0, 18, 65])`. `names[code]` works on a column too.
+- [`json_get(s, "user.name")`](docs/05-data-sources.md#json-inside-a-column) takes a value out of JSON that
+  stands in a column of strings. `try_json_get` gives null for a text that is not JSON.
+- `mode(x)`, the value that occurs most often in a group.
+- `print(t, decimals = 2)` shows every number with a fraction with two digits after the point. `to_markdown`,
+  `to_html`, `write_markdown` and `write_html` take `decimals` too.
 - [`assert_unique` and `assert_no_nulls`](docs/04-tables.md#checking-a-table) say in the program what it
   relies on, and [`scalar(t)`](docs/04-tables.md#tables-and-lists-of-records) gives the value of a table
   that has only one.
@@ -41,8 +51,8 @@ What is new in each version, and what a program that was written for the one bef
 ### Changed
 
 - The new functions take their names away from a program that declares a function called
-  `assert_no_nulls`, `assert_unique`, `complete`, `date_range`, `exists`, `list_files`, `read_text`,
-  `scalar` or `write_text`.
+  `assert_no_nulls`, `assert_unique`, `complete`, `cut`, `date_range`, `exists`, `json_get`, `list_files`,
+  `mode`, `moving_count`, `moving_stddev`, `read_text`, `recode`, `scalar`, `try_json_get` or `write_text`.
 - An argument of a built-in function that is given twice, as in `join(b, on = id, how = "left", how = "inner")`,
   is an error before the program runs. The second one used to win. So is a column that `rename` gives two
   new names.

@@ -94,7 +94,7 @@ code that both need for a single value (patterns, date formats, CSV options) is 
 Matches over `Plan`, `ExprKind` and the syntax tree are mostly exhaustive, so the compiler leads you
 through a new variant. It says nothing about these:
 
-- **Any new built-in name.** Run `biggo help NAME` first: there are about 250 (`biggo help --list`), and
+- **Any new built-in name.** Run `biggo help NAME` first: there are about 260 (`biggo help --list`), and
   it prints the names close to the one asked for. Unless the new one is a `ScalarFn`, `AggFn` or
   `WindowFn`, add it to `VERBS` (`verbs.rs`). Without that it works, but completion, the editor grammar
   and the tests do not know it, and a program can take its name. A window function also needs its entry

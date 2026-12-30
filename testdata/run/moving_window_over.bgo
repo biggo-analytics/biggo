@@ -1,0 +1,4 @@
+// A window that has no length holds nothing.
+
+let back = days(1) - days(1)
+from_rows([{ day: @2026-01-01 }]) |> window(order = day, n = moving_count(over = back)) |> print()

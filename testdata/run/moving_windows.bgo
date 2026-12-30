@@ -1,0 +1,53 @@
+// Windows that move along the rows: so many of them, or those of a length of time.
+
+let sales = from_rows([
+  { shop: "a", day: @2026-01-01, total: 10.0, n: 1 },
+  { shop: "a", day: @2026-01-02, total: 20.0, n: null },
+  { shop: "a", day: @2026-01-02, total: 30.0, n: 5 },
+  { shop: "a", day: @2026-01-08, total: 40.0, n: 2 },
+  { shop: "a", day: @2026-01-09, total: null, n: null },
+  { shop: "b", day: @2026-01-03, total: 1.0, n: 4 },
+  { shop: "b", day: @2026-03-01, total: 2.0, n: 4 },
+])
+// The day a week before is out of the window, and all rows of the day itself are in it.
+sales
+|> window(
+  by = shop,
+  order = day,
+  sum = moving_sum(total, over = days(7)),
+  mean = moving_avg(total, over = days(7)),
+  low = moving_min(total, over = days(7)),
+  high = moving_max(total, over = days(7)),
+  spread = moving_stddev(total, over = days(7)),
+  values = moving_count(total, over = days(7)),
+  rows = moving_count(over = days(7)),
+)
+|> print(decimals = 3)
+// Backwards, the window has the days to come.
+let week = days(7)
+sales
+|> window(by = shop, order = [desc(day), total], next_week = moving_sum(n, over = week), rows = moving_count(over = week))
+|> print()
+
+let visits = from_rows([
+  { at: @2026-01-01T10:00:00, pages: 3d },
+  { at: @2026-01-01T10:20:00, pages: 4.5d },
+  { at: @2026-01-01T10:59:59, pages: 1d },
+  { at: @2026-01-01T11:00:00, pages: 2d },
+  { at: @2026-01-02T00:00:00, pages: 6d },
+])
+visits
+|> window(order = at, hour = moving_sum(pages, over = hours(1)), usual = moving_avg(pages, over = hours(1)), spread = moving_stddev(pages, 3), three = moving_count(pages, 3))
+|> print()
+
+// What one large value leaves behind does not blur the sums after it.
+let spikes = from_rows([
+  { day: @2026-01-01, x: 1e17 },
+  { day: @2026-01-02, x: 0.1 },
+  { day: @2026-01-03, x: 0.2 },
+  { day: @2026-01-04, x: 0.3 },
+])
+spikes |> window(order = day, two = moving_sum(x, over = days(2)), spread = moving_stddev(x, over = days(2))) |> print()
+let nothing = spikes |> where(x < 0) |> window(order = day, two = moving_sum(x, over = days(2)))
+print(nothing)
+explain(spikes |> window(order = day, two = moving_count(x, over = hours(36)), three = moving_count(x, 3)))

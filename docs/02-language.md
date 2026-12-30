@@ -682,6 +682,8 @@ print(counts)
 - A key is a `string`, `int`, `bool` or `date`; a value is data of any type (the same as the
   elements of a list).
 - `m[key]` has the type `V?`: it is null when the key is not there. Use `??` to set a default value.
+  In a query the key can be a column, and [`recode`](06-builtins.md#codes-and-ranges) does the same
+  with a default.
 - A map remembers the order in which its keys were first inserted. `keys`, `values` and printing
   follow that order.
 - `put` does not modify the original map. It returns a new map. Where nothing else holds the original,

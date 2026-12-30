@@ -1,0 +1,71 @@
+error: the number of decimals is from 0 to 15, not 16
+ --> check/number_display.bgo:5:21
+  |
+5 | print(t, decimals = 16)
+  |                     ^^
+
+error: the number of decimals is from 0 to 15, not -1
+ --> check/number_display.bgo:6:21
+  |
+6 | print(t, decimals = -1)
+  |                     ^^
+
+error: the number of decimals must be int, found float
+ --> check/number_display.bgo:7:21
+  |
+7 | print(t, decimals = 2.0)
+  |                     ^^^
+
+error: `print` has no argument `digits`; it takes rows, decimals
+ --> check/number_display.bgo:8:10
+  |
+8 | print(t, digits = 2)
+  |          ^^^^^^
+
+error: positional arguments must come before named arguments
+ --> check/number_display.bgo:9:21
+  |
+9 | print(decimals = 2, t)
+  |                     ^
+
+error: `decimals` is given twice
+  --> check/number_display.bgo:10:24
+   |
+10 | print(t, decimals = 2, decimals = 3)
+   |                        ^^^^^^^^
+
+error: `rows` cannot be negative
+  --> check/number_display.bgo:11:17
+   |
+11 | print(t, rows = -1, decimals = 2)
+   |                 ^^
+
+error: `to_markdown` takes a table, and can take `decimals` by name
+  --> check/number_display.bgo:12:7
+   |
+12 | print(to_markdown(t, 2))
+   |       ^^^^^^^^^^^^^^^^^
+
+error: `to_html` has no argument `rows`; it takes decimals
+  --> check/number_display.bgo:13:18
+   |
+13 | print(to_html(t, rows = 2))
+   |                  ^^^^
+
+error: `write_markdown` takes a table and a file path, and can take `decimals` by name
+  --> check/number_display.bgo:14:1
+   |
+14 | write_markdown(t, "out/t.md", 2)
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the number of decimals is from 0 to 15, not 99
+  --> check/number_display.bgo:15:40
+   |
+15 | write_html(t, "out/t.html", decimals = 99)
+   |                                        ^^
+
+error: undefined function `to_json`; `write_csv(t, "file.csv")` writes a table, and there is one for each kind of file
+  --> check/number_display.bgo:16:7
+   |
+16 | print(to_json(t, decimals = 2))
+   |       ^^^^^^^

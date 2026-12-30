@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use biggo_plan::{AggFn, DataType, ScalarFn, TableOp, WindowFn};
+use biggo_plan::{AggFn, DataType, Reach, ScalarFn, TableOp, WindowFn};
 use biggo_syntax::Span;
 use biggo_syntax::ast::BinaryOp;
 
@@ -70,7 +70,9 @@ pub enum ExprKind {
     Column(Arc<str>),
     /// An aggregate and its arguments: none, one column, or two.
     Agg(AggFn, Vec<Expr>),
-    Window(WindowFn, Option<Box<Expr>>, usize),
+    /// A window function, its column, and how far it looks. A length of time is a value of the
+    /// program.
+    Window(WindowFn, Option<Box<Expr>>, Reach<Box<Expr>>),
 
     List(Vec<Expr>),
     Neg(Box<Expr>),
@@ -163,8 +165,9 @@ pub enum Builtin {
     /// A table as the text of a Markdown table, and of an HTML one.
     ToMarkdown,
     ToHtml,
-    /// `print` with a number of rows to show of each table: the first argument.
-    PrintRows,
+    /// `print` with a number of rows to show of each table, and a number of decimals: the first
+    /// two arguments, each of them null if the call does not say it.
+    PrintWith,
     /// Writes a table as a table of a SQLite database, in place of the one of that name.
     WriteSqlite,
     /// The rows of a table as a list of records.
@@ -238,7 +241,7 @@ impl Builtin {
         matches!(
             self,
             Print
-                | PrintRows
+                | PrintWith
                 | Echo
                 | Explain
                 | WriteCsv
@@ -378,9 +381,12 @@ impl Expr {
             | ExprKind::Function(_)
             | ExprKind::Column(_)
             | ExprKind::Error => {}
-            ExprKind::Window(_, arg, _) => {
+            ExprKind::Window(_, arg, reach) => {
                 if let Some(arg) = arg {
                     f(arg);
+                }
+                if let Reach::Time(time) = reach {
+                    f(time);
                 }
             }
             ExprKind::Convert(_, operand) | ExprKind::Field(operand, _) => f(operand),
@@ -463,9 +469,12 @@ impl Expr {
             | ExprKind::Function(_)
             | ExprKind::Column(_)
             | ExprKind::Error => {}
-            ExprKind::Window(_, arg, _) => {
+            ExprKind::Window(_, arg, reach) => {
                 if let Some(arg) = arg {
                     f(arg);
+                }
+                if let Reach::Time(time) = reach {
+                    f(time);
                 }
             }
             ExprKind::Convert(_, operand) | ExprKind::Field(operand, _) => f(operand),
