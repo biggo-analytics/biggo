@@ -4,7 +4,9 @@ use std::sync::Arc;
 use biggo_plan::{ColType, DataType, Field, Schema};
 use biggo_syntax::Symbol;
 
-#[derive(Clone, Debug, PartialEq)]
+/// Types that share a part are compared by that part's address: `Eq` lets `Arc` do so, which
+/// matters for a record that holds the same large record many times over.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
     /// The type of an expression with no value, such as a call to `print`.
     Unit,
@@ -37,13 +39,13 @@ pub enum Type {
     Error,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Grouped {
     pub input: Arc<Schema>,
     pub keys: Vec<Field>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnType {
     pub params: Vec<Param>,
     pub ret: Type,
@@ -63,6 +65,8 @@ impl PartialEq for Param {
         self.ty == other.ty
     }
 }
+
+impl Eq for Param {}
 
 impl Type {
     pub fn is_error(&self) -> bool {

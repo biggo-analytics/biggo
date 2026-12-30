@@ -80,7 +80,7 @@ impl fmt::Display for ColType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: Arc<str>,
     pub ty: ColType,
@@ -96,7 +96,7 @@ impl Field {
 }
 
 /// The columns of a table, in order. Column names are unique.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Schema {
     pub fields: Vec<Field>,
 }

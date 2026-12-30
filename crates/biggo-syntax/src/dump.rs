@@ -108,6 +108,7 @@ impl Dumper<'_> {
             }
             StmtKind::Fn {
                 name,
+                type_params,
                 params,
                 ret,
                 body,
@@ -116,7 +117,13 @@ impl Dumper<'_> {
                     .iter()
                     .map(|p| format!("{}: {}", self.name(p.name.name), self.ty(&p.ty)))
                     .collect();
-                let mut signature = format!("{}({})", self.name(name.name), shown.join(", "));
+                let mut head = self.name(name.name).to_string();
+                if !type_params.is_empty() {
+                    let names = type_params.iter().map(|param| self.name(param.name));
+                    let names: Vec<String> = names.map(|name| name.to_string()).collect();
+                    head = format!("{head}<{}>", names.join(", "));
+                }
+                let mut signature = format!("{head}({})", shown.join(", "));
                 if let Some(ret) = ret {
                     signature = format!("{signature} -> {}", self.ty(ret));
                 }

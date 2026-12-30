@@ -29,9 +29,11 @@ cargo test -p biggo-cli --test docs                      # the programs in READM
 cargo test -p biggo-cli --test cli fmt_rewrites          # one test by name
 ```
 
-- The two `survives_*` tests rerun every example program with each prefix and each deleted character.
-  Run them after a change to the lexer, parser, checker or VM. Their time grows with the square of a
-  program's length, so keep programs in `testdata/` short.
+- The two `survives_*` tests rerun every example program with each prefix and each deleted
+  character. Run them after a change to the lexer, parser, checker or VM. Their time grows with the
+  square of a program's length, so keep programs in `testdata/` short. And no function there may
+  double a list as it calls itself: with one character missing it never ends, and takes all the
+  memory of the computer.
 - The type checker, the optimizer, and the engine's aggregation, windows and expressions have almost no
   unit tests. Whole programs test them: in `testdata/`, `docs/`, `biggo-eval/src/tests.rs`,
   `biggo-cli/tests/cli.rs`, and random ones in `biggo-eval/tests/pipelines.rs`.

@@ -8,13 +8,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 
 use biggo_eval::{Session, normalize};
 use biggo_plan::Name;
-use biggo_syntax::ast::Ast;
 use biggo_syntax::{Diagnostic, Interner, Span, Token, TokenKind};
-use biggo_types::{NameKind, Names, Place, Type};
+use biggo_types::{Input, NameKind, Names, Place, Type};
 use serde_json::{Value, json};
 
 /// What is known about one open file.
@@ -23,7 +23,7 @@ struct Document {
     diagnostics: Vec<Diagnostic>,
     /// The tree and the type of each of its expressions, once they are known. In a file with
     /// errors they are only worked out when they are asked for.
-    types: OnceCell<(Ast, Vec<Option<Type>>)>,
+    types: OnceCell<(Arc<Input>, Vec<Option<Type>>)>,
     /// The files it imports, directly or through others, whether they are there or not.
     imports: HashSet<PathBuf>,
 }
@@ -85,7 +85,7 @@ impl Document {
         self.imports = session.into_asked_for();
         self.diagnostics = match checked {
             Ok(Ok(checked)) => {
-                self.types = OnceCell::from((parsed.ast, checked.types));
+                self.types = OnceCell::from((checked.input, checked.types));
                 Vec::new()
             }
             // Errors in an imported file show where this file imports it.
@@ -140,7 +140,8 @@ impl Document {
     /// The smallest expression that contains `offset`, with its type, unless an error hides it.
     /// `session` finds the files that the text imports.
     fn type_at(&self, offset: u32, mut session: Session<io::Sink>) -> Option<(Span, &Type)> {
-        let (ast, types) = self.types.get_or_init(|| session.types_in(&self.text));
+        let (input, types) = self.types.get_or_init(|| session.types_in(&self.text));
+        let ast = &input.ast;
         let candidates = ast.expr_ids().filter_map(|id| {
             let span = ast.span(id);
             let ty = types[id.index()].as_ref()?;
@@ -461,9 +462,8 @@ fn items(found: &Names) -> Vec<Value> {
         if written != *named.name {
             item["filterText"] = json!(&*named.name);
         }
-        // The type of something that has an error says nothing.
-        if !named.ty.is_error() {
-            item["detail"] = json!(named.ty.to_string());
+        if let Some(ty) = &named.ty {
+            item["detail"] = json!(ty);
         }
         items.push(item);
     }

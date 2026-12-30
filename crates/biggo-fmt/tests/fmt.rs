@@ -120,6 +120,10 @@ fn functions_and_blocks() {
         "fn f(a: int) -> int {\n  let b = a\n\n  b + 1\n}\n",
     );
     check(
+        "fn f <A,\nB , >( a:A )->list<B>{g<A , B>( a )}",
+        "fn f<A, B>(a: A) -> list<B> { g<A, B>(a) }\n",
+    );
+    check(
         "let x = if a { 1 } else if b {\n 2 } else { 3 }",
         "let x = if a { 1 } else if b {\n  2\n} else { 3 }\n",
     );

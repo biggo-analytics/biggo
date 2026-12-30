@@ -108,6 +108,14 @@ The main mechanisms (`check.rs`):
   leave: the values of a type are whole numbers there, in the order of `<`, and a set of them is a
   list of ranges. So an arm that is missing is an error, with a value that it would take, a pattern
   that nothing is left for is another, and a name below the arm of null is known not to be null.
+- A function with names for types, `fn first_of<T>(xs: list<T>)`, is checked for each set of types
+  that it is called with (`generics.rs`), and is an ordinary function for each of them, an
+  *instance*: the VM, the inlining into queries and the optimizer never see a `T`. The checker keeps
+  the syntax tree of every text (`Input`) and the names that the function sees, so that the file of
+  a function need not be the one that calls it: `Function::source` in the HIR says to which text the
+  places in it belong. The declaration itself is checked too, with a type for `T` that nothing is
+  known of. That finds the mistakes that have nothing to do with `T`, also in a function that
+  nothing calls.
 - A statement that only gives a value is an error (`unused.rs`), because nothing would use the value.
 - For a name that means nothing where it stands, `names.rs` looks for the one that was probably meant:
   among the columns, the variables, the built-in functions, and what other languages call them.

@@ -402,12 +402,10 @@ impl Cx<'_> {
             let text = self.text(name.name);
             let known = have.iter().flat_map(|have| have.iter());
             if self.asked_at(name.span) && self.names.is_none() {
-                let fields = known.clone().map(|(field, ty)| Named {
-                    name: field.clone(),
-                    kind: NameKind::Field,
-                    ty: ty.clone(),
-                });
-                let fields = fields.collect();
+                let fields = known
+                    .clone()
+                    .map(|(field, ty)| Named::new(field.clone(), NameKind::Field, ty))
+                    .collect();
                 self.offer(Place::Member, fields);
             }
             let place = known.clone().position(|(field, _)| *field == text);

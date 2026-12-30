@@ -100,16 +100,21 @@ impl Cx<'_> {
         self.error(name.span, message);
     }
 
-    /// The names of the imported file that `name` stands for where a value can stand. A
-    /// variable of a function comes first.
-    pub(crate) fn module_named(&self, name: Symbol) -> Option<Arc<Namespace>> {
+    /// What `name` stands for at the top of the file, unless a variable of a function has the
+    /// name, which comes first.
+    pub(crate) fn top_named(&self, name: Symbol) -> Option<&Top> {
         let local = self.frames.iter().any(|frame| {
             let mut locals = frame.scopes.iter().flatten();
             locals.any(|local| local.name == name)
                 || frame.this.is_some_and(|(this, _)| this == name)
         });
-        match self.checker.scope.value(name) {
-            Some(Top::Module(names)) if !local => Some(names.clone()),
+        self.checker.scope.value(name).filter(|_| !local)
+    }
+
+    /// The names of the imported file that `name` stands for where a value can stand.
+    pub(crate) fn module_named(&self, name: Symbol) -> Option<Arc<Namespace>> {
+        match self.top_named(name)? {
+            Top::Module(names) => Some(names.clone()),
             _ => None,
         }
     }
@@ -127,9 +132,20 @@ impl Cx<'_> {
     }
 
     /// `geo.area`
-    fn member_text(&self, module: Symbol, name: Symbol) -> Arc<str> {
+    pub(crate) fn member_text(&self, module: Symbol, name: Symbol) -> Arc<str> {
         let (module, name) = (self.text(module), self.text(name));
         format!("{}.{}", Name(&module), Name(&name)).into()
+    }
+
+    /// Notes that `names`, those of a file, can be written in place of `name`, if that is the
+    /// place an editor asks for.
+    pub(crate) fn offer_member(&mut self, names: &Namespace, name: Ident) {
+        if self.asked_at(name.span) && self.names.is_none() {
+            let values = names.values.iter().rev();
+            let values = values.filter_map(|(name, top)| self.named_value(*name, top));
+            let values = values.collect();
+            self.offer(Place::Member, values);
+        }
     }
 
     /// Checks `module.name`, where `names` are those of the file.
@@ -140,12 +156,6 @@ impl Cx<'_> {
         names: &Namespace,
         name: Ident,
     ) -> Expr {
-        if self.asked_at(name.span) && self.names.is_none() {
-            let values = names.values.iter().rev();
-            let values = values.filter_map(|(name, top)| self.named_value(*name, top));
-            let values = values.collect();
-            self.offer(Place::Member, values);
-        }
         match names.value(name.name) {
             Some(Top::Global(id, ty)) => {
                 let text = self.member_text(module, name.name);
@@ -154,6 +164,10 @@ impl Cx<'_> {
             Some(Top::Function(id)) => {
                 let ty = self.signature_type(*id, Some(name.span));
                 return Expr::new(ExprKind::Function(*id), ty, span);
+            }
+            Some(Top::Generic(_)) => {
+                let text = self.member_text(module, name.name);
+                return self.generic_as_value(span, &text);
             }
             Some(Top::Module(_)) | None => {}
         }
@@ -184,11 +198,8 @@ impl Cx<'_> {
             return Type::Error;
         };
         if self.asked_at(name.span) && self.names.is_none() {
-            let types = names.types.iter().rev().map(|(name, ty)| Named {
-                name: self.text(*name),
-                kind: NameKind::Type,
-                ty: ty.clone(),
-            });
+            let types = names.types.iter().rev();
+            let types = types.map(|(name, ty)| Named::new(self.text(*name), NameKind::Type, ty));
             let types = types.collect();
             self.offer(Place::Member, types);
         }
@@ -223,7 +234,7 @@ impl Cx<'_> {
                 return None;
             };
             let fits = match names.value(name)? {
-                Top::Function(_) => true,
+                Top::Function(_) | Top::Generic(_) => true,
                 Top::Global(_, ty) => !function || matches!(ty, Type::Fn(_)),
                 Top::Module(_) => false,
             };
@@ -252,7 +263,17 @@ impl Cx<'_> {
             }
             _ => None,
         });
-        found.unwrap_or_default()
+        found.unwrap_or_else(|| {
+            let text = self.text(name);
+            let letter = text.len() == 1 && text.starts_with(|c: char| c.is_ascii_uppercase());
+            match letter {
+                true => format!(
+                    "; a function that has a name for a type says so first, as in \
+                     `fn f<{text}>(x: {text})`"
+                ),
+                false => String::new(),
+            }
+        })
     }
 
     /// What to say of the name of an imported file where a value has to stand.

@@ -16,6 +16,10 @@ What is new in each version, and what a program that was written for the one bef
   `_` is only needed for those, and the message names one of them.
 - [`import "lib/shop.bgo" as shop`](docs/02-language.md#a-name-for-the-file) keeps the names of a
   file apart from those of the program, which writes `shop.total(x)`, `shop.rate` and `shop.Sale`.
+- [Functions for values of any type](docs/02-language.md#functions-for-values-of-any-type):
+  `fn first_of<T>(xs: list<T>) -> T?` works for a list of anything, and
+  `fn with_share<T>(t: table<T>)` for every table that has the columns it names, and keeps the
+  others.
 - [Numbers and dates in the form a file has them](docs/05-data-sources.md#numbers-and-dates-in-another-form):
   `read_csv<Invoice>("invoices.csv", decimal = ",", date_format = "%d/%m/%Y")` reads `1.234,50 €` and
   `31/12/2026` straight into `decimal` and `date` columns. `datetime_format` does the same for times,

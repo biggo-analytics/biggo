@@ -209,6 +209,7 @@ impl<'a> Formatter<'a> {
             ]),
             StmtKind::Fn {
                 name,
+                type_params,
                 params,
                 ret,
                 body,
@@ -234,10 +235,12 @@ impl<'a> Formatter<'a> {
                     }
                     concat(parts)
                 });
-                let mut parts = vec![
-                    text(format!("fn {}", self.text(name.span))),
-                    self.list("(", params, ")", false),
-                ];
+                let mut head = format!("fn {}", self.text(name.span));
+                if !type_params.is_empty() {
+                    let names = type_params.iter().map(|param| self.text(param.span));
+                    head.push_str(&format!("<{}>", names.collect::<Vec<_>>().join(", ")));
+                }
+                let mut parts = vec![text(head), self.list("(", params, ")", false)];
                 if let Some(ret) = ret {
                     parts.push(text(" -> "));
                     parts.push(self.type_expr(ret));

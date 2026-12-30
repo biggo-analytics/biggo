@@ -713,6 +713,37 @@ fn completion_offers_the_names_of_an_imported_file() {
     assert_eq!(labels(items, VARIABLE), ["rate"]);
 }
 
+/// The names for types of a function are types in it, and nowhere else.
+#[test]
+fn completion_works_in_functions_for_any_type() {
+    let top = "type Sale = { region: string, units: int }\nlet limit = 5\n";
+    let last = "\nlet last = first_of([{ a: 1 }])\n";
+    let offered = |line: &str| completions(&format!("{top}{line}{last}"));
+    let in_body = |body: &str| offered(&format!("fn first_of<T>(xs: list<T>) -> T {{ {body} }}"));
+
+    let types = offered("fn first_of<T>(xs: list<$>) -> T { xs[0] }");
+    assert_eq!(labels(&types, TYPE)[..2], ["T", "Sale"]);
+    let types = in_body("let y: $ = xs[0]\ny");
+    assert_eq!(labels(&types, TYPE)[..2], ["T", "Sale"]);
+    let names = in_body("let n = 1\n$\nxs[n]");
+    assert_eq!(labels(&names, VARIABLE), ["n", "xs", "limit"]);
+    let sale = in_body("let s: Sale = { region: \"a\", units: 1 }\nprint(s.$)\nxs[0]");
+    assert_eq!(fields(&sale), ["region: string", "units: int"]);
+
+    let declared = "fn first_of<T>(xs: list<T>, n: int = 0) -> T? { xs[n] }\n";
+    let types = offered(&format!("{declared}let x: $"));
+    assert_eq!(labels(&types, TYPE)[..1], ["Sale"]);
+    // What a call gives has the type that it has there.
+    let given = offered(&format!("{declared}first_of([{{ a: 1 }}]).$"));
+    assert_eq!(fields(&given), ["a: int?"]);
+    for line in ["print($", "[1] |> $"] {
+        let items = offered(&format!("{declared}{line}"));
+        let item = items.iter().find(|item| item["label"] == "first_of");
+        let detail = &item.unwrap()["detail"];
+        assert_eq!(detail, "fn(xs: list<T>, n: int) -> T?", "{line}");
+    }
+}
+
 /// After the name of an imported file comes what that file declares.
 #[test]
 fn completion_offers_the_names_behind_the_name_of_a_file() {

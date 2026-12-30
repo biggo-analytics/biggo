@@ -22,7 +22,7 @@ use std::sync::Arc;
 use biggo_syntax::ast::{Ast, Stmt, StmtKind};
 use biggo_syntax::{Diagnostic, Interner, SourceFile, Span, shown_path};
 use biggo_types::hir::{Builtin, Expr, ExprKind, Program};
-use biggo_types::{Checked, Checker, Mark, Modules, Names, Namespace, Type};
+use biggo_types::{Checked, Checker, Input, Mark, Modules, Names, Namespace, Type};
 
 pub use value::{Closure, Decimal, Key, Map, Record, Repr, Value};
 pub use vm::{Module, RuntimeError, Vm};
@@ -164,6 +164,16 @@ impl Source<'_> {
     }
 }
 
+/// A source text for the checker, which can need it again when the text has been checked: for
+/// the functions with names for types that it declares.
+fn input(name: &str, text: &str, ast: Ast) -> Arc<Input> {
+    Arc::new(Input {
+        name: name.into(),
+        text: text.into(),
+        ast,
+    })
+}
+
 /// Removes the `.` and `..` steps of a path without looking at the file system, so that one
 /// file has one path however the imports that lead to it are written.
 pub fn normalize(path: &Path) -> PathBuf {
@@ -250,8 +260,9 @@ impl<W: Write> Session<W> {
         if !parsed.diagnostics.is_empty() {
             return Err(errors(parsed.diagnostics));
         }
-        let ty = self.checker.type_of(&parsed.ast, &mut self.interner);
-        Ok(ty.map_err(errors)?.map(|ty| ty.to_string()))
+        let input = input(name, source, parsed.ast);
+        let ty = self.checker.type_of(&input, &mut self.interner);
+        ty.map_err(errors)
     }
 
     /// The names that can be written at byte `offset` of `source`, as `Checker::names_at` gives
@@ -259,23 +270,23 @@ impl<W: Write> Session<W> {
     /// its statements with syntax errors are left out, and so is a file that cannot be
     /// imported.
     pub fn names_at(&mut self, source: &str, offset: u32) -> Option<Names> {
-        let (ast, modules) = self.parse_leniently(source);
+        let (input, modules) = self.parse_leniently(source);
         self.checker
-            .names_at(&ast, &mut self.interner, modules, offset)
+            .names_at(&input, &mut self.interner, modules, offset)
     }
 
     /// The expressions of `source` with their types, as `Checker::types_in` gives them. `source`
     /// need not pass, as for `names_at`.
-    pub fn types_in(&mut self, source: &str) -> (Ast, Vec<Option<Type>>) {
-        let (ast, modules) = self.parse_leniently(source);
-        let types = self.checker.types_in(&ast, &mut self.interner, modules);
-        (ast, types)
+    pub fn types_in(&mut self, source: &str) -> (Arc<Input>, Vec<Option<Type>>) {
+        let (input, modules) = self.parse_leniently(source);
+        let types = self.checker.types_in(&input, &mut self.interner, modules);
+        (input, types)
     }
 
     /// The statements of `source` that have no syntax errors, with the definitions of the files
     /// that it imports in reach, except those of a file that has errors. The files that have a
     /// name in `source` are returned.
-    fn parse_leniently(&mut self, source: &str) -> (Ast, Modules) {
+    fn parse_leniently(&mut self, source: &str) -> (Arc<Input>, Modules) {
         let dir = self.vm.base_dir().to_path_buf();
         let from = Source {
             name: "",
@@ -289,7 +300,7 @@ impl<W: Write> Session<W> {
             self.import(from, stmt, &mut joined, &mut modules, &mut Vec::new())
                 .ok();
         }
-        (parsed.ast, modules)
+        (input("", source, parsed.ast), modules)
     }
 
     /// Checks `source` and the files it imports, then runs them, the imported files first.
@@ -361,16 +372,17 @@ impl<W: Write> Session<W> {
             return Err(source.errors(parsed.diagnostics));
         }
         let (mark, files) = (self.checker.mark(), self.files.clone());
+        let input = input(source.name, source.text, parsed.ast);
         let mut prepare = || {
             let (mut joined, mut modules) = (Vec::new(), Vec::new());
-            for stmt in &parsed.ast.stmts {
+            for stmt in &input.ast.stmts {
                 self.import(source, stmt, &mut joined, &mut modules, ready)?;
             }
             let before = self.checker.mark();
             let used = outcome != Outcome::Unused;
             let checked = self
                 .checker
-                .check(&parsed.ast, &mut self.interner, modules, used);
+                .check(&input, &mut self.interner, modules, used);
             Ok(Prepared {
                 checked: checked.map_err(|diagnostics| source.errors(diagnostics))?,
                 before,

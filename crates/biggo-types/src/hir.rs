@@ -13,8 +13,11 @@ use crate::ty::Type;
 /// One checked module: a source file, or a single entry typed at the REPL.
 #[derive(Debug)]
 pub struct Program {
-    /// The functions this module declares. Function ids are shared by all modules of a
-    /// session, and these take the ids from `first_function` on.
+    /// The number of the module among those of the session, which count from zero.
+    pub source: u32,
+    /// The functions this module declares, and those that it needs of functions with names for
+    /// types. Function ids are shared by all modules of a session, and these take the ids from
+    /// `first_function` on.
     pub functions: Vec<Function>,
     pub first_function: u32,
     /// The top-level statements.
@@ -27,6 +30,8 @@ pub struct Program {
 
 #[derive(Debug)]
 pub struct Function {
+    /// The number of the module that it is written in, which its spans are about.
+    pub source: u32,
     pub name: Arc<str>,
     /// Parameters are the first locals, in order.
     pub params: u32,

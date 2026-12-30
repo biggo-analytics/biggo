@@ -1028,6 +1028,72 @@ fn an_imported_file_with_a_name_sees_its_own_imports() {
     assert_eq!(repl.run(late), ok("3"));
 }
 
+/// What a function for any type is for certain types stays in the session, unless the source
+/// that needs it fails.
+#[test]
+fn a_function_for_any_type_is_made_for_those_it_is_called_with() {
+    let mut repl = Repl::new();
+    let declared = "let n = 1\nfn plus<T>(x: T) { x + n }\nlet n = 100\nplus(1)";
+    // It sees what is declared above it, whatever the names mean later.
+    assert_eq!(repl.run(declared), ok("2"));
+    assert_eq!(repl.run("let n = 5\nplus(1) + plus(1.5)"), ok("4.5"));
+    assert_eq!(repl.run("plus(2d) + oops"), err("undefined name `oops`"));
+    assert!(repl.run("plus(2d) + [1][5]").is_err());
+    assert_eq!(repl.run("plus(2d)"), ok("3d"));
+    let text = "`plus` cannot be used with `T` = string: cannot apply `+` to string and int; \
+                `f\"{a} {b}\"` puts values of any type into one string, and `to_int(s)` and \
+                `to_float(s)` make a number of a string";
+    assert_eq!(repl.run("plus(\"a\")"), err(text));
+    assert_eq!(repl.run("plus(\"a\")"), err(text));
+    assert_eq!(
+        repl.run("fn plus<T>(x: T) { x + x }\nplus(\"a\")"),
+        ok("\"aa\"")
+    );
+    assert_eq!(repl.run("plus(1)"), ok("2"));
+
+    // One that is declared below waits for its declaration, with all that it needs.
+    let below = "let x = [one(1), one(2)]\nfn one<T>(x: T) -> T { two(x) }\nlet y = one(3)\n\
+                 fn two<T>(x: T) -> T { three(x) }\nfn three<T>(x: T) -> T { x }\n\
+                 [y, x[0]]";
+    assert_eq!(repl.run(below), ok("[3, 1]"));
+    assert_eq!(
+        repl.run("let x = four(\"a\")\nfn four<T>(x: T) -> T { -x }"),
+        err("`four` cannot be used with `T` = string: cannot negate string")
+    );
+    assert!(repl.run("four(1)").is_err());
+    // A global that has no value yet when it is called is found out when it runs.
+    let early = "let x = five(1)\nlet n = 1\nfn five<T>(x: T) -> T { x + n }";
+    assert_eq!(repl.run(early), err("`n` is used before it has a value"));
+}
+
+/// The files that declare functions for any type, and those that call them.
+#[test]
+fn a_function_for_any_type_belongs_to_its_file() {
+    let mut repl = Repl::new();
+    let lib = "let n = 10\ntype Pair = { a: int }\nfn add<T>(x: T) { x + n }\n\
+               fn pair<T>(x: T) -> { a: T, b: Pair } { { a: x, b: { a: 1 } } }";
+    provide(&mut repl, "lib.bgo", lib);
+    provide(
+        &mut repl,
+        "user.bgo",
+        "import \"lib.bgo\" as l\nlet a = l.add(1)",
+    );
+    let main = "import \"user.bgo\"\nimport \"lib.bgo\" as lib\nlet n = 0\n\
+                [a, lib.add(1), lib.add(2)]";
+    assert_eq!(repl.run(main), ok("[11, 11, 12]"));
+    assert_eq!(repl.run("lib.pair(1).b.a + map([1], lib.add)[0]"), ok("12"));
+    assert_eq!(
+        repl.run("add(1)"),
+        err("undefined function `add`; did you mean `lib.add`?")
+    );
+    // In a scope that files share, it sees the names of those before it.
+    provide(&mut repl, "shared.bgo", "fn shared<T>(x: T) { [x, x + n] }");
+    assert_eq!(
+        repl.run("import \"lib.bgo\"\nimport \"shared.bgo\"\nshared(1)"),
+        ok("[1, 11]")
+    );
+}
+
 #[test]
 fn import_errors() {
     assert_eq!(

@@ -79,6 +79,8 @@ pub enum StmtKind {
     },
     Fn {
         name: Ident,
+        /// The `T` of `fn first<T>(xs: list<T>) -> T?`: names for types that a call decides on.
+        type_params: Vec<Ident>,
         params: Vec<Param>,
         ret: Option<TypeExpr>,
         /// Always a `Block`.

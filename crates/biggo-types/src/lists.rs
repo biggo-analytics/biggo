@@ -4,7 +4,7 @@
 
 use biggo_syntax::ast::ExprId;
 
-use crate::check::{ArgSrc, Call, Cx, FnHint, coerce};
+use crate::check::{ArgSrc, Call, Cx, FnHint, coerce, same};
 use crate::hir::{Builtin, Expr, ExprKind, ListOp};
 use crate::ty::Type;
 
@@ -169,7 +169,7 @@ impl Cx<'_> {
         ret: Option<&Type>,
     ) -> Option<(Expr, Type)> {
         let hint = FnHint {
-            params: vec![item.clone()],
+            params: vec![Some(item.clone())],
             ret: ret.cloned(),
         };
         let function = self.plain_hinted(value, Some(hint));
@@ -183,8 +183,8 @@ impl Cx<'_> {
             }
         };
         let fits = found.params.len() == 1
-            && found.params[0].ty == *item
-            && ret.is_none_or(|ret| found.ret == *ret);
+            && same(&found.params[0].ty, item)
+            && ret.is_none_or(|ret| same(&found.ret, ret));
         if !fits {
             let message = match ret {
                 Some(ret) => format!(
@@ -199,7 +199,8 @@ impl Cx<'_> {
             self.error(function.span, message);
             return None;
         }
-        let ret = found.ret.clone();
+        // The mistake in its body has been reported.
+        let ret = Some(found.ret.clone()).filter(|ret| !ret.is_error())?;
         Some((function, ret))
     }
 

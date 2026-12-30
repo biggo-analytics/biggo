@@ -12,8 +12,8 @@ use crate::last_use::LastUses;
 use crate::value::{Decimal, Value};
 use crate::vm::Module;
 
-/// `source` is the number of `module` among those of the virtual machine.
-pub fn compile(function: &Function, module: &Rc<Module>, source: u32) -> Proto {
+/// `module` is the one that `function` is written in.
+pub fn compile(function: &Function, module: &Rc<Module>) -> Proto {
     let proto = Proto {
         name: function.name.clone(),
         params: function.params,
@@ -26,7 +26,7 @@ pub fn compile(function: &Function, module: &Rc<Module>, source: u32) -> Proto {
         records: Vec::new(),
         schemas: Vec::new(),
         module: module.clone(),
-        source,
+        source: function.source,
     };
     let mut compiler = Compiler {
         proto,

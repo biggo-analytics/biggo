@@ -638,6 +638,78 @@ print(total_with_fee([10, 20.5], 1))
 32.5
 ```
 
+### Functions for values of any type
+
+A function can leave open which types it is for. It has names for them, between `<` and `>` after
+its own name, and each call decides what they stand for:
+
+```biggo
+fn first_of<T>(xs: list<T>) -> T? {
+  if len(xs) == 0 { null } else { xs[0] }
+}
+print(first_of([3, 4]), first_of(["a", "b"]))
+
+// two names, for types that need not be the same
+fn pairs<A, B>(xs: list<A>, f: fn(A) -> B) -> list<{ from: A, to: B }> {
+  map(xs, fn(x) { { from: x, to: f(x) } })
+}
+print(pairs([1, 2], fn(n) { n * 1.5 }))
+
+// tables of any kind of row that has a column `qty`
+fn with_share<T>(t: table<T>) {
+  t |> window(total = sum(qty)) |> derive(share = qty / total) |> drop(total)
+}
+from_rows([{ region: "north", qty: 3 }, { region: "south", qty: 1 }]) |> with_share() |> print()
+```
+
+```text output
+3 a
+[{from: 1, to: 1.5}, {from: 2, to: 3.0}]
++--------+-----+-------+
+| region | qty | share |
++--------+-----+-------+
+| north  |   3 |  0.75 |
+| south  |   1 |  0.25 |
++--------+-----+-------+
+```
+
+In the first call `T` is `int`, and the result can be used as an `int?`. In the second one it is
+`string`. Where the arguments do not say what a name stands for, the call does:
+
+```biggo continue
+print(first_of<int>([]) ?? 0)
+```
+
+```text output
+0
+```
+
+The function may do whatever works for the types that it is called with. If something does not, the
+call is an error, and the note says which part of the function is behind it:
+
+```biggo error
+fn twice<T>(x: T) { x * 2 }
+print(twice(4), twice(1.5), twice("a"))
+```
+
+```text output
+error: `twice` cannot be used with `T` = string: cannot apply `*` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+ --> example.bgo:2:29
+  |
+2 | print(twice(4), twice(1.5), twice("a"))
+  |                             ^^^^^
+  = in `twice`, at example.bgo:1: fn twice<T>(x: T) { x * 2 }
+```
+
+- A mistake that has nothing to do with the types is reported even if nothing calls the function.
+- A name stands for one type in a call. If two arguments give it different ones, it is the type
+  that has room for both, as `float` has for an `int` and a `float`.
+- It can be used on [columns](04-tables.md#your-own-functions-on-columns), like any other function.
+- Passed on as a value, as in `map(xs, twice)`, it is for the types that are wanted there. Where
+  none are, wrap it in a function that says which: `let f = fn(x: int) { twice(x) }`.
+- Only a function at the top of a file can have names for types. A lambda and a function inside a
+  function can use those of the function around them.
+
 ## lambda and functions as values
 
 A `fn(...) { ... }` without a name is a lambda: a function that is a value. You can store it in a

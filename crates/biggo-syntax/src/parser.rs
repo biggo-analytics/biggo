@@ -123,6 +123,9 @@ const COMPARED: &str = "a literal to compare with";
 const RANGE_END: &str = "a literal at the end of the range";
 /// What `import` waits for.
 const PATH: &str = "the path of a file, in quotes";
+/// What stands between the `<` and `>` of a function, and what follows its name.
+const TYPE_PARAM: &str = "a name for a type, such as `T`";
+const PARAMS: &str = "`(`";
 
 const NOT_POWER: u8 = 7;
 const NEG_POWER: u8 = 17;
@@ -379,6 +382,22 @@ impl<'a> Parser<'a> {
                     "a field stands before a colon, as in `{{ {}: 1 }}`",
                     self.text(before.span)
                 ));
+            }
+            // `fn first[T](xs: list<T>)`
+            LBracket if what == PARAMS => {
+                "names for types stand in `<` and `>`, as in `fn first<T>(xs: list<T>)`"
+            }
+            // `fn<T>(xs: list<T>) { xs[0] }`
+            Lt if before.kind == Fn => {
+                "names for types follow the name of a function, as in `fn first<T>(xs: list<T>)`"
+            }
+            // `fn largest<T: float>(xs: list<T>)`
+            Colon if what == "`,` or `>`" => {
+                "it stands for any type that the function can work with, without a condition"
+            }
+            // `type Pair<T> = { a: T, b: T }`
+            Lt if what == "`=`" && self.tokens[self.pos - 2].kind == Type => {
+                "only a function has names for types, as in `fn first<T>(xs: list<T>)`"
             }
             // `{ "x": 1 }`, `import "x.bgo" as "x"`
             Str if what == "a field name" || what == "a name for the file" => {
@@ -746,7 +765,15 @@ impl<'a> Parser<'a> {
     fn fn_stmt(&mut self) -> PResult<StmtKind> {
         self.bump();
         let name = self.ident("a function name")?;
-        self.expect(TokenKind::LParen, "`(`")?;
+        let mut type_params = Vec::new();
+        if self.eat(TokenKind::Lt) {
+            if self.at(TokenKind::Gt) {
+                return Err(self.expected(TYPE_PARAM));
+            }
+            let one = |parser: &mut Self| parser.ident(TYPE_PARAM);
+            type_params = self.comma_list(TokenKind::Gt, "`>`", one)?;
+        }
+        self.expect(TokenKind::LParen, PARAMS)?;
         let params = self.comma_list(TokenKind::RParen, "`)`", Self::param)?;
         let ret = if self.eat(TokenKind::Arrow) {
             Some(self.type_expr()?)
@@ -756,6 +783,7 @@ impl<'a> Parser<'a> {
         let body = self.block()?;
         Ok(StmtKind::Fn {
             name,
+            type_params,
             params,
             ret,
             body,
@@ -1893,6 +1921,50 @@ mod tests {
         );
         assert_eq!(dump("fn(x) { x }(1)"), "(call (lambda (x) (block x)) 1)");
         assert_eq!(dump("let g: fn() = h"), "(let g: fn() h)");
+    }
+
+    #[test]
+    fn functions_with_names_for_types() {
+        assert_eq!(
+            dump("fn first<T>(xs: list<T>) -> T? { xs[0] }"),
+            "(fn first<T>(xs: list<T>) -> T? (block (index xs 0)))"
+        );
+        assert_eq!(
+            dump("fn pairs<A,\n  B,\n>(a: A, b: fn(A) -> B) { a }"),
+            "(fn pairs<A, B>(a: A, b: fn(A) -> B) (block a))"
+        );
+        assert_eq!(
+            dump("let a = first<int?>([]) < first<list<int>>(b)"),
+            "(let a (< (call first <int?> (list)) (call first <list<int>> b)))"
+        );
+        for (source, error) in [
+            (
+                "fn first<T, 1>(x: T) { x }",
+                "expected a name for a type, such as `T`, found `1`",
+            ),
+            (
+                "fn first<\"T\">(x: T) { x }",
+                "expected a name for a type, such as `T`, found `\"T\"`",
+            ),
+            (
+                "fn first[T](x: T) { x }",
+                "expected `(`, found `[`; names for types stand in `<` and `>`, as in `fn first<T>(xs: list<T>)`",
+            ),
+            (
+                "let first = fn<T>(x: T) { x }",
+                "expected `(`, found `<`; names for types follow the name of a function, as in `fn first<T>(xs: list<T>)`",
+            ),
+            (
+                "fn first<T: int>(x: T) { x }",
+                "expected `,` or `>`, found `:`; it stands for any type that the function can work with, without a condition",
+            ),
+            (
+                "type Pair<T> = { a: T, b: T }",
+                "expected `=`, found `<`; only a function has names for types, as in `fn first<T>(xs: list<T>)`",
+            ),
+        ] {
+            assert_eq!(errors(source), [error], "{source}");
+        }
     }
 
     #[test]

@@ -1304,6 +1304,9 @@ let t = from_rows([{ a: 1, b: \"x\" }])
 :type t |> where(a > 0) |> select(b)
 :type 1 + 2.5
 :type fn(n: int) { [n] }
+fn first_of<T>(xs: list<T>, n: int = 0) -> T? { xs[n] }
+:type first_of
+:type first_of([1.5])
 :help ends_with
 :type let y = 1
 :type
@@ -1322,6 +1325,8 @@ print(\"not reached\")
 table<{b: string}>
 float
 fn(n: int) -> list<int>
+fn(xs: list<T>, n: int) -> T?
+float?
 string:
   ends_with(s, part)
 ";

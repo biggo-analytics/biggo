@@ -771,10 +771,9 @@ impl Cx<'_> {
     /// asked for.
     pub(crate) fn offer_columns(&mut self, span: Span, schema: &Schema) {
         if self.asked_at(span) && self.names.is_none() {
-            let columns = schema.fields.iter().map(|field| Named {
-                name: field.name.clone(),
-                kind: NameKind::Column,
-                ty: Type::from_col(field.ty),
+            let columns = schema.fields.iter().map(|field| {
+                let ty = Type::from_col(field.ty);
+                Named::new(field.name.clone(), NameKind::Column, &ty)
             });
             self.offer(Place::Member, columns.collect());
         }

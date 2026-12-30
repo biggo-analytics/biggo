@@ -52,13 +52,15 @@ statement = import | type_decl | let | fn_decl | expr
 import    = "import" STRING [ "as" NAME ]
 type_decl = "type" NAME "=" type
 let       = "let" NAME [ ":" type ] "=" expr
-fn_decl   = "fn" NAME "(" [ param { "," param } [ "," ] ] ")" [ "->" type ] block
+fn_decl   = "fn" NAME [ names ] "(" [ param { "," param } [ "," ] ] ")" [ "->" type ] block
+names     = "<" NAME { "," NAME } [ "," ] ">"
 param     = NAME ":" type [ "=" expr ]
 ```
 
 - `import` and `type_decl` are allowed only at the top level of a file, and `import` must come
   before any other statement. `as` is a word of the language only here, on the line of the path
 - `fn` followed by `NAME` is a function declaration; `fn` followed by `(` is a lambda (an expression)
+- Only a declaration at the top level of a file can have `names`. They are types within it
 - Statements are separated by newlines. There is no `;`
 
 ### Newlines

@@ -1064,6 +1064,7 @@ that `biggo help match` and `biggo help '??'` find them.
 | --- | --- |
 | `let name = value`, `let name: int = value` | Gives a value a [name](02-language.md#variables) |
 | `fn name(x: int) -> int { ... }` | Declares a [function](02-language.md#functions) |
+| `fn name<T>(xs: list<T>) -> T { ... }` | Declares one [for values of any type](02-language.md#functions-for-values-of-any-type). `name<int>(xs)` says which, where the arguments do not |
 | `fn(x) { ... }` | A function without a name, to pass to [another one](02-language.md#lambda-and-functions-as-values) |
 | `type Name = { column: type, ... }` | Names a [record type](03-types.md), such as that of the rows of a file |
 | `{ ...record, field: value }` | A [record](02-language.md#record) made from another one, with the fields that are written out new or replaced |

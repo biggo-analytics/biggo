@@ -251,6 +251,11 @@ print(apply_all(5, scale_by(ops["double"] ?? 1), scale_by(ops["triple"] ?? 1)))
 30
 ```
 
+A function declared as `fn first_of<T>(xs: list<T>) -> T?` is
+[for values of any type](02-language.md#functions-for-values-of-any-type). It has no type of its own
+that could be written here. For the types of a call it is an ordinary function, such as one of type
+`fn(list<int>) -> int?`, and can stand where that is wanted.
+
 ## Automatic conversions
 
 The compiler converts values for you only when **no information is lost**. There are 4 directions:
@@ -416,6 +421,8 @@ Cases where the compiler asks you to state the type yourself:
 - An empty list or an empty map: `let xs: list<int> = []`
 - A recursive function: you must write `-> T`
 - A lambda that is not in a context that gives the type of its parameter
+- A function for values of any type, called with arguments that do not say which:
+  `first_of([])` → `first_of<int>([])`
 
 ## Comparison and equality
 

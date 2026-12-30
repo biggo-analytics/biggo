@@ -1,0 +1,83 @@
+(import "lib/lists.bgo" lists)
+(let step 10)
+(call print (call later (list 1 2)) (call later (list "a")))
+(fn first_of<T>(xs: list<T>) -> T?
+  (block (if (== (call len xs) 0) (block null) (block (index xs 0)))))
+(call print
+  (call first_of (list 3 4))
+  (call first_of (list "a"))
+  (call first_of (list (list 1) (list 2)))
+  (call first_of <int> (list)))
+(fn larger<T>(a: T, b: T) -> T (block (if (> a b) (block a) (block b))))
+(call print
+  (call larger 1 2.5)
+  (call larger 1.5d 2)
+  (call larger "a" "b")
+  (call larger @2026-01-01 @2026-02-01))
+(fn or_else<T>(x: T?, other: T) -> T (block (?? x other)))
+(call print
+  (call or_else null 5)
+  (call or_else (call first_of <string> (list)) "none")
+  (call or_else <float> null 1))
+(fn pairs<A, B>(xs: list<A>, f: fn(A) -> B) -> list<{from: A, to: B}>
+  (block
+    (let pair (lambda (x: A) (block (record (from: x) (to: (call f x))))))
+    (call map xs pair)))
+(call print
+  (call pairs (f: (lambda (n) (block (* n 1.5)))) (xs: (list 1 2)))
+  (call pairs (list "ab") (lambda (s) (block (call length s)))))
+(fn keys_with<K, V>(m: map<K, V>, value: V) -> list<K>
+  (block
+    (|>
+      (call keys m)
+      (call filter (lambda (k) (block (?? (== (index m k) value) false)))))))
+(call print
+  (call keys_with (map ("a" 1) ("b" 2)) 2)
+  (call keys_with (map (@2026-01-01 "new year")) "new year"))
+(fn twice<T>(x: T) (block (* x 2)))
+(call print
+  (call map (list 1 2) twice)
+  (call map (list 1.5) twice)
+  (call pairs (list 2d) twice))
+(fn count_down<T>(x: T, n: int) -> string
+  (block
+    (if
+      (== n 0)
+      (block "done")
+      (block (text "" n " " (call count_on x (- n 1)) "")))))
+(fn count_on<T>(x: T, n: int) -> string
+  (block (+ (call count_down x n) (call first_text (list x)))))
+(fn first_text<T>(xs: list<T>) -> string (block (text " " (index xs 0) "")))
+(call print (call count_down 1.5 3) (call count_down "a" 1))
+(fn later<T>(xs: list<T>) -> int (block (* (call len xs) step)))
+(fn with_share<T>(t: table<T>)
+  (block
+    (|> t
+      (call window (total: (call sum qty)))
+      (call derive (share: (/ qty total)))
+      (call drop total))))
+(let sales
+  (call from_rows
+    (list (record (region: "north") (qty: 3)) (record (region: null) (qty: 1)))))
+(let costs
+  (call from_rows
+    (list
+      (record (day: @2026-01-01) (qty: 2.5))
+      (record (day: @2026-01-02) (qty: 7.5)))))
+(call print
+  (|>
+    (call with_share sales)
+    (call derive
+      (more: (call larger qty 2))
+      (region: (call or_else region "?")))))
+(call print (|> costs (call with_share)))
+(fn stacked<T>(a: table<T>, b: table<T>) -> table<T> (block (call union a b)))
+(call print
+  (|> (call stacked costs (|> costs (call where (> qty 5)))) (call count)))
+(call print
+  (call (. lists every_other) (list "a" "b" "c"))
+  (call (. lists nth) (list 1 2) (n: 1))
+  (call (. lists nth) (list "x")))
+(call print
+  (|> (call (. lists load) <{name: string}> "customers.csv") (call count)))
+(call print (call (. lists nth) (list true) 5))

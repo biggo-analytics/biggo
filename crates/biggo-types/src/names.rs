@@ -256,7 +256,7 @@ impl Cx<'_> {
         }
         let top = self.checker.scope.values.iter().rev();
         let functions = top.filter(|(_, top)| match top {
-            Top::Function(_) => true,
+            Top::Function(_) | Top::Generic(_) => true,
             Top::Global(_, ty) => matches!(ty, Type::Fn(_)),
             Top::Module(_) => false,
         });

@@ -1,0 +1,14 @@
+// Functions for lists and tables of any type.
+let step = 2
+
+fn every_other<T>(xs: list<T>) -> list<T> {
+  map(filter(range(len(xs)), fn(i) { i % step == 0 }), fn(i) { xs[i] })
+}
+
+fn nth<T>(xs: list<T>, n: int = 0) -> T {
+  if n >= len(xs) { fail(f"there is no item {n}") }
+  xs[n]
+}
+
+// The functions that a program makes of this one are this file's: so is the folder of the data.
+fn load<T>(name: string) { read_csv<T>("../data/" + name) }
