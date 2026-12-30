@@ -61,3 +61,10 @@
 (call print (|> sales (call where (== region "north"))))
 (let qty 5)
 (call print (|> sales (call where (> price qty))))
+(let several
+  (|> sales
+    (call where (== regoin "north"))
+    (call sort qyt)
+    (call take "5")
+    (call select prodct)))
+(call print (|> several (call where (> anything 1))))

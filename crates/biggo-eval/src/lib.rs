@@ -18,7 +18,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-use biggo_syntax::ast::StmtKind;
+use biggo_syntax::ast::{Ast, StmtKind};
 use biggo_syntax::{Diagnostic, Interner, SourceFile, Span, shown_path};
 use biggo_types::hir::{Builtin, Expr, ExprKind, Program};
 use biggo_types::{Checked, Checker, Names, Type};
@@ -231,6 +231,21 @@ impl<W: Write> Session<W> {
     /// its statements with syntax errors are left out, and so is a file that cannot be
     /// imported.
     pub fn names_at(&mut self, source: &str, offset: u32) -> Option<Names> {
+        let ast = self.parse_leniently(source);
+        self.checker.names_at(&ast, &mut self.interner, offset)
+    }
+
+    /// The expressions of `source` with their types, as `Checker::types_in` gives them. `source`
+    /// need not pass, as for `names_at`.
+    pub fn types_in(&mut self, source: &str) -> (Ast, Vec<Option<Type>>) {
+        let ast = self.parse_leniently(source);
+        let types = self.checker.types_in(&ast, &mut self.interner);
+        (ast, types)
+    }
+
+    /// The statements of `source` that have no syntax errors, with the definitions of the files
+    /// that it imports in reach, except those of a file that has errors.
+    fn parse_leniently(&mut self, source: &str) -> Ast {
         let dir = self.vm.base_dir().to_path_buf();
         let from = Source {
             name: "",
@@ -244,8 +259,7 @@ impl<W: Write> Session<W> {
                 self.import(from, path, stmt.span, &mut Vec::new()).ok();
             }
         }
-        self.checker
-            .names_at(&parsed.ast, &mut self.interner, offset)
+        parsed.ast
     }
 
     /// Checks `source` and the files it imports, then runs them, the imported files first.

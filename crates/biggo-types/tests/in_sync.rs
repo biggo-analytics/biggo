@@ -77,9 +77,11 @@ fn the_grammar_lists_every_builtin_function() {
             "`{name}` is missing from the grammar"
         );
     }
-    // The script that writes the list can also find too much.
-    assert!(
-        !grammar.contains("|listed|"),
-        "`listed` is a hidden function"
-    );
+    // The script that writes the list can also find too much, such as a hidden function.
+    let list = grammar.split("support.function.biggo").nth(1).unwrap();
+    let list = list.split_once("\\\\b(").unwrap().1;
+    for name in list.split(')').next().unwrap().split('|') {
+        let known = biggo_types::builtin_names().contains(&name);
+        assert!(known, "the grammar takes `{name}` for a built-in function");
+    }
 }

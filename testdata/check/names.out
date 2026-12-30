@@ -291,3 +291,27 @@ error: `qty` is both a column of this table and a variable; rename the variable
    |
 58 | print(sales |> where(price > qty))
    |                              ^^^
+
+error: there is no column or variable `regoin`; did you mean `region`?
+  --> check/names.bgo:63:12
+   |
+63 |   |> where(regoin == "north")
+   |            ^^^^^^
+
+error: there is no column or variable `qyt`; did you mean `qty`?
+  --> check/names.bgo:64:11
+   |
+64 |   |> sort(qyt)
+   |           ^^^
+
+error: the number of rows must be int, found string
+  --> check/names.bgo:65:11
+   |
+65 |   |> take("5")
+   |           ^^^
+
+error: the table has no column `prodct`; did you mean `product`?
+  --> check/names.bgo:66:13
+   |
+66 |   |> select(prodct)
+   |             ^^^^^^

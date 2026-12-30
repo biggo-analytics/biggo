@@ -218,6 +218,10 @@
         {
           "name": "keyword.operator.nullable.biggo",
           "match": "\\?"
+        },
+        {
+          "name": "keyword.operator.spread.biggo",
+          "match": "\\.\\.\\."
         }
       ]
     }

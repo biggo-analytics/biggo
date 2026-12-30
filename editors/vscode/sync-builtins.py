@@ -10,10 +10,12 @@ root = pathlib.Path(__file__).resolve().parents[2]
 functions = (root / "crates/biggo-plan/src/expr.rs").read_text()
 verbs = (root / "crates/biggo-types/src/verbs.rs").read_text()
 
-# Scalar and aggregate functions are declared as `Variant => "name"`, and window functions as
-# `(WindowFn::Variant, "name")`. Those that are `hidden` have no name in a program.
-functions = re.sub(r"\n    hidden \{.*?\}", "", functions, flags=re.S)
-names = set(re.findall(r'=> "([a-z_0-9]+)"', functions))
+# Scalar and aggregate functions are declared as `Variant => "name"` inside `functions! { ... }`,
+# and window functions as `(WindowFn::Variant, "name")`. Those that are `hidden` have no name in
+# a program.
+declared = "".join(re.findall(r"^functions! \{\n(.*?)^\}", functions, re.S | re.M))
+declared = re.sub(r"\n    hidden \{.*?\}", "", declared, flags=re.S)
+names = set(re.findall(r'=> "([a-z_0-9]+)"', declared))
 names |= set(re.findall(r'\(WindowFn::\w+, "([a-z_0-9]+)"\)', functions))
 # The other built-in functions are the strings of the `VERBS` list.
 listed = re.search(r"const VERBS: \[&str; \d+\] = \[(.*?)\];", verbs, re.S).group(1)

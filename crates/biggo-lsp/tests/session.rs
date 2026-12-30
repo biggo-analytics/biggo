@@ -267,6 +267,44 @@ fn hover_shows_the_type_under_the_cursor() {
     assert_eq!(hover(5), "none");
 }
 
+/// An error hides the type of what is wrong, and of nothing else.
+#[test]
+fn hover_works_in_a_file_with_errors() {
+    let text = "\
+let t = from_rows([{ region: \"n\", qty: 5 }])
+let big = t |> where(qyt > 1) |> sort(qty)
+let more = big |> derive(half = qty / 2)
+let n = 1 +
+print(more)
+";
+    let at = |id, line, character| {
+        let params = json!({
+            "textDocument": { "uri": "file:///demo.bgo" },
+            "position": { "line": line, "character": character },
+        });
+        request(id, "textDocument/hover", params)
+    };
+    let replies = exchange(vec![
+        open(text),
+        at(1, 0, 40),
+        at(2, 1, 22),
+        at(3, 1, 39),
+        at(4, 4, 8),
+        at(5, 3, 8),
+    ]);
+    let hover = |index: usize| {
+        replies[index]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap_or("none")
+    };
+    assert_eq!(hover(1), "```\nint\n```");
+    assert_eq!(hover(2), "none");
+    assert_eq!(hover(3), "```\nint\n```");
+    let table = "```\ntable<{region: string, qty: int, half: float}>\n```";
+    assert_eq!(hover(4), table);
+    assert_eq!(hover(5), "```\nint\n```");
+}
+
 #[test]
 fn formats_a_document() {
     let params = json!({ "textDocument": { "uri": "file:///demo.bgo" }, "options": {} });

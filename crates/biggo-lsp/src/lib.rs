@@ -3,6 +3,7 @@
 //! can be written at the cursor, and formatting. It speaks the Language Server Protocol, JSON-RPC
 //! messages framed by a `Content-Length` header.
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -20,8 +21,9 @@ use serde_json::{Value, json};
 struct Document {
     text: String,
     diagnostics: Vec<Diagnostic>,
-    /// The tree and the type of each of its expressions, when the file has no errors.
-    checked: Option<(Ast, Vec<Option<Type>>)>,
+    /// The tree and the type of each of its expressions, once they are known. In a file with
+    /// errors they are only worked out when they are asked for.
+    types: OnceCell<(Ast, Vec<Option<Type>>)>,
     /// The files it imports, directly or through others, whether they are there or not.
     imports: HashSet<PathBuf>,
 }
@@ -65,14 +67,14 @@ impl Document {
         Self {
             text,
             diagnostics: Vec::new(),
-            checked: None,
+            types: OnceCell::new(),
             imports: HashSet::new(),
         }
     }
 
     /// Analyzes the text in `session`, which finds the files it imports.
     fn analyze(&mut self, mut session: Session<io::Sink>) {
-        self.checked = None;
+        self.types = OnceCell::new();
         let parsed = biggo_syntax::parse(&self.text, &mut Interner::new());
         if !parsed.diagnostics.is_empty() {
             // What the text imported before its last slip is a better guess than nothing.
@@ -83,7 +85,7 @@ impl Document {
         self.imports = session.into_asked_for();
         self.diagnostics = match checked {
             Ok(Ok(checked)) => {
-                self.checked = Some((parsed.ast, checked.types));
+                self.types = OnceCell::from((parsed.ast, checked.types));
                 Vec::new()
             }
             // Errors in an imported file show where this file imports it.
@@ -135,15 +137,17 @@ impl Document {
         Some(self.text.len() as u32)
     }
 
-    /// The smallest expression that contains `offset`, with its type.
-    fn type_at(&self, offset: u32) -> Option<(Span, &Type)> {
-        let (ast, types) = self.checked.as_ref()?;
+    /// The smallest expression that contains `offset`, with its type, unless an error hides it.
+    /// `session` finds the files that the text imports.
+    fn type_at(&self, offset: u32, mut session: Session<io::Sink>) -> Option<(Span, &Type)> {
+        let (ast, types) = self.types.get_or_init(|| session.types_in(&self.text));
         let candidates = ast.expr_ids().filter_map(|id| {
             let span = ast.span(id);
             let ty = types[id.index()].as_ref()?;
             (span.start <= offset && offset <= span.end).then_some((span, ty))
         });
-        candidates.min_by_key(|(span, _)| span.end - span.start)
+        let smallest = candidates.min_by_key(|(span, _)| span.end - span.start);
+        smallest.filter(|(_, ty)| !ty.is_error())
     }
 }
 
@@ -538,7 +542,7 @@ impl<W: Write> Server<W> {
             let uri = params.pointer("/textDocument/uri")?.as_str()?;
             let document = self.documents.get(uri)?;
             let offset = document.offset(params.get("position")?)?;
-            let (span, ty) = document.type_at(offset)?;
+            let (span, ty) = document.type_at(offset, self.session(uri))?;
             Some(json!({
                 "contents": { "kind": "markdown", "value": format!("```\n{ty}\n```") },
                 "range": document.range(span),

@@ -394,7 +394,7 @@ impl Cx<'_> {
         if let Some(result) = self.value_builtin(call) {
             return Some(result);
         }
-        Some(match call.name {
+        let mut result = match call.name {
             "print" => self.print(call),
             "read_csv" => self.read(call, Format::Csv),
             "read_parquet" => self.read(call, Format::Parquet),
@@ -461,7 +461,18 @@ impl Cx<'_> {
                     _ => self.no_rows_to_work_on(call),
                 }
             }
-        })
+        };
+        // A step that picks or orders rows has the columns of its input whatever is wrong with
+        // it, so that the steps after it are checked too.
+        let picks = ["where", "sort", "take", "skip", "tail", "sample"].contains(&call.name);
+        if picks
+            && matches!(result.kind, ExprKind::Error)
+            && let Some(input) = call.args.first()
+            && let Some(ty @ Type::Table(_)) = &self.types[input.value.index()]
+        {
+            result.ty = ty.clone();
+        }
+        Some(result)
     }
 
     /// Reports an aggregate or a window function where there are no rows for it.

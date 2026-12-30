@@ -202,6 +202,18 @@ impl Checker {
         Ok(checked?.types[expr.index()].clone())
     }
 
+    /// The type of each expression of `ast`, indexed by `ExprId::index`, which is `Type::Error`
+    /// where an error hides it. The module need not pass, and the checker is left exactly as it
+    /// was.
+    pub fn types_in(&mut self, ast: &Ast, interner: &mut Interner) -> Vec<Option<Type>> {
+        let saved = self.mark();
+        let mut cx = Cx::new(self, ast, interner);
+        cx.module();
+        let types = cx.types;
+        self.rewind(saved);
+        types
+    }
+
     /// The names that can be written at byte `offset` of `ast`, if a name, a field, or a type
     /// is written there. The module need not pass, and the checker is left exactly as it was.
     pub fn names_at(&mut self, ast: &Ast, interner: &mut Interner, offset: u32) -> Option<Names> {
@@ -256,7 +268,7 @@ pub(crate) struct Cx<'a> {
     pub(crate) frames: Vec<Frame>,
     /// The tables whose columns are in scope: one entry per enclosing table operation.
     pub(crate) columns: Vec<ColumnScope>,
-    types: Vec<Option<Type>>,
+    pub(crate) types: Vec<Option<Type>>,
     /// An argument that was checked to see which function a call means, kept for the
     /// function that then checks the call, so that it is not checked twice.
     pub(crate) peeked: Option<(ExprId, Expr)>,

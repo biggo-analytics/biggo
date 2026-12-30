@@ -196,104 +196,110 @@ error: `SELECT` does not begin a statement here; a query starts from a table, as
 34 | SELECT region FROM sales
    | ^^^^^^
 
-error: `from` does not begin a statement here; a file is brought in as in `import "lib.bgo"`
+error: `select` does not begin a statement here; a query starts from a table, as in `sales |> where(qty > 5) |> select(region, qty)`
   --> errors/foreign.bgo:35:1
    |
-35 | from pandas import read_csv
+35 | select * from sales
+   | ^^^^^^
+
+error: `from` does not begin a statement here; a file is brought in as in `import "lib.bgo"`
+  --> errors/foreign.bgo:36:1
+   |
+36 | from pandas import read_csv
    | ^^^^
 
 error: expected `{`, found `=`; `==` compares, and `let x = 1` gives a name its value
-  --> errors/foreign.bgo:36:8
+  --> errors/foreign.bgo:37:8
    |
-36 | if qty = 5 { print(1) }
+37 | if qty = 5 { print(1) }
    |        ^
 
 error: expected `{`, found `:`; a block is written in braces, as in `if a { b }`
-  --> errors/foreign.bgo:37:11
+  --> errors/foreign.bgo:38:11
    |
-37 | if qty > 5: print(1)
+38 | if qty > 5: print(1)
    |           ^
 
 error: `elif` does not begin a statement here; write `else if`
-  --> errors/foreign.bgo:38:1
+  --> errors/foreign.bgo:39:1
    |
-38 | elif qty > 5 { print(1) }
+39 | elif qty > 5 { print(1) }
    | ^^^^
 
 error: `switch` does not begin a statement here; `match x { 1 => "one", _ => "more" }` chooses by value
-  --> errors/foreign.bgo:39:1
+  --> errors/foreign.bgo:40:1
    |
-39 | switch (qty) { 5: print(1) }
+40 | switch (qty) { 5: print(1) }
    | ^^^^^^
 
 error: expected an expression, found `>`; a pipeline is written with `|>`
-  --> errors/foreign.bgo:40:16
+  --> errors/foreign.bgo:41:16
    |
-40 | let y = sales %>% count()
+41 | let y = sales %>% count()
    |                ^
 
 error: `type` is a word of the language; a column, a field or a variable of that name is written in backticks: `type`
-  --> errors/foreign.bgo:41:13
+  --> errors/foreign.bgo:42:13
    |
-41 | print(where(type == "a", in > 5))
+42 | print(where(type == "a", in > 5))
    |             ^^^^
 
 error: `in` is a word of the language; a column, a field or a variable of that name is written in backticks: `in`
-  --> errors/foreign.bgo:41:26
+  --> errors/foreign.bgo:42:26
    |
-41 | print(where(type == "a", in > 5))
+42 | print(where(type == "a", in > 5))
    |                          ^^
 
 error: `in` is a word of the language; a column, a field or a variable of that name is written in backticks: `in`
-  --> errors/foreign.bgo:42:30
+  --> errors/foreign.bgo:43:30
    |
-42 | type Stock = { item: string, in: int, out: int, type: string }
+43 | type Stock = { item: string, in: int, out: int, type: string }
    |                              ^^
 
 error: `type` is a word of the language; a column, a field or a variable of that name is written in backticks: `type`
-  --> errors/foreign.bgo:42:49
+  --> errors/foreign.bgo:43:49
    |
-42 | type Stock = { item: string, in: int, out: int, type: string }
+43 | type Stock = { item: string, in: int, out: int, type: string }
    |                                                 ^^^^
 
 error: `type` is a word of the language; a column, a field or a variable of that name is written in backticks: `type`
-  --> errors/foreign.bgo:43:11
+  --> errors/foreign.bgo:44:11
    |
-43 | let z = { type: "a", id: 1 }
+44 | let z = { type: "a", id: 1 }
    |           ^^^^
 
 error: the fields of a record are written with a colon, as in `{ a: 1 }`, and a variable gets its value as in `let a = 1`
-  --> errors/foreign.bgo:44:14
+  --> errors/foreign.bgo:45:14
    |
-44 | let zz = { a = 1 }
+45 | let zz = { a = 1 }
    |              ^
 
 error: a date has an `@` in front, as in `@2026-01-31`; to subtract, write spaces around `-`
-  --> errors/foreign.bgo:45:29
+  --> errors/foreign.bgo:46:29
    |
-45 | print(sales |> where(day >= 2026-01-31))
+46 | print(sales |> where(day >= 2026-01-31))
    |                             ^^^^^^^^^^
 
 error: expected the path of a file, in quotes, found `lib`
-  --> errors/foreign.bgo:46:8
+  --> errors/foreign.bgo:47:8
    |
-46 | import lib.bgo
+47 | import lib.bgo
    |        ^^^
 
 error: a comment begins with `//`, not with `#`
-  --> errors/foreign.bgo:47:1
+  --> errors/foreign.bgo:48:1
    |
-47 | # a comment of another language, with a quote's end
+48 | # a comment of another language, with a quote's end
    | ^
 
 error: `type` is a word of the language; a column, a field or a variable of that name is written in backticks: `type`
-  --> errors/foreign.bgo:48:5
+  --> errors/foreign.bgo:49:5
    |
-48 | let type = 5
+49 | let type = 5
    |     ^^^^
 
 error: this `(` is never closed
-  --> errors/foreign.bgo:49:12
+  --> errors/foreign.bgo:50:12
    |
-49 | let last = (1 + 2
+50 | let last = (1 + 2
    |            ^

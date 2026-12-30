@@ -529,8 +529,17 @@ impl<'a> Parser<'a> {
         let next = self.peek();
         let only_a_name =
             matches!(self.ast.expr(expr), Expr::Name(_)) && self.ast.span(expr) == first.span;
+        // `select * from t` looks like a product at first.
+        let all_columns = word.eq_ignore_ascii_case("select")
+            && matches!(
+                self.ast.expr(expr),
+                Expr::Binary {
+                    op: BinaryOp::Mul,
+                    ..
+                }
+            );
         // `def f(x)`, and `while (x) {`, whose start looks like a call.
-        if (only_a_name || next.kind == LBrace)
+        if (only_a_name || all_columns || next.kind == LBrace)
             && !matches!(next.kind, Error | Eq)
             && let Some(advice) = foreign::first(word)
         {

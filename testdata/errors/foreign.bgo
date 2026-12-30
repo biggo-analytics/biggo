@@ -32,6 +32,7 @@ return qty
 for row in sales { print(row) }
 while (qty > 5) { print(qty) }
 SELECT region FROM sales
+select * from sales
 from pandas import read_csv
 if qty = 5 { print(1) }
 if qty > 5: print(1)

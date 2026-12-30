@@ -56,3 +56,12 @@ let region = sales |> distinct(region)
 print(sales |> where(region == "north"))
 let qty = 5
 print(sales |> where(price > qty))
+
+// A step that picks or orders rows has the columns of its input, whatever is wrong with it, so
+// that the steps after it are checked too.
+let several = sales
+  |> where(regoin == "north")
+  |> sort(qyt)
+  |> take("5")
+  |> select(prodct)
+print(several |> where(anything > 1))
