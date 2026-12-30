@@ -54,24 +54,24 @@ read_csv<Sale>("docs/data/sales.csv")
 
 ## Getting started
 
-You need Rust (tested with 1.99) and the system's C compiler.
+On macOS and Linux, this puts the latest release in `~/.local/bin`, after checking it against the
+checksums of the release. The [releases](https://github.com/biggo-analytics/biggo/releases) also have an
+executable for Windows.
 
 ```sh
-git clone https://github.com/biggo-analytics/biggo.git && cd biggo
-cargo build --release
-cp target/release/biggo ~/.local/bin/      # or anywhere on your PATH
+curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh | sh
 
 biggo run hello.bgo          # run a program
 biggo repl                   # try things one line at a time
 biggo check hello.bgo        # type-check only
 ```
 
-Releases, starting with 0.2.0, come with executables built for macOS, Linux and Windows, so
-that Rust is not needed. This puts the latest one in `~/.local/bin`, after checking it against
-the checksums of the release:
+To build it yourself, you need Rust (tested with 1.99) and the system's C compiler:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh | sh
+git clone https://github.com/biggo-analytics/biggo.git && cd biggo
+cargo build --release
+cp target/release/biggo ~/.local/bin/      # or anywhere on your PATH
 ```
 
 Read on: [Getting started](docs/01-getting-started.md)

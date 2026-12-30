@@ -218,10 +218,7 @@ fn the_last_of_several_texts_counts() {
     let replies = exchange(messages);
     let reports = reports(&replies);
     assert!(reports.len() <= 201);
-    assert_eq!(
-        reports.last().unwrap().1,
-        ["undefined name `m`"]
-    );
+    assert_eq!(reports.last().unwrap().1, ["undefined name `m`"]);
     assert_eq!(replies.last().unwrap()["id"], 1);
 }
 

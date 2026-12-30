@@ -374,6 +374,7 @@ error: cannot convert '12 baht' to an int
   |
 1 | print(to_int("12 baht"))
   |       ^^^^^^^^^^^^^^^^^
+  = `try_to_int` gives null instead
 ```
 
 When the data may hold values that do not convert, use the `try_` form of the function. It has a

@@ -1,16 +1,47 @@
 use std::fmt;
 use std::sync::Arc;
 
+use biggo_syntax::Span;
 use biggo_syntax::ast::BinaryOp;
 
 use crate::schema::{ColType, Scalar};
 use crate::{Name, text};
+
+/// Where in the program something is written, so that an error can point there. Two places are
+/// equal: expressions are the same wherever they stand.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Origin {
+    /// None for what is not in the program, as when the compiler has added it.
+    pub span: Option<Span>,
+    /// The source text, by the number that whoever builds the plan has given it.
+    pub source: u32,
+}
+
+impl PartialEq for Origin {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Origin {
+    pub fn at(span: Span) -> Self {
+        Self {
+            span: Some(span),
+            source: 0,
+        }
+    }
+
+    fn within(self, source: u32) -> Self {
+        Self { source, ..self }
+    }
+}
 
 /// An expression over the columns of one table, evaluated a whole column at a time.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Expr {
     pub kind: ExprKind,
     pub ty: ColType,
+    pub origin: Origin,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -30,7 +61,11 @@ pub enum ExprKind {
 
 impl Expr {
     pub fn new(kind: ExprKind, ty: ColType) -> Self {
-        Self { kind, ty }
+        Self {
+            kind,
+            ty,
+            origin: Origin::default(),
+        }
     }
 
     pub fn column(name: impl Into<Arc<str>>, ty: ColType) -> Self {
@@ -62,7 +97,11 @@ impl Expr {
             ExprKind::Cast(operand) => ExprKind::Cast(boxed(operand)),
             ExprKind::Call(func, args) => ExprKind::Call(*func, args.iter().map(f).collect()),
         };
-        Expr::new(kind, self.ty)
+        Expr {
+            kind,
+            ty: self.ty,
+            origin: self.origin,
+        }
     }
 
     pub fn for_each_child(&self, f: &mut impl FnMut(&Expr)) {
@@ -104,12 +143,15 @@ impl Expr {
         }
     }
 
-    /// Replaces every parameter with its value.
-    pub fn bind(&self, params: &[Scalar]) -> Expr {
-        match &self.kind {
+    /// Replaces every parameter with its value. The expression is written in the text that has
+    /// the number `source`.
+    pub fn bind(&self, params: &[Scalar], source: u32) -> Expr {
+        let mut bound = match &self.kind {
             ExprKind::Param(index) => Expr::literal(params[*index].clone(), self.ty),
-            _ => self.map_children(&mut |child| child.bind(params)),
-        }
+            _ => self.map_children(&mut |child| child.bind(params, source)),
+        };
+        bound.origin = self.origin.within(source);
+        bound
     }
 
     /// Whether evaluating the expression can stop the program with an error, as integer
@@ -383,6 +425,39 @@ functions! {
 }
 
 impl ScalarFn {
+    /// The function that gives null where this one stops the program.
+    fn lenient(self) -> Option<Self> {
+        Some(match self {
+            Self::ToInt => Self::TryToInt,
+            Self::ToFloat => Self::TryToFloat,
+            Self::ToDecimal => Self::TryToDecimal,
+            Self::ToBool => Self::TryToBool,
+            Self::ToDate => Self::TryToDate,
+            Self::ToDateTime => Self::TryToDateTime,
+            Self::ParseDate => Self::TryParseDate,
+            Self::ParseDateTime => Self::TryParseDateTime,
+            _ => return None,
+        })
+    }
+
+    /// What to write in place of a call that has stopped at `argument`.
+    pub fn alternative(self, argument: &Scalar) -> Option<String> {
+        let lenient = self.lenient()?.name();
+        let number = match argument {
+            Scalar::Str(text) if matches!(self, Self::ToInt | Self::ToFloat | Self::ToDecimal) => {
+                text::parse_number(text, '.')
+            }
+            _ => None,
+        };
+        Some(match number {
+            Some(number) => format!(
+                "`{lenient}` gives null instead, and `parse_number` reads it as {}",
+                Scalar::Float(number)
+            ),
+            None => format!("`{lenient}` gives null instead"),
+        })
+    }
+
     /// Whether the function can stop the program for some value, as `to_int` does for a
     /// string that is no number. A function counts as one that can unless it is listed here
     /// as safe: to forget a new function then costs a little speed, and never a wrong error.
@@ -482,6 +557,20 @@ pub struct AggCall {
     /// What the aggregate takes besides its column: see `AggFn::extra`.
     pub arg2: Option<Expr>,
     pub ty: ColType,
+    pub origin: Origin,
+}
+
+impl AggCall {
+    /// As `Expr::bind`.
+    pub fn bind(&self, params: &[Scalar], source: u32) -> Self {
+        let bind = |arg: &Option<Expr>| arg.as_ref().map(|arg| arg.bind(params, source));
+        Self {
+            arg: bind(&self.arg),
+            arg2: bind(&self.arg2),
+            origin: self.origin.within(source),
+            ..self.clone()
+        }
+    }
 }
 
 impl AggFn {
@@ -610,6 +699,18 @@ pub struct WindowCall {
     pub arg: Option<Expr>,
     pub offset: usize,
     pub ty: ColType,
+    pub origin: Origin,
+}
+
+impl WindowCall {
+    /// As `Expr::bind`.
+    pub fn bind(&self, params: &[Scalar], source: u32) -> Self {
+        Self {
+            arg: self.arg.as_ref().map(|arg| arg.bind(params, source)),
+            origin: self.origin.within(source),
+            ..self.clone()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

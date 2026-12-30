@@ -20,6 +20,8 @@ pub fn shown_path(path: impl AsRef<Path>) -> String {
 pub struct Diagnostic {
     pub span: Span,
     pub message: String,
+    /// What else helps to find the cause, shown below the source line.
+    pub notes: Vec<String>,
 }
 
 impl Diagnostic {
@@ -27,6 +29,7 @@ impl Diagnostic {
         Self {
             span,
             message: message.into(),
+            notes: Vec::new(),
         }
     }
 }
@@ -76,12 +79,15 @@ impl<'a> SourceFile<'a> {
         let message: Vec<_> = diag.message.split('\n').map(visible).collect();
         let number = (line + 1).to_string();
         let gutter = " ".repeat(number.len());
+        let notes = diag.notes.iter();
+        let notes = notes.map(|note| format!("{gutter} = {}\n", visible(note)));
+        let notes: String = notes.collect();
         format!(
             "error: {message}\n\
              {gutter}--> {name}:{number}:{column}\n\
              {gutter} |\n\
              {number} | {line_text}\n\
-             {gutter} | {pad}{carets}\n",
+             {gutter} | {pad}{carets}\n{notes}",
             message = message.join("\n"),
             name = self.name,
             column = before.chars().count() + 1,

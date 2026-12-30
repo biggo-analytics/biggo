@@ -299,7 +299,7 @@ fn of_text(
 ) -> Result<Guess> {
     let text = Text::of(crate::open(path, shown)?, shown)?;
     if text.is_empty() {
-        return Err(Error(format!("{shown} is empty")));
+        return Err(Error::new(format!("{shown} is empty")));
     }
     text.read(shown, |text| infer(text, shown))
 }
@@ -339,7 +339,7 @@ fn infer_csv(text: &[u8], shown: &str, known: &Known) -> Result<Guess> {
             let (text, _, malformed) = encoding.decode(text);
             if malformed {
                 let name = encoding.name().to_ascii_lowercase();
-                return Err(Error(format!("{shown} is not {name} text")));
+                return Err(Error::new(format!("{shown} is not {name} text")));
             }
             decoded = text.into_owned();
             decoded.as_bytes()
@@ -377,13 +377,13 @@ fn infer_csv(text: &[u8], shown: &str, known: &Known) -> Result<Guess> {
     start = rows.last().map_or(table, |row| row.end);
     let whole = start == data.len();
     if std::str::from_utf8(&data[..start]).is_err() {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "{shown} is not UTF-8 text; if it is in another encoding, name it, \
              as in `--encoding tis-620`"
         )));
     }
     let Some(first) = rows.first() else {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "{shown} has nothing after the {} lines that `--skip` passes over",
             known.skip
         )));
@@ -404,7 +404,7 @@ fn infer_csv(text: &[u8], shown: &str, known: &Known) -> Result<Guess> {
             continue;
         }
         if values.len() != columns.len() {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "{shown}, line {}: the row has {} fields, but the first row has {}; \
                  if the delimiter is not {:?}, name it with `--delimiter`",
                 line_of(data, row.start),
@@ -440,7 +440,7 @@ fn sample_objects(text: &[u8], shown: &str) -> Result<(Vec<Object>, bool)> {
     let bad = |place: String, item: &[u8]| {
         let start = String::from_utf8_lossy(&item[..item.len().min(400)]);
         let start = start.trim_start().lines().next().unwrap_or("").to_string();
-        Error(format!(
+        Error::new(format!(
             "{shown}, {place}: every row must be one JSON object, but this one is {}",
             shortened(start.trim_end())
         ))
@@ -558,7 +558,7 @@ fn infer_json(text: &[u8], shown: &str) -> Result<Guess> {
 fn infer_parquet(path: &Path, shown: &str) -> Result<Guess> {
     let file = crate::open(path, shown)?;
     let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
-        .map_err(|err| Error(format!("{shown} is not a Parquet file: {err}")))?;
+        .map_err(|err| Error::new(format!("{shown} is not a Parquet file: {err}")))?;
     let mut notes = Vec::new();
     let mut fields = Vec::new();
     let mut zones = BTreeSet::new();
@@ -649,9 +649,11 @@ fn declared_type(declared: &str) -> Option<DataType> {
 }
 
 fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
-    let fail = |err: rusqlite::Error| Error(format!("{shown}: {err}"));
+    let fail = |err: rusqlite::Error| Error::new(format!("{shown}: {err}"));
     if !path.exists() {
-        return Err(Error(format!("cannot open {shown}: there is no such file")));
+        return Err(Error::new(format!(
+            "cannot open {shown}: there is no such file"
+        )));
     }
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let connection = rusqlite::Connection::open_with_flags(path, flags).map_err(fail)?;
@@ -667,12 +669,14 @@ fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         false => format!("its tables are {}", tables.join(", ")),
     };
     let Some(table) = &known.table else {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "a database needs the name of a table after it; in {shown}, {listed}"
         )));
     };
     if !tables.contains(table) {
-        return Err(Error(format!("{shown} has no table `{table}`; {listed}")));
+        return Err(Error::new(format!(
+            "{shown} has no table `{table}`; {listed}"
+        )));
     }
     let quoted = format!("\"{}\"", table.replace('"', "\"\""));
     let mut columns: Vec<(String, Option<DataType>, bool)> = {
@@ -839,7 +843,7 @@ pub fn format_of(path: &Path) -> Option<Format> {
 /// Works out the columns of the file at `path`, which messages call `shown`.
 pub fn infer(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
     let Some(format) = format_of(path) else {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "cannot tell what kind of file {shown} is from its name; the kinds are known by \
              .csv, .tsv, .txt, .json, .jsonl, .ndjson, .parquet, .xlsx, .xls, .ods, .db, \
              .sqlite and .sqlite3"
@@ -856,7 +860,9 @@ pub fn infer(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         }
     })?;
     if guess.fields.is_empty() {
-        return Err(Error(format!("{shown} has no column that can be declared")));
+        return Err(Error::new(format!(
+            "{shown} has no column that can be declared"
+        )));
     }
     Ok(guess)
 }

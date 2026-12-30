@@ -11,7 +11,8 @@ use crate::bytecode::{Loop, Op, Proto, ScalarSite, TableSite};
 use crate::value::{Decimal, Value};
 use crate::vm::Module;
 
-pub fn compile(function: &Function, module: &Rc<Module>) -> Proto {
+/// `source` is the number of `module` among those of the virtual machine.
+pub fn compile(function: &Function, module: &Rc<Module>, source: u32) -> Proto {
     let proto = Proto {
         name: function.name.clone(),
         params: function.params,
@@ -24,6 +25,7 @@ pub fn compile(function: &Function, module: &Rc<Module>) -> Proto {
         records: Vec::new(),
         schemas: Vec::new(),
         module: module.clone(),
+        source,
     };
     let mut compiler = Compiler {
         proto,

@@ -200,6 +200,7 @@ A line that starts with `:` is a command to the REPL itself:
 | `:help` | Lists these commands |
 | `:help <name>` | What a built-in function does, as [`biggo help`](#biggo-help) prints it |
 | `:type <expr>` | The type of an expression, without running it; for a table, its columns |
+| `:reset` | Forgets every variable, function and type, as in a new session |
 | `:quit` | Leaves, as Ctrl-D does |
 
 ```text

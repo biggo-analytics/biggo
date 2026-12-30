@@ -6,7 +6,7 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, RecordBatch, StringArray};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray};
 use arrow::datatypes::{
     DataType as ArrowType, Date32Type, Decimal128Type, DurationMicrosecondType, Float64Type,
     Int64Type, TimestampMicrosecondType,
@@ -15,8 +15,10 @@ use biggo_plan::read::{self, Read, Unread};
 use biggo_plan::{DataType, Plan, Quoted, ReadOptions, Scalar, Scan, scalar};
 use calamine::{Cell, Data, DataRef, ExcelDateTime, Reader, Sheets, Xlsx, open_workbook_auto};
 use rust_xlsxwriter::{Format, Workbook};
+use unicode_width::UnicodeWidthStr;
 
 use crate::draft::{Draft, Target};
+use crate::expr::to_strings;
 use crate::fields::checked;
 use crate::scan::{Gathered, Piece, Pieces, Shape};
 use crate::{Error, Result, execute, optimize};
@@ -56,7 +58,7 @@ fn corners(range: &str) -> Result<((u32, u32), (u32, u32))> {
         .and_then(|(from, to)| Some((cell_at(from.trim())?, cell_at(to.trim())?)));
     match parsed {
         Some((from, to)) if from.0 <= to.0 && from.1 <= to.1 => Ok((from, to)),
-        _ => Err(Error(format!(
+        _ => Err(Error::new(format!(
             "`range` names the first and the last cell of a block, as in \"B3:F200\"; \
              found {}",
             Quoted(range)
@@ -136,7 +138,7 @@ impl<'w> Rows<'w> {
                 continue;
             }
             if other < row {
-                return Err(Error(self.unordered.clone()));
+                return Err(Error::new(self.unordered.clone()));
             }
             self.ahead = Some(((other, column), value));
             break;
@@ -175,17 +177,17 @@ impl Sheet {
         // Opened first as any file, for the same message as the other readers give.
         crate::open(path, shown)?;
         let workbook = open_workbook_auto(path).map_err(|err| match err {
-            calamine::Error::Msg(_) => Error(format!(
+            calamine::Error::Msg(_) => Error::new(format!(
                 "{shown} is not a workbook by its name; those that can be read are \
                  .xlsx, .xlsm, .xlsb, .xls and .ods"
             )),
-            err => Error(format!("cannot read {shown} as a workbook: {err}")),
+            err => Error::new(format!("cannot read {shown} as a workbook: {err}")),
         })?;
         let names = workbook.sheet_names();
         let name = match sheet {
             Some(sheet) if names.iter().any(|name| name == sheet) => sheet.to_string(),
             Some(sheet) => {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "{shown} has no sheet {}; its sheets are {}",
                     Quoted(sheet),
                     names.join(", ")
@@ -193,7 +195,7 @@ impl Sheet {
             }
             None => match names.first() {
                 Some(first) => first.clone(),
-                None => return Err(Error(format!("{shown} has no sheets"))),
+                None => return Err(Error::new(format!("{shown} has no sheets"))),
             },
         };
         Ok(Sheet {
@@ -218,7 +220,7 @@ impl Sheet {
             Quoted(&name)
         );
         fn failed(shown: &str, name: &str, why: impl std::fmt::Display) -> Error {
-            Error(format!(
+            Error::new(format!(
                 "cannot read sheet {} of {shown}: {why}",
                 Quoted(name)
             ))
@@ -299,7 +301,7 @@ impl Sheet {
 
     /// What to say of a sheet without a row to read.
     pub(crate) fn nothing(&self) -> Error {
-        Error(format!(
+        Error::new(format!(
             "sheet {} of {} has no rows to read",
             Quoted(&self.name),
             self.shown
@@ -415,7 +417,7 @@ fn read(scan: &Scan, shape: &Shape, batches: &mut Vec<RecordBatch>) -> Result<()
             let width = (right - left + 1) as usize;
             if width < names.len() {
                 let columns = if width == 1 { "column" } else { "columns" };
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "sheet {name} of {file} has {width} {columns}, but its row type has {}",
                     names.len()
                 )));
@@ -461,7 +463,7 @@ fn read(scan: &Scan, shape: &Shape, batches: &mut Vec<RecordBatch>) -> Result<()
             value.map_err(|fault| {
                 let place = cell_name((row, places[index]));
                 let what = fault.message(field, "column");
-                Error(format!("{file}, sheet {name}, cell {place}: {what}"))
+                Error::new(format!("{file}, sheet {name}, cell {place}: {what}"))
             })
         })?;
         next = match rows.next(&mut cells) {
@@ -528,7 +530,7 @@ pub fn write_excel(plan: &Arc<Plan>, target: &Target, sheet: &str) -> Result<()>
     let mut workbook = Workbook::new();
     let page = workbook.add_worksheet();
     page.set_name(sheet).map_err(|_| {
-        Error(format!(
+        Error::new(format!(
             "a sheet cannot be named {}: a name has 1 to 31 characters, \
              none of them [ ] : * ? / \\, and no ' at either end",
             Quoted(sheet)
@@ -537,21 +539,26 @@ pub fn write_excel(plan: &Arc<Plan>, target: &Target, sheet: &str) -> Result<()>
     let bold = Format::new().set_bold();
     let day = Format::new().set_num_format("yyyy-mm-dd");
     let moment = Format::new().set_num_format("yyyy-mm-dd hh:mm:ss");
+    let mut widths = Vec::with_capacity(schema.fields.len());
     for (place, field) in schema.fields.iter().enumerate() {
         page.write_string_with_format(0, place as u16, &*field.name, &bold)
             .map_err(refuse)?;
+        widths.push(field.name.width());
     }
+    // The names stay in sight however far down the reader goes.
+    page.set_freeze_panes(1, 0).map_err(refuse)?;
 
     let mut row = 1usize;
     for batch in execute(&optimize(plan))? {
         let batch = batch?;
         if row + batch.num_rows() > SHEET_ROWS {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "a sheet holds {} rows under its header, and the table has more",
                 SHEET_ROWS - 1
             )));
         }
         for (place, column) in batch.columns().iter().enumerate() {
+            widths[place] = widths[place].max(widest(column)?);
             let place = place as u16;
             for index in (0..column.len()).filter(|&index| column.is_valid(index)) {
                 let at = (row + index) as u32;
@@ -559,7 +566,7 @@ pub fn write_excel(plan: &Arc<Plan>, target: &Target, sheet: &str) -> Result<()>
                     ArrowType::Int64 => {
                         let value = column.as_primitive::<Int64Type>().value(index);
                         // A number too large to be kept exactly is written as text.
-                        match value.abs() <= EXACT {
+                        match value.unsigned_abs() <= EXACT as u64 {
                             true => page.write_number(at, place, value as f64),
                             false => page.write_string(at, place, value.to_string()),
                         }
@@ -608,9 +615,31 @@ pub fn write_excel(plan: &Arc<Plan>, target: &Target, sheet: &str) -> Result<()>
         }
         row += batch.num_rows();
     }
+    for (place, width) in widths.into_iter().enumerate() {
+        // A little more than the text takes, as Excel itself leaves.
+        let width = width.clamp(NARROWEST, WIDEST) as f64 + 1.5;
+        page.set_column_width(place as u16, width).map_err(refuse)?;
+    }
     let (file, draft) = Draft::create(target)?;
     workbook.save_to_writer(file).map_err(refuse)?;
     draft.keep()
+}
+
+/// How many letters wide a column of a sheet is at least and at most.
+const NARROWEST: usize = 7;
+const WIDEST: usize = 60;
+
+/// How many letters the widest of the first values of a column takes. Those after them seldom
+/// need more, and to look at every one would take longer than to write them.
+fn widest(column: &ArrayRef) -> Result<usize> {
+    const LOOKED_AT: usize = 1000;
+    let first = column.slice(0, column.len().min(LOOKED_AT));
+    let texts = to_strings(&first)?;
+    let widths = texts.as_string::<i32>().iter().flatten().map(|text| {
+        // A cell shows the lines of its text one after another.
+        text.lines().map(UnicodeWidthStr::width).max().unwrap_or(0)
+    });
+    Ok(widths.max().unwrap_or(0))
 }
 
 #[cfg(test)]

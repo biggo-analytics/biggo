@@ -95,7 +95,7 @@ fn files(scan: &Scan) -> Result<Vec<Scan>> {
     }
     let shown = &*scan.display_path;
     let matches = glob::glob(&pattern).map_err(|err| {
-        Error(format!(
+        Error::new(format!(
             "{} is not a pattern for files: {}",
             Quoted(shown),
             err.msg
@@ -109,7 +109,7 @@ fn files(scan: &Scan) -> Result<Vec<Scan>> {
     let mut found = Vec::new();
     for path in matches {
         let path =
-            path.map_err(|err| Error(format!("cannot look for {shown}: {}", err.error())))?;
+            path.map_err(|err| Error::new(format!("cannot look for {shown}: {}", err.error())))?;
         if path.is_dir() {
             continue;
         }
@@ -124,7 +124,7 @@ fn files(scan: &Scan) -> Result<Vec<Scan>> {
         });
     }
     match found.is_empty() {
-        true => Err(Error(format!("no file matches {shown}"))),
+        true => Err(Error::new(format!("no file matches {shown}"))),
         false => Ok(found),
     }
 }
@@ -334,7 +334,7 @@ impl Shape {
         let mut columns = Vec::with_capacity(self.whole.fields.len());
         for (field, column) in self.read.fields.iter().zip(decoded) {
             if column.null_count() > 0 && !field.ty.nullable {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "column `{0}` of {1} has missing values, but is declared `{2}`; \
                      declare it `{2}?`",
                     field.name,
@@ -375,7 +375,7 @@ impl Shape {
     }
 
     pub(crate) fn missing_column(&self, name: &str, available: &[String]) -> Error {
-        Error(format!(
+        Error::new(format!(
             "{} has no column `{name}`; its columns are {}",
             self.file,
             available.join(", ")
@@ -467,7 +467,7 @@ impl Text {
 
     /// The text of an open file, which messages call `shown`.
     pub(crate) fn of(mut file: File, shown: &str) -> Result<Text> {
-        let fail = |err| Error(format!("cannot read {shown}: {err}"));
+        let fail = |err| Error::new(format!("cannot read {shown}: {err}"));
         // Something that is no file on a disk, such as a pipe, has no length, and can only
         // be read from its start to its end. So has a file that a system makes up as it is
         // read, which is said to be empty.
@@ -494,7 +494,7 @@ impl Text {
     /// An error if another program changed the file since it was opened.
     fn unchanged(&self, shown: &str) -> Result<()> {
         match self {
-            Text::Mapped(data) if data.changed() => Err(Error(format!(
+            Text::Mapped(data) if data.changed() => Err(Error::new(format!(
                 "another program changed {shown} while it was being read"
             ))),
             _ => Ok(()),
@@ -720,7 +720,7 @@ fn declared(
 
 fn parquet_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     fn unreadable(file: &str) -> impl Fn(ParquetError) -> Error {
-        move |err| Error(format!("cannot read {file}: {}", Error::from(err)))
+        move |err| Error::new(format!("cannot read {file}: {}", Error::from(err)))
     }
     // The footer describes the whole file. It is read once and shared by the pieces.
     let metadata = ArrowReaderMetadata::load(&open(scan)?, ArrowReaderOptions::new())
@@ -770,13 +770,13 @@ fn parquet_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                 let mut columns = Vec::with_capacity(names.len());
                 for (name, field) in names.iter().zip(&shape.read.fields) {
                     let column = batch.column_by_name(name);
-                    let column =
-                        column.ok_or_else(|| Error(format!("{file} has no column `{name}`")))?;
+                    let column = column
+                        .ok_or_else(|| Error::new(format!("{file} has no column `{name}`")))?;
                     let values = declared(column, field, shape.zone).map_err(|fault| {
-                        Error(format!("{file}: {}", fault.message(field, "column")))
+                        Error::new(format!("{file}: {}", fault.message(field, "column")))
                     })?;
                     columns.push(values.ok_or_else(|| {
-                        Error(format!(
+                        Error::new(format!(
                             "column `{name}` of {file} holds {}, which cannot be read as {}",
                             column.data_type(),
                             field.ty.dtype.with_article()
@@ -820,12 +820,10 @@ fn sql_value(
 /// The rows of a query on a SQLite database, read by one piece.
 fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let Some(query) = scan.query.clone() else {
-        return Err(Error(
-            "internal error: a SQLite scan without a query".into(),
-        ));
+        return Err(Error::new("internal error: a SQLite scan without a query"));
     };
     if !scan.path.exists() {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "cannot open {}: there is no such file",
             shape.file
         )));
@@ -833,7 +831,7 @@ fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let (path, shape) = (scan.path.clone(), shape.clone());
     let piece = move |batches: &mut Vec<RecordBatch>| {
         use rusqlite::OpenFlags;
-        let fail = |err: rusqlite::Error| Error(format!("{}: {err}", shape.file));
+        let fail = |err: rusqlite::Error| Error::new(format!("{}: {err}", shape.file));
         // No other thread uses the connection, so SQLite does not have to guard it.
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = rusqlite::Connection::open_with_flags(&path, flags).map_err(fail)?;
@@ -854,7 +852,7 @@ fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
             gathered.row(batches, |index, field| {
                 let value = row.get_ref(places[index]).map_err(fail)?;
                 sql_value(value, field, shape.zone).map_err(|fault| {
-                    Error(format!(
+                    Error::new(format!(
                         "{}: {}",
                         shape.file,
                         fault.message(field, "column")

@@ -90,7 +90,7 @@ fn try_to_int(array: &ArrayRef) -> Result<ArrayRef> {
 fn to_bool(col: &Col, strict: bool) -> Result<Col> {
     let single = col.is_scalar();
     let rows = col.values().len();
-    let refuse = |shown: String| Error(format!("cannot convert {shown} to a bool"));
+    let refuse = |shown: String| Error::new(format!("cannot convert {shown} to a bool"));
     let mut built = BooleanBuilder::with_capacity(rows);
     match col.values().data_type() {
         ArrowType::Boolean => {
@@ -266,7 +266,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
             let (rows, single) = shape(args, rows);
             let texts = Strs::new(first);
             let mark = match args.get(1).map(|mark| Strs::new(mark).get(0)) {
-                Some(Some(mark)) => Some(text::decimal_mark(mark).map_err(Error)?),
+                Some(Some(mark)) => Some(text::decimal_mark(mark).map_err(Error::new)?),
                 Some(None) => None,
                 None => Some('.'),
             };
@@ -275,7 +275,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 .collect();
             Ok(result(single, Arc::new(numbers)))
         }
-        other => Err(Error(format!(
+        other => Err(Error::new(format!(
             "internal error: `{}` is not computed here",
             other.name()
         ))),

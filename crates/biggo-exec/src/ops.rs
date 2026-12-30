@@ -350,7 +350,7 @@ pub fn explode(input: BatchIter, column: Arc<str>, separator: Arc<str>) -> Batch
 
 fn column_of(batch: &RecordBatch, name: &str) -> Result<ArrayRef> {
     let column = batch.column_by_name(name).cloned();
-    column.ok_or_else(|| Error(format!("internal error: no column `{name}` in the batch")))
+    column.ok_or_else(|| Error::new(format!("internal error: no column `{name}` in the batch")))
 }
 
 #[cfg(test)]

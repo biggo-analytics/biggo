@@ -25,7 +25,7 @@ pub fn go_on() {
 /// An error if the query is to stop. An operator that may take long asks now and then.
 pub(crate) fn check() -> Result<()> {
     match stopped() {
-        true => Err(Error("stopped".into())),
+        true => Err(Error::new("stopped")),
         false => Ok(()),
     }
 }

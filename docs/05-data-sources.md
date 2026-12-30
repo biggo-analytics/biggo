@@ -16,6 +16,11 @@ them follow the same principles:
   messages and in its results.
 - Reading is lazy: `read_xxx` does not open the file yet. The file is read when the query runs, and
   only the columns the query uses are read.
+- If another program changes a file while a query reads it, the query stops with
+  `another program changed ... while it was being read`, rather than give a result that mixes the old
+  rows with the new. Two ways to change a file do not disturb the query, which reads what was there when
+  it opened the file: to add lines at the end, as to a log, and to put a new file in its place, as biggo
+  itself does when it writes.
 
 | Format | Read | Write | Reads in parallel on multiple cores | Skips unused columns |
 | --- | --- | --- | --- | --- |
@@ -632,8 +637,9 @@ How cells become values:
 - Rows that are wholly empty are passed over, wherever they are.
 
 `write_excel(t, path)` writes a workbook with one sheet, named `Sheet1` unless `sheet` names it:
-the header in bold, numbers as numbers, dates and times as dates that Excel can sort and filter,
-and nulls as empty cells.
+the header in bold, which stays in sight when you scroll down, numbers as numbers, dates and times as
+dates that Excel can sort and filter, and nulls as empty cells. Each column is as wide as its values
+need, up to 60 letters.
 
 - It replaces a workbook that has no other sheet. One that has others, or that cannot be read, is
   left as it is, and the program stops: what somebody put on the other sheets would be lost. The

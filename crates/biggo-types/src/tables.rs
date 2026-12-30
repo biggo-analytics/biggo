@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use biggo_plan::{
-    self as plan, AggCall, AggFn, ColType, DataType, Field, JoinColumn, JoinKind, Scalar, ScalarFn,
-    Schema, SortKey, TableOp, WindowCall, WindowFn,
+    self as plan, AggCall, AggFn, ColType, DataType, Field, JoinColumn, JoinKind, Origin, Scalar,
+    ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn,
 };
 use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp};
@@ -97,6 +97,7 @@ impl Cx<'_> {
             arg: None,
             arg2: None,
             ty: whole,
+            origin: Origin::default(),
         };
         let aggregate = TableOp::Aggregate {
             aggs: vec![("count".into(), rows)],
@@ -322,6 +323,7 @@ impl Cx<'_> {
             arg: None,
             offset: 1,
             ty: number.ty,
+            origin: Origin::default(),
         };
         let window = TableOp::Window {
             partition: Vec::new(),

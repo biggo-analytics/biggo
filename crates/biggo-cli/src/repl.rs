@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, IsTerminal, Write};
+use std::io::{self, BufRead, IsTerminal};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
@@ -14,6 +14,7 @@ const COMMANDS: &str = "\
 :help            this list
 :help <name>     what a built-in function does
 :type <expr>     the type of an expression, without running it; for a table, its columns
+:reset           forget every variable, function and type, as in a new session
 :quit            leave (also Ctrl-D)
 ";
 
@@ -69,24 +70,30 @@ impl Input {
         }
     }
 
-    /// Keeps a finished entry for the arrow keys to bring back.
+    /// Keeps a finished entry for the arrow keys to bring back, in this session and in later
+    /// ones, however this one ends. A session is no worse for failing to.
     fn remember(&mut self, entry: &str) {
-        if let Input::Terminal(editor) = self {
-            let _ = editor.add_history_entry(entry.trim_end());
-        }
-    }
-
-    /// Saves the entries for the next session. A session is no worse for failing to.
-    fn close(&mut self) {
-        if let (Input::Terminal(editor), Some(file)) = (self, history_file()) {
-            let _ = editor.save_history(&file);
+        if let Input::Terminal(editor) = self
+            && let Ok(true) = editor.add_history_entry(entry.trim_end())
+            && let Some(file) = history_file()
+        {
+            let _ = editor.append_history(&file);
         }
     }
 }
 
+/// A session without any definitions, which prints to standard output.
+fn new_session() -> Session<io::Stdout> {
+    let mut session = Session::new(io::stdout());
+    if io::stdout().is_terminal() {
+        session.vm().set_screen(crate::screen_width);
+    }
+    session
+}
+
 /// Runs a line that starts with `:`, which is for the REPL itself and not biggo code.
 /// Returns whether the session goes on.
-fn command<W: Write>(session: &mut Session<W>, line: &str) -> bool {
+fn command(session: &mut Session<io::Stdout>, line: &str) -> bool {
     let (word, rest) = match line.split_once(char::is_whitespace) {
         Some((word, rest)) => (word, rest.trim()),
         None => (line, ""),
@@ -98,6 +105,7 @@ fn command<W: Write>(session: &mut Session<W>, line: &str) -> bool {
             Some(entry) => print!("{entry}"),
             None => eprintln!("{}", help::unknown(name)),
         },
+        (":reset", "") => *session = new_session(),
         (":type", "") => eprintln!("`:type` takes an expression, as in `:type 1 + 2`"),
         (":type", source) => match session.type_of(NAME, source) {
             Ok(Some(ty)) => println!("{ty}"),
@@ -122,10 +130,7 @@ pub fn repl() -> u8 {
             return 1;
         }
     };
-    let mut session = Session::new(io::stdout());
-    if io::stdout().is_terminal() {
-        session.vm().set_screen(crate::screen_width);
-    }
+    let mut session = new_session();
     if matches!(input, Input::Terminal(_)) {
         signals::at_prompt();
         let version = env!("CARGO_PKG_VERSION");
@@ -133,7 +138,7 @@ pub fn repl() -> u8 {
     }
 
     let mut entry = String::new();
-    let status = loop {
+    loop {
         let prompt = if entry.is_empty() { ">> " } else { ".. " };
         let line = match input.line(prompt) {
             Ok(Line::Text(line)) => Some(line),
@@ -144,7 +149,7 @@ pub fn repl() -> u8 {
             Ok(Line::End) => None,
             Err(err) => {
                 eprintln!("biggo: cannot read input: {err}");
-                break 1;
+                return 1;
             }
         };
         if let Some(line) = line.as_deref().map(str::trim)
@@ -155,7 +160,7 @@ pub fn repl() -> u8 {
             // A mistake of biggo itself, which has been reported by now, only ends the entry.
             let goes_on = catch_unwind(AssertUnwindSafe(|| command(&mut session, line)));
             if !goes_on.unwrap_or(true) {
-                break 0;
+                return 0;
             }
             continue;
         }
@@ -176,7 +181,7 @@ pub fn repl() -> u8 {
             if let Ok(Err(failure)) = catch_unwind(AssertUnwindSafe(run)) {
                 // Once standard output is gone there is no one left to talk to.
                 if failure.io().is_some() {
-                    break 0;
+                    return 0;
                 }
                 match biggo_exec::stopped() {
                     true => eprintln!("stopped"),
@@ -186,9 +191,7 @@ pub fn repl() -> u8 {
         }
         entry.clear();
         if line.is_none() {
-            break 0;
+            return 0;
         }
-    };
-    input.close();
-    status
+    }
 }

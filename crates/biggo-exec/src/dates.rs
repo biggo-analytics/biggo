@@ -15,7 +15,7 @@ use crate::rows::{Ints, Moments, Numbers, Spans, Strs, result, shape};
 use crate::{Error, Result};
 
 fn out_of_range() -> Error {
-    Error(dates::OUT_OF_RANGE.into())
+    Error::new(dates::OUT_OF_RANGE)
 }
 
 /// One int per row, where `f` gives `None` for a null.
@@ -44,13 +44,13 @@ fn held<T>(value: Option<T>) -> Result<Option<T>> {
 fn pattern(args: &[Col]) -> Result<Option<Pattern>> {
     let era = match args.get(2) {
         Some(era) => match Strs::new(era).get(0) {
-            Some(era) => Era::named(era).map_err(Error)?,
+            Some(era) => Era::named(era).map_err(Error::new)?,
             None => return Ok(None),
         },
         None => Era::Common,
     };
     match Strs::new(&args[1]).get(0) {
-        Some(text) => Pattern::new(text, era).map(Some).map_err(Error),
+        Some(text) => Pattern::new(text, era).map(Some).map_err(Error::new),
         None => Ok(None),
     }
 }
@@ -169,8 +169,9 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                     return Ok(None);
                 };
                 let made = dates::make_date(year, month, day);
-                made.map(Some)
-                    .ok_or_else(|| Error(format!("there is no date {year}-{month:02}-{day:02}")))
+                made.map(Some).ok_or_else(|| {
+                    Error::new(format!("there is no date {year}-{month:02}-{day:02}"))
+                })
             })?
         }
         MakeDateTime => {
@@ -185,7 +186,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 }
                 dates::make_datetime(values).map(Some).ok_or_else(|| {
                     let [year, month, day, hour, minute, second] = values;
-                    Error(format!(
+                    Error::new(format!(
                         "there is no datetime \
                          {year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
                     ))
@@ -217,7 +218,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 } else {
                     "datetime"
                 };
-                Error(format!(
+                Error::new(format!(
                     "cannot read '{text}' as a {what} in the pattern `{}`",
                     pattern.text()
                 ))
@@ -256,9 +257,9 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
         TimeBucket => {
             let (when, size) = (Moments::new(first), Spans::new(&args[1]));
             moments(rows, |row| match (when.micros(row), size.get(row)) {
-                (Some(micros), Some(size)) => {
-                    dates::time_bucket(micros, size).map(Some).map_err(Error)
-                }
+                (Some(micros), Some(size)) => dates::time_bucket(micros, size)
+                    .map(Some)
+                    .map_err(Error::new),
                 _ => Ok(None),
             })?
         }
@@ -276,12 +277,14 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
         FiscalYear => {
             let (when, first_month) = (Moments::new(first), Ints::new(&args[1]));
             ints(rows, |row| match (when.day(row), first_month.get(row)) {
-                (Some(day), Some(month)) => dates::fiscal_year(day, month).map(Some).map_err(Error),
+                (Some(day), Some(month)) => {
+                    dates::fiscal_year(day, month).map(Some).map_err(Error::new)
+                }
                 _ => Ok(None),
             })?
         }
         other => {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "internal error: `{}` is not a date function",
                 other.name()
             )));

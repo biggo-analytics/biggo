@@ -129,6 +129,8 @@ pub struct Proto {
     /// The columns of the tables the function makes from records.
     pub schemas: Vec<Arc<Schema>>,
     pub module: Rc<Module>,
+    /// The number of the module among those of the virtual machine.
+    pub source: u32,
 }
 
 /// A call of a scalar function: its argument types say which type's null a null is.

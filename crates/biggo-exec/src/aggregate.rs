@@ -12,7 +12,7 @@ use arrow::compute::cast;
 use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
 use arrow::row::{RowConverter, SortField};
 use biggo_plan::{
-    AggCall, AggFn, ColType, DataType, Expr, ExprKind, Extra, Scalar, Schema, scalar,
+    AggCall, AggFn, ColType, DataType, Expr, ExprKind, Extra, Origin, Scalar, Schema, scalar,
 };
 use hashbrown::{DefaultHashBuilder, HashSet, HashTable};
 use rayon::prelude::*;
@@ -201,11 +201,11 @@ fn distinct_keys(values: &ArrayRef) -> Result<ArrayRef> {
 }
 
 fn overflow() -> Error {
-    Error("integer overflow".into())
+    Error::new("integer overflow")
 }
 
 fn decimal_overflow() -> Error {
-    Error("decimal overflow".into())
+    Error::new("decimal overflow")
 }
 
 /// Calls `f` with the group and value of every non-null element.
@@ -279,10 +279,10 @@ impl Acc {
                 let share = match call.arg2.as_ref().map(|share| &share.kind) {
                     Some(ExprKind::Literal(Scalar::Float(share))) => *share,
                     Some(ExprKind::Literal(Scalar::Int(share))) => *share as f64,
-                    _ => return Err(Error("internal error: `quantile` without a share".into())),
+                    _ => return Err(Error::new("internal error: `quantile` without a share")),
                 };
                 if !(0.0..=1.0).contains(&share) {
-                    return Err(Error(format!(
+                    return Err(Error::new(format!(
                         "the share of `quantile` is from 0 to 1, not {share}"
                     )));
                 }
@@ -299,8 +299,8 @@ impl Acc {
                 let separator = match call.arg2.as_ref().map(|separator| &separator.kind) {
                     Some(ExprKind::Literal(Scalar::Str(separator))) => separator.clone(),
                     _ => {
-                        return Err(Error(
-                            "internal error: `string_agg` without a separator".into(),
+                        return Err(Error::new(
+                            "internal error: `string_agg` without a separator",
                         ));
                     }
                 };
@@ -312,7 +312,7 @@ impl Acc {
             }
             (AggFn::ArgMax | AggFn::ArgMin, _) => {
                 let Some(by) = &call.arg2 else {
-                    return Err(Error(format!(
+                    return Err(Error::new(format!(
                         "internal error: `{}` without a column to go by",
                         call.func.name()
                     )));
@@ -367,7 +367,7 @@ impl Acc {
                 }
             }
             (func, None) => {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "internal error: `{}` without an argument",
                     func.name()
                 )));
@@ -471,7 +471,7 @@ impl Acc {
         self.resize(count);
         let Some(values) = values else {
             let Acc::Count(counts) = self else {
-                return Err(Error("internal error: aggregate without values".into()));
+                return Err(Error::new("internal error: aggregate without values"));
             };
             groups.iter().for_each(|&group| counts[group as usize] += 1);
             return Ok(());
@@ -659,8 +659,8 @@ impl Acc {
                 );
             }
             Acc::Pair { .. } => {
-                return Err(Error(
-                    "internal error: a pair aggregate needs two columns".into(),
+                return Err(Error::new(
+                    "internal error: a pair aggregate needs two columns",
                 ));
             }
             Acc::Median(all) | Acc::Quantile { all, .. } => {
@@ -703,8 +703,8 @@ impl Acc {
                 }
             }
             Acc::ArgExtreme { .. } => {
-                return Err(Error(
-                    "internal error: an aggregate of two columns was given one".into(),
+                return Err(Error::new(
+                    "internal error: an aggregate of two columns was given one",
                 ));
             }
             Acc::DistinctFixed(all) => {
@@ -780,7 +780,7 @@ impl Acc {
             ..
         } = self
         else {
-            return Err(Error("internal error: not a pair aggregate".into()));
+            return Err(Error::new("internal error: not a pair aggregate"));
         };
         let (ys, xs) = (as_floats(first)?, as_floats(second)?);
         let (ys, xs) = (
@@ -1110,7 +1110,7 @@ impl Acc {
                     counts[to] = a + b;
                 }
             }
-            _ => return Err(Error("internal error: mismatched aggregate states".into())),
+            _ => return Err(Error::new("internal error: mismatched aggregate states")),
         }
         Ok(())
     }
@@ -1304,18 +1304,26 @@ pub fn aggregate_groups(
     Ok(canonical(acc.finish(call.ty, count)?))
 }
 
+/// Lays an error of an aggregate to the call that asks for it.
+fn traced<T>(result: Result<T>, origin: Origin) -> Result<T> {
+    result.map_err(|err| err.at(origin))
+}
+
 type Named<T> = [(Arc<str>, T)];
 
 /// The groups and aggregate states of some of the input.
 struct State {
     converter: Option<Arc<RowConverter>>,
     groups: Groups,
-    accs: Vec<Acc>,
+    /// Each aggregate, and where the program asks for it.
+    accs: Vec<(Acc, Origin)>,
 }
 
 impl State {
     fn new(converter: &Option<Arc<RowConverter>>, aggs: &Named<AggCall>) -> Result<State> {
-        let accs = aggs.iter().map(|(_, call)| Acc::new(call));
+        let accs = aggs
+            .iter()
+            .map(|(_, call)| Ok((Acc::new(call)?, call.origin)));
         Ok(State {
             converter: converter.clone(),
             groups: Groups::default(),
@@ -1344,7 +1352,7 @@ impl State {
             None => vec![0; rows],
         };
         let count = self.count();
-        for (acc, (_, call)) in self.accs.iter_mut().zip(aggs) {
+        for ((acc, origin), (_, call)) in self.accs.iter_mut().zip(aggs) {
             let values = match &call.arg {
                 Some(arg) => Some(eval_array(arg, batch)?),
                 None => None,
@@ -1352,9 +1360,9 @@ impl State {
             match (&values, &call.arg2) {
                 (Some(first), Some(second)) if call.func.extra() == Extra::Column => {
                     let second = eval_array(second, batch)?;
-                    acc.update_pair(first, &second, &groups, count)?;
+                    traced(acc.update_pair(first, &second, &groups, count), *origin)?;
                 }
-                _ => acc.update(values.as_ref(), &groups, count)?,
+                _ => traced(acc.update(values.as_ref(), &groups, count), *origin)?,
             }
         }
         Ok(())
@@ -1388,8 +1396,8 @@ impl State {
             None => vec![0],
         };
         let count = self.count();
-        for (acc, other) in self.accs.iter_mut().zip(&other.accs) {
-            acc.merge(other, &mapping, count)?;
+        for ((acc, origin), (other, _)) in self.accs.iter_mut().zip(&other.accs) {
+            traced(acc.merge(other, &mapping, count), *origin)?;
         }
         Ok(added)
     }
@@ -1405,8 +1413,8 @@ impl State {
             }
             None => Vec::new(),
         };
-        for (acc, (_, call)) in self.accs.into_iter().zip(aggs) {
-            columns.push(canonical(acc.finish(call.ty, count)?));
+        for ((acc, origin), (_, call)) in self.accs.into_iter().zip(aggs) {
+            columns.push(canonical(traced(acc.finish(call.ty, count), origin)?));
         }
         make_batch(schema, columns, count)
     }

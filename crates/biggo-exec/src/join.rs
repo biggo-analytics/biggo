@@ -138,7 +138,7 @@ fn assemble(
 
 fn column(batch: &RecordBatch, name: &str) -> Result<ArrayRef> {
     let column = batch.column_by_name(name).cloned();
-    column.ok_or_else(|| Error(format!("internal error: no column `{name}` to join")))
+    column.ok_or_else(|| Error::new(format!("internal error: no column `{name}` to join")))
 }
 
 fn probe(table: &Table, join: &Join, batch: &RecordBatch) -> Result<RecordBatch> {
@@ -156,8 +156,8 @@ fn probe(table: &Table, join: &Join, batch: &RecordBatch) -> Result<RecordBatch>
             .collect();
         let kept = filter_record_batch(batch, &keep)?;
         let no_right = |_: &str| {
-            Err(Error(
-                "internal error: a semi join has no right columns".into(),
+            Err(Error::new(
+                "internal error: a semi join has no right columns",
             ))
         };
         return assemble(
@@ -209,7 +209,8 @@ fn unmatched(table: &Table, join: &Join, left_schema: &Schema) -> Result<RecordB
     let count = rows.len();
     let null_left = |name: &str| {
         let field = left_schema.field(name);
-        let field = field.ok_or_else(|| Error(format!("internal error: no column `{name}`")))?;
+        let field =
+            field.ok_or_else(|| Error::new(format!("internal error: no column `{name}`")))?;
         Ok(new_null_array(&arrow_type(field.ty.dtype), count))
     };
     assemble(

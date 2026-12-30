@@ -1,3 +1,6 @@
+#[macro_use]
+mod out;
+
 mod build;
 mod help;
 mod infer;
@@ -46,7 +49,9 @@ fn report_panic(info: &std::panic::PanicHookInfo) {
     });
     let message = info.payload_as_str().unwrap_or("no reason is known");
     let version = env!("CARGO_PKG_VERSION");
-    eprintln!(
+    // Where nobody reads what is said here, a panic within the panic would hide the first.
+    let _ = writeln!(
+        io::stderr(),
         "biggo {version} made a mistake{place}: {message}\n\
          It is not the fault of your program. Please report it, with the program if you can: \
          {}/issues",
@@ -331,9 +336,11 @@ fn run_source(
     let result = session.run(name, source, Outcome::Unused);
     let flushed = session.vm().output().flush();
     match result {
-        Ok(_) if flushed.is_ok() => 0,
+        Ok(_) => match flushed {
+            Ok(()) => 0,
+            Err(err) => out::end(&err),
+        },
         // The reader of our output has gone away, as in `biggo run x.bgo | head`.
-        Ok(_) => 1,
         Err(failure) if failure.io() == Some(io::ErrorKind::BrokenPipe) => 1,
         Err(Failure::Static(errors)) => {
             report(&errors);

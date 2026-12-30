@@ -7,7 +7,8 @@
 | gadget  |   5 |        0 | true    |        5 |
 +---------+-----+----------+---------+----------+
 error: division by zero
-  --> run/lazy_errors.bgo:18:1
+  --> run/lazy_errors.bgo:18:28
    |
 18 | sales |> derive(per_unit = 100 % qty) |> print()
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                            ^^^^^^^^^
+   = in the row with qty = 0

@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
 
 use biggo_syntax::shown_path;
@@ -241,6 +241,64 @@ fn only_a_file_of_some_size_is_imported() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// As in `biggo parse x.bgo | head`, where the reader has seen enough.
+#[test]
+fn an_output_that_nobody_reads_is_no_mistake() {
+    let folder = scratch("unread");
+    let long = |line: fn(usize) -> String| (0..5000).map(line).collect::<String>();
+    let right = folder.join("right.bgo");
+    std::fs::write(&right, long(|n| format!("let value_{n} = {n}\n"))).unwrap();
+    let wrong = folder.join("wrong.bgo");
+    std::fs::write(&wrong, long(|n| format!("let value_{n} = \"a\" + {n}\n"))).unwrap();
+    let prints = folder.join("prints.bgo");
+    let program = "each(range(0, 100000), fn(n) { print(n) })\n";
+    std::fs::write(&prints, program).unwrap();
+    for (command, file) in [
+        ("parse", &right),
+        ("check", &wrong),
+        ("run", &wrong),
+        ("run", &prints),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_biggo"))
+            .args([command, file.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut rest = String::new();
+        if file == &wrong {
+            drop(child.stderr.take());
+            child.stdout.take().unwrap().read_to_string(&mut rest)
+        } else {
+            drop(child.stdout.take());
+            child.stderr.take().unwrap().read_to_string(&mut rest)
+        }
+        .unwrap();
+        let code = child.wait().unwrap().code();
+        assert_eq!((rest.as_str(), code), ("", Some(1)), "{command}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The threads that share the rows of a query have less room for deep expressions than the one
+/// that the program runs on. A test of a library would have neither.
+#[test]
+fn a_long_sum_fits_on_every_thread() {
+    let folder = scratch("long-sum");
+    for file in 0..8 {
+        let rows = "1\n2\n".repeat(20);
+        std::fs::write(folder.join(format!("{file}.csv")), format!("x\n{rows}")).unwrap();
+    }
+    let sum = vec!["x"; 9000].join(" + ");
+    let program =
+        format!("print(to_rows(read_csv<{{ x: int }}>(\"*.csv\") |> agg(s = sum({sum}))))\n");
+    std::fs::write(folder.join("p.bgo"), program).unwrap();
+    let (stdout, stderr, code) = biggo(&["run", folder.join("p.bgo").to_str().unwrap()], "");
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    assert_eq!(stdout, format!("[{{s: {}}}]\n", 9000 * 60 * 8));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 #[test]
 fn check_reports_type_errors() {
     let (stdout, stderr, code) = biggo(&["check", "testdata/check/core.bgo"], "");
@@ -383,7 +441,8 @@ fn lsp_answers_an_editor() {
     let frame = |body: &str| format!("Content-Length: {}\r\n\r\n{body}", body.len());
     let input = frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
         + &frame(r#"{"jsonrpc":"2.0","method":"exit"}"#);
-    let (stdout, stderr, code) = biggo(&["lsp"], &input);
+    // This is how the client library of VS Code starts it.
+    let (stdout, stderr, code) = biggo(&["lsp", "--stdio"], &input);
     assert!(
         stdout.contains(r#""documentFormattingProvider":true"#),
         "{stdout}"
@@ -804,6 +863,9 @@ let t = from_rows([{ a: 1, b: \"x\" }])
 :wat
 :help nonesuch
 y
+let qty = 5
+:reset
+from_rows([{ qty: 7 }]) |> where(qty > 6) |> count()
 :quit
 print(\"not reached\")
 ";
@@ -816,7 +878,8 @@ string:
   ends_with(s, part)
 ";
     assert!(stdout.starts_with(shown), "{stdout}");
-    assert!(!stdout.contains("not reached"), "{stdout}");
+    // Without `:reset`, `qty` would be a column and a variable.
+    assert!(stdout.ends_with("\n1\n"), "{stdout}");
     let complaints = "\
 `:type` takes one expression
 `:type` takes an expression, as in `:type 1 + 2`

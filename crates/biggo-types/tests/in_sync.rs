@@ -42,4 +42,6 @@ fn the_grammar_lists_every_builtin_function() {
             "`{name}` is missing from the grammar"
         );
     }
+    // The script that writes the list can also find too much.
+    assert!(!grammar.contains("|listed|"), "`listed` is a hidden function");
 }

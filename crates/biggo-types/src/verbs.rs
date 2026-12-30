@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use biggo_plan::{
     self as plan, AggCall, AggFn, ColType, CsvOptions, DataType, Extra, Field, Format, JoinColumn,
-    JoinKind, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, Zone, dates, text,
+    JoinKind, Origin, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, Zone,
+    dates, text,
 };
 use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp, Date, ExprId};
@@ -736,6 +737,18 @@ impl Cx<'_> {
     }
 
     fn lower(&mut self, expr: Expr, params: &mut Vec<Expr>) -> Option<Lowered> {
+        let origin = Origin::at(expr.span);
+        let mut lowered = self.lower_kind(expr, params)?;
+        // What has an origin already stands inside of this expression.
+        if let Lowered::Col(col) = &mut lowered
+            && col.origin.span.is_none()
+        {
+            col.origin = origin;
+        }
+        Some(lowered)
+    }
+
+    fn lower_kind(&mut self, expr: Expr, params: &mut Vec<Expr>) -> Option<Lowered> {
         let Expr { kind, ty, span } = expr;
         let turns = When::of(&kind);
         // Each operator node is rebuilt from its lowered operands, as the same kind of node
@@ -935,6 +948,7 @@ impl Cx<'_> {
                     arg: planned.next(),
                     arg2: planned.next(),
                     ty: self.col_type(&ty, span)?,
+                    origin: Origin::at(span),
                 };
                 let name = extract.name();
                 extract.aggs.push((name.clone(), call));
@@ -950,6 +964,7 @@ impl Cx<'_> {
                     arg,
                     offset,
                     ty: self.col_type(&ty, span)?,
+                    origin: Origin::at(span),
                 };
                 let name = extract.name();
                 extract.windows.push((name.clone(), call));
@@ -1352,6 +1367,7 @@ impl Cx<'_> {
                 arg: Some(columns[0].clone()),
                 arg2: Some(columns[1].clone()),
                 ty: float,
+                origin: Origin::at(call.span),
             };
             (Arc::<str>::from(name), call)
         };
@@ -1763,6 +1779,7 @@ impl Cx<'_> {
                     arg: Some(arg),
                     arg2,
                     ty,
+                    origin: Origin::at(call.span),
                 };
                 aggs.push((name, call));
             }

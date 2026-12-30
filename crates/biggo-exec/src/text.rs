@@ -29,7 +29,7 @@ fn compiled(pattern: &str) -> Result<Regex> {
         {
             return Ok(regex.clone());
         }
-        let regex = text::regex(pattern).map_err(Error)?;
+        let regex = text::regex(pattern).map_err(Error::new)?;
         *last = Some((pattern.to_string(), regex.clone()));
         Ok(regex)
     })
@@ -90,7 +90,7 @@ fn written(func: ScalarFn, args: &[Col], rows: usize) -> Result<Col> {
         return Ok(result(single, new_null_array(&ArrowType::Utf8, rows)));
     };
     if !(0..=text::MAX_DECIMALS).contains(&decimals) {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "the number of decimals is from 0 to {}, not {decimals}",
             text::MAX_DECIMALS
         )));
@@ -206,7 +206,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 };
                 match (text.get(row), width.get(row)) {
                     (Some(text), Some(width)) => {
-                        let padded = text::pad(text, width, fill, before).map_err(Error)?;
+                        let padded = text::pad(text, width, fill, before).map_err(Error::new)?;
                         Ok(Some(padded))
                     }
                     _ => Ok(None),
@@ -253,7 +253,9 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
         ScalarFn::Repeat => {
             let count = Ints::new(&args[1]);
             strings(rows, |row| match (text.get(row), count.get(row)) {
-                (Some(text), Some(count)) => text::repeat(text, count).map(Some).map_err(Error),
+                (Some(text), Some(count)) => {
+                    text::repeat(text, count).map(Some).map_err(Error::new)
+                }
                 _ => Ok(None),
             })?
         }
@@ -267,7 +269,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 return Ok(result(single, new_null_array(&arrow_type(dtype), rows)));
             };
             if func == ScalarFn::Like {
-                let regex = text::like(pattern).map_err(Error)?;
+                let regex = text::like(pattern).map_err(Error::new)?;
                 let fits: BooleanArray = (0..rows)
                     .map(|row| Some(regex.is_match(text.get(row)?)))
                     .collect();
@@ -298,7 +300,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                         Some(group) => Ints::new(group).get(0).unwrap_or(0),
                         None => 0,
                     };
-                    let group = text::regex_group(&regex, group).map_err(Error)?;
+                    let group = text::regex_group(&regex, group).map_err(Error::new)?;
                     strings(rows, |row| {
                         let text = text.get(row);
                         Ok(text.and_then(|text| text::regex_extract(&regex, text, group)))
@@ -316,7 +318,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
             }
         }
         other => {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "internal error: `{}` is not a string function",
                 other.name()
             )));

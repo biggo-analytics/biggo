@@ -806,6 +806,28 @@ error: division by zero
   |   ^^^^^^^^^^^^
 ```
 
+A query runs when its result is needed, which can be far from where it is written. Its error points at
+the expression that failed, with the values that it read in the first row that it failed for, what could
+be written instead, and the line at which the query ran:
+
+```biggo error
+let orders = from_rows([{ id: 1, paid: "250" }, { id: 2, paid: "1,200" }])
+let amounts = orders |> derive(amount = to_int(paid))
+
+print(amounts |> agg(total = sum(amount)))
+```
+
+```text output
+error: cannot convert '1,200' to an int
+ --> example.bgo:2:41
+  |
+2 | let amounts = orders |> derive(amount = to_int(paid))
+  |                                         ^^^^^^^^^^^^
+  = in the row with paid = "1,200"
+  = `try_to_int` gives null instead, and `parse_number` reads it as 1200.0
+  = the query runs at line 4
+```
+
 The runtime errors of the language (not counting those that come from data, such as a missing file
 or a value of the wrong type in a CSV):
 

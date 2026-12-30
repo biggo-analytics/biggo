@@ -11,7 +11,8 @@ functions = (root / "crates/biggo-plan/src/expr.rs").read_text()
 verbs = (root / "crates/biggo-types/src/verbs.rs").read_text()
 
 # Scalar and aggregate functions are declared as `Variant => "name"`, and window functions as
-# `(WindowFn::Variant, "name")`.
+# `(WindowFn::Variant, "name")`. Those that are `hidden` have no name in a program.
+functions = re.sub(r"\n    hidden \{.*?\}", "", functions, flags=re.S)
 names = set(re.findall(r'=> "([a-z_0-9]+)"', functions))
 names |= set(re.findall(r'\(WindowFn::\w+, "([a-z_0-9]+)"\)', functions))
 # The other built-in functions are the strings of the `VERBS` list.

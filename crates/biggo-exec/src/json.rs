@@ -40,7 +40,7 @@ pub(crate) fn array_items(data: &[u8], file: &str) -> Result<Option<Range<usize>
     }
     match data.iter().rposition(|byte| !space(byte)) {
         Some(close) if close > open && data[close] == b']' => Ok(Some(open + 1..close)),
-        _ => Err(Error(format!(
+        _ => Err(Error::new(format!(
             "{file} starts a JSON array with `[`, but does not end with `]`"
         ))),
     }
@@ -453,7 +453,7 @@ impl File {
 
     fn text(&self, range: Range<usize>) -> Result<&str> {
         std::str::from_utf8(&self.text[range])
-            .map_err(|_| Error(format!("{} is not UTF-8 text", self.shape.file)))
+            .map_err(|_| Error::new(format!("{} is not UTF-8 text", self.shape.file)))
     }
 
     /// Says where in the file `at` is, for a message: on which line, or in which item.
@@ -492,7 +492,7 @@ impl File {
             (None, Some(near)) => format!("did you mean `{near}`?"),
             (None, None) => format!("its fields are {}", others.join(", ")),
         };
-        Error(format!("no object of {file} has a field `{name}`; {hint}"))
+        Error::new(format!("no object of {file} has a field `{name}`; {hint}"))
     }
 
     /// If the file is one object with a list of objects in it, as what a web service answers
@@ -547,12 +547,15 @@ impl File {
                 return Err(self.no_field(&field.name, &known));
             }
             let place = self.place(range.start + grid.starts[row]);
-            return Err(Error(format!("{place}: {}", fault.message(field, "field"))));
+            return Err(Error::new(format!(
+                "{place}: {}",
+                fault.message(field, "field")
+            )));
         }
         match wrong {
             Some((at, what)) => {
                 let place = self.place(range.start + at);
-                Err(Error(format!("{place}: {what}")))
+                Err(Error::new(format!("{place}: {what}")))
             }
             None => Ok(()),
         }
@@ -609,7 +612,7 @@ mod tests {
             }
             Ok(())
         };
-        let message = run().err().map_or(String::new(), |Error(message)| message);
+        let message = run().err().map_or(String::new(), |err: Error| err.message);
         let mut rows = Vec::new();
         for batch in &batches {
             let texts = batch.columns().iter().map(|column| {

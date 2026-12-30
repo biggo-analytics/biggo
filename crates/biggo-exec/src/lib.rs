@@ -46,8 +46,8 @@ use arrow::datatypes::{
 };
 use arrow::error::ArrowError;
 use biggo_plan::{
-    AggCall, AggFn, ColType, CsvOptions, DataType, Expr, ExprKind, Field, Memory, Plan, Scalar,
-    ScalarFn, Schema, describe_schema, histogram_schema,
+    AggCall, AggFn, ColType, CsvOptions, DataType, Expr, ExprKind, Field, Memory, Origin, Plan,
+    Scalar, ScalarFn, Schema, describe_schema, histogram_schema,
 };
 use encoding_rs::{EncoderResult, Encoding};
 use parquet::arrow::ArrowWriter;
@@ -59,22 +59,61 @@ use crate::draft::Draft;
 
 /// An error that stops a query.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Error(pub String);
+pub struct Error {
+    pub message: String,
+    /// The part of the program that asks for what cannot be done, where one is to blame.
+    pub origin: Origin,
+    /// What else helps to find the cause, such as the row.
+    pub notes: Vec<String>,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            origin: Origin::default(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// Lays the error to what is written at `origin`, unless something inside it is to blame.
+    pub(crate) fn at(self, origin: Origin) -> Self {
+        match self.origin.span {
+            Some(_) => self,
+            None => Self { origin, ..self },
+        }
+    }
+}
+
+/// Stack for each of the threads that work on the rows of a query. They recurse along the
+/// nesting of an expression, and a sum of many terms or a `match` with many arms nests deeply.
+/// Only what is used takes memory.
+const WORKER_STACK: usize = 64 << 20;
+
+/// Sets up the threads that queries run on. It does nothing after the first time, or when the
+/// program that uses this library has set up its own.
+pub fn start_workers() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let threads = rayon::ThreadPoolBuilder::new().stack_size(WORKER_STACK);
+        let _ = threads.build_global();
+    });
+}
 
 /// Opens a file to read. `shown` is its name in messages. That there is no such file is
 /// said in the same words on every system, and not in those of the system.
 pub(crate) fn open(path: &Path, shown: &str) -> Result<File> {
     File::open(path).map_err(|err| match err.kind() {
         std::io::ErrorKind::NotFound => {
-            Error(format!("cannot open {shown}: there is no such file"))
+            Error::new(format!("cannot open {shown}: there is no such file"))
         }
-        _ => Error(format!("cannot open {shown}: {err}")),
+        _ => Error::new(format!("cannot open {shown}: {err}")),
     })
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -83,17 +122,17 @@ impl std::error::Error for Error {}
 impl From<ArrowError> for Error {
     fn from(err: ArrowError) -> Self {
         match err {
-            ArrowError::DivideByZero => Error("division by zero".into()),
-            ArrowError::ArithmeticOverflow(_) => Error("integer overflow".into()),
-            ArrowError::ComputeError(message) => Error(message),
-            other => Error(other.to_string()),
+            ArrowError::DivideByZero => Error::new("division by zero"),
+            ArrowError::ArithmeticOverflow(_) => Error::new("integer overflow"),
+            ArrowError::ComputeError(message) => Error::new(message),
+            other => Error::new(other.to_string()),
         }
     }
 }
 
 impl From<ParquetError> for Error {
     fn from(err: ParquetError) -> Self {
-        Error(err.to_string())
+        Error::new(err.to_string())
     }
 }
 
@@ -118,7 +157,7 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
         Plan::Memory(memory) => {
             let batches = memory.data.downcast_ref::<Vec<RecordBatch>>();
             let batches =
-                batches.ok_or_else(|| Error("internal error: foreign table data".into()))?;
+                batches.ok_or_else(|| Error::new("internal error: foreign table data"))?;
             Box::new(batches.clone().into_iter().map(Ok))
         }
         Plan::Filter { input, predicate } => ops::filter(execute(input)?, predicate.clone()),
@@ -132,8 +171,8 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
         }
         Plan::Limit { input, skip, fetch } => ops::limit(execute(input)?, *skip, *fetch),
         Plan::Group { .. } => {
-            return Err(Error(
-                "a grouped table has no rows of its own; call `agg` on it".into(),
+            return Err(Error::new(
+                "a grouped table has no rows of its own; call `agg` on it",
             ));
         }
         Plan::Aggregate {
@@ -208,7 +247,7 @@ pub fn count_plan(plan: &Arc<Plan>) -> Arc<Plan> {
 pub fn count(plan: &Arc<Plan>) -> Result<i64> {
     match to_rows(&count_plan(plan))?.pop().as_deref() {
         Some([Scalar::Int(rows)]) => Ok(*rows),
-        _ => Err(Error("internal error: no row count".into())),
+        _ => Err(Error::new("internal error: no row count")),
     }
 }
 
@@ -296,7 +335,7 @@ fn csv_into(plan: &Arc<Plan>, target: &Target, file: File, options: CsvOptions) 
             let mut text = text.lock().expect("the writer does not panic");
             let bytes = encode(&String::from_utf8_lossy(&text), encoding).map_err(|c| {
                 let name = encoding.name().to_ascii_lowercase();
-                Error(format!("{c:?} cannot be written as {name}"))
+                Error::new(format!("{c:?} cannot be written as {name}"))
             })?;
             file.write_all(&bytes).map_err(|err| target.refuse(err))?;
             text.clear();
@@ -462,6 +501,7 @@ fn agg(func: AggFn, arg: Option<Expr>, ty: ColType) -> AggCall {
         arg,
         arg2: None,
         ty,
+        origin: Origin::default(),
     }
 }
 
@@ -483,7 +523,7 @@ fn aggregate_plan(plan: &Arc<Plan>, aggs: Vec<(Arc<str>, AggCall)>) -> Arc<Plan>
 fn aggregate_all(plan: &Arc<Plan>, aggs: Vec<(Arc<str>, AggCall)>) -> Result<Vec<Scalar>> {
     let mut rows = to_rows(&aggregate_plan(plan, aggs))?;
     rows.pop()
-        .ok_or_else(|| Error("internal error: an aggregate without a row".into()))
+        .ok_or_else(|| Error::new("internal error: an aggregate without a row"))
 }
 
 /// Summarizes each column of `plan`: how many values and nulls it has and, for numbers, their
@@ -520,12 +560,12 @@ pub fn describe(plan: &Arc<Plan>) -> Result<Plan> {
     }
     let mut results = aggregate_all(plan, aggs)?.into_iter();
     let Some(Scalar::Int(total)) = results.next() else {
-        return Err(Error("internal error: no row count".into()));
+        return Err(Error::new("internal error: no row count"));
     };
     let mut rows = Vec::with_capacity(schema.fields.len());
     for field in &schema.fields {
         let Some(Scalar::Int(count)) = results.next() else {
-            return Err(Error("internal error: no value count".into()));
+            return Err(Error::new("internal error: no value count"));
         };
         let mut row = vec![
             Scalar::Str(field.name.clone()),
@@ -547,7 +587,7 @@ pub fn describe(plan: &Arc<Plan>) -> Result<Plan> {
 pub fn histogram(plan: &Arc<Plan>, column: &str, bins: usize) -> Result<Plan> {
     let schema = plan.schema();
     let field = schema.field(column);
-    let field = field.ok_or_else(|| Error(format!("internal error: no column `{column}`")))?;
+    let field = field.ok_or_else(|| Error::new(format!("internal error: no column `{column}`")))?;
     let value = float_of(Expr::column(field.name.clone(), field.ty));
     let float = ColType::nullable(DataType::Float);
     let range = aggregate_all(

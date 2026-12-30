@@ -316,14 +316,16 @@ pub enum TableOp {
 }
 
 impl TableOp {
-    /// Builds the plan node. `base_dir` is the directory that relative file paths start from.
+    /// Builds the plan node. `base_dir` is the directory that relative file paths start from,
+    /// and `source` the number that errors name the text by that the operation is written in.
     pub fn build(
         &self,
         mut inputs: Vec<Arc<Plan>>,
         params: &[Scalar],
         base_dir: &Path,
+        source: u32,
     ) -> Result<Plan, String> {
-        let bind = |expr: &Expr| expr.bind(params);
+        let bind = |expr: &Expr| expr.bind(params, source);
         let bind_named = |columns: &[(Arc<str>, Expr)]| -> Vec<(Arc<str>, Expr)> {
             let bound = columns
                 .iter()
@@ -470,15 +472,9 @@ impl TableOp {
                 keys: bind_named(keys),
             },
             TableOp::Aggregate { aggs, schema } => {
-                let aggs = aggs.iter().map(|(name, call)| {
-                    let call = AggCall {
-                        func: call.func,
-                        arg: call.arg.as_ref().map(bind),
-                        arg2: call.arg2.as_ref().map(bind),
-                        ty: call.ty,
-                    };
-                    (name.clone(), call)
-                });
+                let aggs = aggs
+                    .iter()
+                    .map(|(name, call)| (name.clone(), call.bind(params, source)));
                 let aggs = aggs.collect();
                 let source = input();
                 let (input, keys) = match &*source {
@@ -515,15 +511,9 @@ impl TableOp {
                 funcs,
                 schema,
             } => {
-                let funcs = funcs.iter().map(|(name, call)| {
-                    let call = WindowCall {
-                        func: call.func,
-                        arg: call.arg.as_ref().map(bind),
-                        offset: call.offset,
-                        ty: call.ty,
-                    };
-                    (name.clone(), call)
-                });
+                let funcs = funcs
+                    .iter()
+                    .map(|(name, call)| (name.clone(), call.bind(params, source)));
                 Plan::Window {
                     funcs: funcs.collect(),
                     input: input(),

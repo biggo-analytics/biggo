@@ -250,7 +250,7 @@ fn whole_column(
             .inspect(|number| overflowed |= number.is_some_and(|n| n.unsigned_abs() >= limit))
             .collect();
         return match overflowed {
-            true => Err(Error("decimal overflow".into())),
+            true => Err(Error::new("decimal overflow")),
             false => decimals(numbers),
         };
     }
@@ -262,7 +262,7 @@ fn whole_column(
         })
         .collect();
     match overflowed {
-        true => Err(Error("integer overflow".into())),
+        true => Err(Error::new("integer overflow")),
         false => Ok(cast(&numbers, dtype)?),
     }
 }
@@ -309,7 +309,7 @@ fn compute(
     };
     let argument = || {
         let missing = || {
-            Error(format!(
+            Error::new(format!(
                 "internal error: `{}` without a column",
                 call.func.name()
             ))
@@ -564,6 +564,7 @@ fn compute(
                 arg: call.arg.clone(),
                 arg2: None,
                 ty: call.ty,
+                origin: call.origin,
             };
             let per_partition =
                 aggregate_groups(&agg, values.as_ref(), &layout.partition, layout.partitions)?;
@@ -620,7 +621,8 @@ pub fn window(
 
     // The functions do not depend on each other: each is computed on a core of its own.
     let computed = funcs.par_iter().map(|(_, call)| -> Result<ArrayRef> {
-        let in_sorted_order = canonical(compute(call, &batch, &sorted, &layout)?);
+        let computed = compute(call, &batch, &sorted, &layout);
+        let in_sorted_order = canonical(computed.map_err(|err| err.at(call.origin))?);
         let mut column = take(&in_sorted_order, &positions, None)?;
         if call.ty.dtype == DataType::Date && column.data_type() != &ArrowType::Date32 {
             column = cast(&column, &ArrowType::Date32)?;

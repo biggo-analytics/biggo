@@ -34,7 +34,7 @@ pub(crate) fn guarded<T>(file: &str, read: impl FnOnce() -> Result<T>) -> Result
     let done = panic::catch_unwind(AssertUnwindSafe(read));
     READING.set(outer);
     done.unwrap_or_else(|panic| {
-        Err(Error(format!(
+        Err(Error::new(format!(
             "cannot read {file}: it is damaged, or holds something that biggo does not know \
              ({})",
             message(&*panic)
@@ -58,10 +58,9 @@ mod tests {
         let read = || Ok(bytes[3]);
         assert_eq!(
             guarded("x.parquet", read),
-            Err(Error(
+            Err(Error::new(
                 "cannot read x.parquet: it is damaged, or holds something that biggo does not \
                  know (index out of bounds: the len is 0 but the index is 3)"
-                    .into()
             ))
         );
         assert!(!READING.get());

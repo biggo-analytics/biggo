@@ -46,8 +46,8 @@ fn postgres_zone(zone: Zone) -> String {
 
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let Some(query) = scan.query.clone() else {
-        return Err(Error(
-            "internal error: a database scan without a query".into(),
+        return Err(Error::new(
+            "internal error: a database scan without a query",
         ));
     };
     let address = scan.path.to_string_lossy().into_owned();
@@ -56,7 +56,7 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let shape = shape.clone();
     let piece = move |batches: &mut Vec<RecordBatch>| {
         let shown = &shape.file;
-        let fail = |err: postgres::Error| Error(format!("{shown}: {}", reason(&err)));
+        let fail = |err: postgres::Error| Error::new(format!("{shown}: {}", reason(&err)));
         let mut client = connect::postgres(&address, shown)?;
         // The times in the query are then those of the zone too, as in `date_trunc`.
         if let Some(zone) = shape.zone {
@@ -94,8 +94,8 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
             nulls: Nulls::Only(NULL),
         };
         let lost = |err: io::Error| match err.get_ref().and_then(|err| err.downcast_ref()) {
-            Some(err) => Error(format!("{shown}: {}", reason(err))),
-            None => Error(format!("{shown}: {err}")),
+            Some(err) => Error::new(format!("{shown}: {}", reason(err))),
+            None => Error::new(format!("{shown}: {err}")),
         };
         let rows = client.copy_out(&copy).map_err(fail)?;
         table.receive(rows, lost, batches)
@@ -108,7 +108,7 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
 /// not at all. A decimal is stored as `numeric`, and a duration as its seconds.
 fn write_postgres(plan: &Arc<Plan>, server: &Server, table: &str) -> Result<()> {
     let shown = &server.shown;
-    let fail = |err: postgres::Error| Error(format!("{shown}: {}", reason(&err)));
+    let fail = |err: postgres::Error| Error::new(format!("{shown}: {}", reason(&err)));
     let schema = plan.schema();
     let columns = schema.fields.iter().map(|field| {
         let kind = match field.ty.dtype {
@@ -163,15 +163,15 @@ fn mysql_name(name: &str) -> String {
 
 pub(crate) fn mysql_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let Some(query) = scan.query.clone() else {
-        return Err(Error(
-            "internal error: a database scan without a query".into(),
+        return Err(Error::new(
+            "internal error: a database scan without a query",
         ));
     };
     let address = scan.path.to_string_lossy().into_owned();
     let shape = shape.clone();
     let piece = move |batches: &mut Vec<RecordBatch>| {
         let shown = &shape.file;
-        let fail = |err: mysql::Error| Error(format!("{shown}: {}", mysql_reason(&err)));
+        let fail = |err: mysql::Error| Error::new(format!("{shown}: {}", mysql_reason(&err)));
         let mut connection = connect::mysql(&address, shown)?;
         // A server sends the moment that a `TIMESTAMP` holds as the clocks show it in the
         // zone of the connection, without a word of which that is.
@@ -179,7 +179,7 @@ pub(crate) fn mysql_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
             let set = format!("SET time_zone = '{zone}'");
             connection.query_drop(set).map_err(|err| match &err {
                 // Many servers have not been given the names of the zones.
-                mysql::Error::MySqlError(said) if said.code == UNKNOWN_ZONE => Error(format!(
+                mysql::Error::MySqlError(said) if said.code == UNKNOWN_ZONE => Error::new(format!(
                     "{shown} does not know the time zone \"{zone}\"; give its distance from \
                      UTC, as in \"+07:00\", or load the tables of time zones into the server"
                 )),
@@ -218,8 +218,9 @@ pub(crate) fn mysql_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                     Some(Err(_)) => Err(Unread::Form),
                 };
                 let text = || String::from_utf8_lossy(bytes.unwrap_or_default()).into_owned();
-                checked(value, field, text)
-                    .map_err(|fault| Error(format!("{shown}: {}", fault.message(field, "column"))))
+                checked(value, field, text).map_err(|fault| {
+                    Error::new(format!("{shown}: {}", fault.message(field, "column")))
+                })
             })?;
             if !gathered.wants_more() {
                 // The rest of the rows are not wanted. Letting go of the result would read
@@ -253,7 +254,7 @@ fn mysql_literal(
         ArrowType::Float64 => {
             let value: f64 = text.parse().unwrap_or(f64::NAN);
             if !value.is_finite() {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "column `{name}` holds {text}, which a MySQL table cannot"
                 )));
             }
@@ -273,7 +274,7 @@ fn mysql_text(text: &str, plain_backslash: bool) -> String {
 /// is in it: MySQL cannot undo the making of a table, but it can swap two names at once.
 fn write_mysql(plan: &Arc<Plan>, server: &Server, table: &str) -> Result<()> {
     let shown = &server.shown;
-    let fail = |err: mysql::Error| Error(format!("{shown}: {}", mysql_reason(&err)));
+    let fail = |err: mysql::Error| Error::new(format!("{shown}: {}", mysql_reason(&err)));
     let schema = plan.schema();
     let columns = schema.fields.iter().map(|field| {
         let kind = match field.ty.dtype {

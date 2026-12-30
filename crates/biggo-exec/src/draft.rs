@@ -29,7 +29,7 @@ impl Target {
     }
 
     pub(crate) fn refuse(&self, why: impl fmt::Display) -> Error {
-        Error(format!("cannot write {}: {why}", self.shown))
+        Error::new(format!("cannot write {}: {why}", self.shown))
     }
 }
 
@@ -184,7 +184,7 @@ mod tests {
         write("one", false).unwrap();
         assert_eq!(
             write("half", true),
-            Err(Error("cannot write out/a.txt: the disk is full".into()))
+            Err(Error::new("cannot write out/a.txt: the disk is full"))
         );
         assert_eq!(std::fs::read_to_string(&target.path).unwrap(), "one");
         write("two", false).unwrap();

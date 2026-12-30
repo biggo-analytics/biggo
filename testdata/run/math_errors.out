@@ -1,5 +1,6 @@
 error: division by zero
- --> run/math_errors.bgo:3:1
+ --> run/math_errors.bgo:3:26
   |
 3 | print(rows |> derive(q = div(a, b)))
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |                          ^^^^^^^^^
+  = in the row with a = 5, b = 0

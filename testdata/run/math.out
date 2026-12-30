@@ -61,3 +61,4 @@ error: cannot convert 'maybe' to a bool
    |
 68 | print(to_bool("maybe"))
    |       ^^^^^^^^^^^^^^^^
+   = `try_to_bool` gives null instead

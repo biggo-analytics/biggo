@@ -750,10 +750,11 @@ print(sales |> pivot(region, ["north", "south"], sum(qty)))
 
 ```text output
 error: `pivot` has no column for the value "east" of `region`; add to its list what is missing, or give all other rows one column with `others = "other"`, or leave them out with `others = null`
- --> example.bgo:1:1
+ --> example.bgo:1:22
   |
 1 | print(sales |> pivot(region, ["north", "south"], sum(qty)))
-  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  |                      ^^^^^^
+  = in the row with region = "east"
 ```
 
 ### unpivot: columns → rows

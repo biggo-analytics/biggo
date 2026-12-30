@@ -320,7 +320,7 @@ pub(crate) fn convert(
             match read(text) {
                 Ok(value) => Ok(Some(value)),
                 Err(_) if or_null => Ok(None),
-                Err(why) => Err(Error(format!(
+                Err(why) => Err(Error::new(format!(
                     "cannot convert '{}' to {}{}",
                     shortened(text),
                     to.with_article(),

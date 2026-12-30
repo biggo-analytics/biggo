@@ -15,6 +15,10 @@ use crate::verbs::{builtin_names, is_builtin_name};
 /// How many names a message lists at most.
 const LISTED: usize = 12;
 
+/// For how many errors of a program a similar name is looked for among those in reach. Each
+/// search goes through all of them, and the errors after so many others are hardly read.
+const SEARCHES: usize = 100;
+
 /// Built-in functions that are called with nothing in the parentheses.
 const BARE: [&str; 10] = [
     "count",
@@ -204,9 +208,13 @@ impl Cx<'_> {
         false
     }
 
-    /// The variables and functions in reach, the nearest first.
+    /// The variables and functions in reach, the nearest first, among which a similar name is
+    /// looked for.
     fn in_reach(&self) -> Vec<Arc<str>> {
         let mut names = Vec::new();
+        if self.error_count() >= SEARCHES {
+            return names;
+        }
         for frame in self.frames.iter().rev() {
             let locals = frame.scopes.iter().rev().flat_map(|scope| scope.iter());
             names.extend(locals.map(|(name, ..)| self.text(*name)));
@@ -217,9 +225,13 @@ impl Cx<'_> {
         names
     }
 
-    /// The functions that can be called by name: those of the program, then the built-in ones.
+    /// The functions that can be called by name, those of the program, then the built-in ones,
+    /// among which a similar name is looked for.
     fn callable(&self) -> Vec<Arc<str>> {
         let mut names = Vec::new();
+        if self.error_count() >= SEARCHES {
+            return names;
+        }
         for frame in self.frames.iter().rev() {
             let locals = frame.scopes.iter().flatten();
             let functions = locals.filter(|(_, _, ty)| matches!(ty, Type::Fn(_)));

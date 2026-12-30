@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use biggo_plan::{BinaryOp, CsvOptions, Plan, Scalar, scalar};
+use biggo_plan::{BinaryOp, CsvOptions, Plan, Scalar, ScalarFn, scalar};
 use biggo_syntax::{Diagnostic, SourceFile, Span};
 use biggo_types::hir::{Builtin, Conversion, Program};
 
@@ -38,12 +38,21 @@ pub struct Module {
     pub dir: PathBuf,
 }
 
+impl Module {
+    /// The number of the line that `span` starts in, from one.
+    fn line(&self, span: Span) -> usize {
+        self.source[..span.start as usize].matches('\n').count() + 1
+    }
+}
+
 /// An error that stopped the program, located in the module where it happened.
 #[derive(Debug)]
 pub struct RuntimeError {
     module: Rc<Module>,
     pub span: Span,
     pub message: String,
+    /// What else helps to find the cause.
+    pub notes: Vec<String>,
     /// Set when the error is a failure to write the program's output.
     pub io: Option<io::ErrorKind>,
 }
@@ -52,7 +61,11 @@ impl RuntimeError {
     /// Formats the error together with the source line it points at.
     pub fn render(&self) -> String {
         let file = SourceFile::new(&self.module.name, &self.module.source);
-        file.render(&Diagnostic::new(self.span, self.message.clone()))
+        file.render(&Diagnostic {
+            span: self.span,
+            message: self.message.clone(),
+            notes: self.notes.clone(),
+        })
     }
 }
 
@@ -87,6 +100,8 @@ struct LoopState {
 /// to `W`.
 pub struct Vm<W> {
     out: W,
+    /// Every source of the session. A query names the one it is written in by its number.
+    modules: Vec<Rc<Module>>,
     /// Every function of the session, by id.
     protos: Vec<Rc<Proto>>,
     /// Global variables by slot; `None` until the `let` that defines one has run.
@@ -110,8 +125,10 @@ pub struct Vm<W> {
 
 impl<W: Write> Vm<W> {
     pub fn new(out: W) -> Self {
+        biggo_exec::start_workers();
         Self {
             out,
+            modules: Vec::new(),
             protos: Vec::new(),
             globals: Vec::new(),
             stack: Vec::new(),
@@ -194,12 +211,14 @@ impl<W: Write> Vm<W> {
     /// Compiles a checked module, whose functions and globals join the session, and returns
     /// what `execute` takes to run it. The globals have no values until it has run.
     pub(crate) fn load(&mut self, program: &Program, module: &Rc<Module>) -> Rc<Proto> {
+        let source = self.modules.len() as u32;
+        self.modules.push(module.clone());
         self.protos.truncate(program.first_function as usize);
         for function in &program.functions {
-            self.protos.push(Rc::new(compile(function, module)));
+            self.protos.push(Rc::new(compile(function, module, source)));
         }
         self.globals.resize(program.globals as usize, None);
-        Rc::new(compile(&program.main, module))
+        Rc::new(compile(&program.main, module, source))
     }
 
     fn fail<T>(&self, frame: &Frame, message: impl Into<String>) -> Result<T> {
@@ -207,8 +226,49 @@ impl<W: Write> Vm<W> {
             module: frame.proto.module.clone(),
             span: frame.proto.spans[frame.pc - 1],
             message: message.into(),
+            notes: Vec::new(),
             io: None,
         }))
+    }
+
+    /// The error of a query that runs at the present instruction. It points at the expression
+    /// that is to blame, which can stand far from here: a query runs where its result is
+    /// wanted.
+    fn refuse<T>(&self, frame: &Frame, error: biggo_exec::Error) -> Result<T> {
+        let here = &frame.proto.module;
+        let runs = frame.proto.spans[frame.pc - 1];
+        let (module, span) = match error.origin.span {
+            Some(span) => (&self.modules[error.origin.source as usize], span),
+            None => (here, runs),
+        };
+        let mut notes = error.notes;
+        let line = here.line(runs);
+        if !Rc::ptr_eq(here, module) && here.name != module.name {
+            notes.push(format!("the query runs at {}:{line}", here.name));
+        } else if Rc::ptr_eq(here, module) && line != module.line(span) {
+            notes.push(format!("the query runs at line {line}"));
+        }
+        Err(Box::new(RuntimeError {
+            module: module.clone(),
+            span,
+            message: error.message,
+            notes,
+            io: None,
+        }))
+    }
+
+    /// The error of a call of `func`, with what could be written instead.
+    fn refuse_call<T>(
+        &self,
+        frame: &Frame,
+        mut error: biggo_exec::Error,
+        func: ScalarFn,
+        args: &[Value],
+    ) -> Result<T> {
+        let argument = args.first().and_then(Value::to_scalar);
+        let alternative = argument.and_then(|argument| func.alternative(&argument));
+        error.notes.extend(alternative);
+        self.refuse(frame, error)
     }
 
     fn pop(&mut self) -> Value {
@@ -479,7 +539,7 @@ impl<W: Write> Vm<W> {
                     }
                     match biggo_exec::from_rows(schema, &rows) {
                         Ok(plan) => self.stack.push(Value::Table(Arc::new(plan))),
-                        Err(err) => return self.fail(&frame, err.0),
+                        Err(err) => return self.refuse(&frame, err),
                     }
                 }
 
@@ -628,7 +688,10 @@ impl<W: Write> Vm<W> {
                             self.stack.push(value);
                             continue;
                         }
-                        Some(Err(message)) => return self.fail(&frame, message),
+                        Some(Err(message)) => {
+                            let error = biggo_exec::Error::new(message);
+                            return self.refuse_call(&frame, error, site.func, &args);
+                        }
                         None => {}
                     }
                     let mut scalars = Vec::with_capacity(args.len());
@@ -641,7 +704,7 @@ impl<W: Write> Vm<W> {
                     }
                     match biggo_exec::call_scalar(site.func, &scalars, site.ty) {
                         Ok(value) => self.stack.push(Value::from_scalar(value)),
-                        Err(err) => return self.fail(&frame, err.0),
+                        Err(err) => return self.refuse_call(&frame, err, site.func, &args),
                     }
                 }
                 Op::Table(index) => {
@@ -664,7 +727,11 @@ impl<W: Write> Vm<W> {
                         };
                         tables.push(plan);
                     }
-                    match site.op.build(tables, &scalars, &frame.proto.module.dir) {
+                    let proto = &frame.proto;
+                    match site
+                        .op
+                        .build(tables, &scalars, &proto.module.dir, proto.source)
+                    {
                         Ok(plan) => self.stack.push(Value::Table(Arc::new(plan))),
                         Err(message) => return self.fail(&frame, message),
                     }
@@ -700,6 +767,7 @@ impl<W: Write> Vm<W> {
                 module: frame.proto.module.clone(),
                 span: frame.proto.spans[frame.pc - 1],
                 message: format!("cannot write output: {err}"),
+                notes: Vec::new(),
                 io: Some(err.kind()),
             })
         })
@@ -717,7 +785,7 @@ impl<W: Write> Vm<W> {
         let width = self.screen.and_then(|width| width());
         match biggo_exec::format_table(plan, rows, width) {
             Ok(text) => Ok(text),
-            Err(err) => self.fail(frame, err.0),
+            Err(err) => self.refuse(frame, err),
         }
     }
 
@@ -727,7 +795,7 @@ impl<W: Write> Vm<W> {
         let names: Arc<[Arc<str>]> = plan.schema().names().cloned().collect();
         let rows = match biggo_exec::to_rows(plan) {
             Ok(rows) => rows,
-            Err(err) => return self.fail(frame, err.0),
+            Err(err) => return self.refuse(frame, err),
         };
         let records = rows.into_iter().map(|row| {
             let record = Record {
@@ -881,7 +949,7 @@ impl<W: Write> Vm<W> {
                 };
                 match written {
                     Ok(()) => Ok(Value::Unit),
-                    Err(err) => self.fail(frame, err.0),
+                    Err(err) => self.refuse(frame, err),
                 }
             }
             Builtin::Collect => {
@@ -889,7 +957,7 @@ impl<W: Write> Vm<W> {
                 self.before_query(frame, &plan)?;
                 match biggo_exec::materialize(&plan) {
                     Ok(memory) => Ok(Value::Table(Arc::new(memory))),
-                    Err(err) => self.fail(frame, err.0),
+                    Err(err) => self.refuse(frame, err),
                 }
             }
             Builtin::ToMarkdown | Builtin::ToHtml => {
@@ -901,7 +969,7 @@ impl<W: Write> Vm<W> {
                 };
                 match text {
                     Ok(text) => Ok(Value::Str(text.into())),
-                    Err(err) => self.fail(frame, err.0),
+                    Err(err) => self.refuse(frame, err),
                 }
             }
             Builtin::Count => {
@@ -909,7 +977,7 @@ impl<W: Write> Vm<W> {
                 self.before_query(frame, &biggo_exec::count_plan(&plan))?;
                 match biggo_exec::count(&plan) {
                     Ok(rows) => Ok(Value::Int(rows)),
-                    Err(err) => self.fail(frame, err.0),
+                    Err(err) => self.refuse(frame, err),
                 }
             }
             Builtin::ToRows => Ok(Value::List(self.rows(frame, &table(0))?.into())),
@@ -941,7 +1009,7 @@ impl<W: Write> Vm<W> {
                 };
                 match result {
                     Ok(summary) => Ok(Value::Table(Arc::new(summary))),
-                    Err(err) => self.fail(frame, err.0),
+                    Err(err) => self.refuse(frame, err),
                 }
             }
             Builtin::Len => Ok(Value::Int(match &args[0] {

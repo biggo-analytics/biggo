@@ -89,7 +89,7 @@ impl Words {
     /// The error for an address that the driver cannot read. Its own words are not repeated,
     /// since they might hold a part of the password.
     fn unreadable(&self, shown: &str) -> Error {
-        Error(format!(
+        Error::new(format!(
             "{shown} is not the address of a {} server, which is written \
              {}://user:password@host:port/database",
             self.server, self.scheme
@@ -361,7 +361,7 @@ pub(crate) fn mysql_reason(err: &mysql::Error) -> String {
 /// Connects to the PostgreSQL server at `address`, which messages call `shown`: the address
 /// without its password.
 pub(crate) fn postgres(address: &str, shown: &str) -> Result<Client> {
-    let refuse = |why: String| Error(format!("cannot connect to {shown}: {why}"));
+    let refuse = |why: String| Error::new(format!("cannot connect to {shown}: {why}"));
     let settings = Settings::of(address, &POSTGRES).map_err(refuse)?;
     let mut config: Config = settings
         .address
@@ -409,7 +409,7 @@ pub(crate) fn postgres(address: &str, shown: &str) -> Result<Client> {
 
 /// Connects to the MySQL server at `address`, which messages call `shown`.
 pub(crate) fn mysql(address: &str, shown: &str) -> Result<mysql::Conn> {
-    let refuse = |why: String| Error(format!("cannot connect to {shown}: {why}"));
+    let refuse = |why: String| Error::new(format!("cannot connect to {shown}: {why}"));
     let settings = Settings::of(address, &MYSQL).map_err(refuse)?;
     // The driver knows one name for the scheme.
     let (_, place) = settings.address.split_once("://").unwrap_or_default();
@@ -560,7 +560,7 @@ mod tests {
         // To the system, 0.0.0.0 is this machine. Here it stands for another one.
         let (port, served) = server(b"N");
         let address = format!("postgres://app:s3cret@0.0.0.0:{port}/shop");
-        let err = postgres(&address, "the server").err().unwrap().0;
+        let err = postgres(&address, "the server").err().unwrap().message;
         assert!(err.contains("does not encrypt"), "{err}");
         assert!(err.contains("`sslmode=disable`"), "{err}");
         assert_eq!(served.join().unwrap().len(), 8);
@@ -583,7 +583,7 @@ mod tests {
                 _ => postgres(&address, "the server").err(),
             };
             assert_eq!(
-                err.unwrap().0,
+                err.unwrap().message,
                 "cannot connect to the server: the server did not answer within 1 second"
             );
         }

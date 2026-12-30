@@ -5,30 +5,39 @@ transforms the tables with a pipeline (`|>`), and then prints or writes the resu
 all types before the program runs, including the name and type of every column, so if you mistype a
 column name, you find out before a single row of data has been read.
 
-This page takes you from building biggo to running your first program.
+This page takes you from installing biggo to running your first program.
 
-## What you need
+## Install
+
+On macOS and Linux:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh | sh
+biggo version
+```
+
+This puts the latest release in `~/.local/bin`, after checking it against the checksums of the release.
+If your shell then does not find `biggo`, add that folder to your `PATH`.
+
+For Windows, download `biggo-x86_64-pc-windows-msvc.zip` from the
+[releases](https://github.com/biggo-analytics/biggo/releases), and put the `biggo.exe` in it into a folder
+of your `PATH`.
+
+biggo is a single executable. You do not need to install a database or any other library.
+
+### Build it yourself
+
+You need:
 
 - A current version of Rust, which you can install from <https://rustup.rs> (the project uses edition 2024
   and is developed and tested with Rust 1.99)
 - The system C compiler (used to build the SQLite that is bundled with biggo). On macOS, this is the
   Xcode Command Line Tools
 
-You do not need to install a database or any other library. Everything is linked into a single executable.
-
-## Build
-
 ```sh
 git clone https://github.com/biggo-analytics/biggo.git && cd biggo
 cargo build --release
-```
-
-This produces the file `target/release/biggo`, about 22 MB in size. You can copy it straight into your
-`PATH`:
-
-```sh
 cp target/release/biggo ~/.local/bin/
-biggo version
 ```
 
 Always use `--release` when you measure speed or use biggo for real work. A debug build is tens of
@@ -56,7 +65,8 @@ a float (`7 / 2` is `3.5`).
 
 ## Your first data analysis program
 
-The examples in this documentation use the file [`data/sales.csv`](data/sales.csv), which has 10 rows:
+The examples in this documentation use the file [`data/sales.csv`](data/sales.csv). To follow along, make
+a folder `data` beside your program, and save these lines in it as `sales.csv`:
 
 ```text
 date,region,product,qty,price
@@ -64,7 +74,12 @@ date,region,product,qty,price
 2026-01-17,north,gadget,3,10.0
 2026-01-20,south,widget,0,2.5
 2026-02-02,south,gadget,5,
-...
+2026-02-14,north,widget,7,2.5
+2026-02-20,east,gizmo,2,99.9
+2025-12-30,east,widget,4,2.5
+2026-03-01,south,widget,12,2.5
+2026-03-09,east,gadget,1,10.0
+2026-03-15,north,gizmo,1,100.0
 ```
 
 This program computes the total sales of each region:
@@ -138,7 +153,7 @@ and functions that you declare stay available until you exit:
 
 ```text
 $ biggo repl
-biggo 0.2.0 (Ctrl-D to exit)
+biggo 0.2.0 (:help for commands, Ctrl-D to exit)
 >> let x = 2
 >> x * 21
 42
@@ -155,8 +170,8 @@ REPL waits for the next line automatically.
 
 ## See what the engine will do
 
-`biggo explain hello.bgo` prints the plan of every query instead of running it, both the plan as written
-and the optimized plan:
+`biggo explain hello.bgo` prints the plan of every table that the program prints or writes, instead of
+printing or writing it: first the plan as written, then the optimized one:
 
 ```biggo explain
 type Sale = { date: date, region: string, product: string, qty: int, price: float? }

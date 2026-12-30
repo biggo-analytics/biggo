@@ -520,7 +520,7 @@ impl Table<'_> {
         // Places are kept in 32 bits, and may be twice as far as the text is long.
         if text.len() > (u32::MAX / 2) as usize {
             let file = &self.shape.file;
-            return Err(Error(format!("{file} has a row of more than 2 GB")));
+            return Err(Error::new(format!("{file} has a row of more than 2 GB")));
         }
         if let Some(rows) = Regular::of(text, self.delimiter, self.width) {
             let wrong = self.values(&rows, rows.rows().min(most), batches)?;
@@ -565,15 +565,15 @@ impl Table<'_> {
             };
             let file = &self.shape.file;
             let rows = std::str::from_utf8(&text[..whole])
-                .map_err(|_| Error(format!("{file} sent text that is not UTF-8")))?;
+                .map_err(|_| Error::new(format!("{file} sent text that is not UTF-8")))?;
             match self
                 .read(rows, usize::MAX, batches)?
                 .map(|wrong| wrong.what)
             {
-                Some(What::Value(what)) => return Err(Error(format!("{file}: {what}"))),
+                Some(What::Value(what)) => return Err(Error::new(format!("{file}: {what}"))),
                 Some(What::Width(found)) => {
                     let width = self.width;
-                    return Err(Error(format!(
+                    return Err(Error::new(format!(
                         "{file} sent a row of {found} values instead of {width}"
                     )));
                 }
@@ -629,7 +629,7 @@ fn layout(scan: &Scan, shape: &Shape, data: &[u8]) -> Result<(Vec<String>, usize
         start = line_end(data, start);
     }
     if start == data.len() && scan.read.skip > 0 {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "{shown} has nothing after the {} lines that `skip` passes over",
             scan.read.skip
         )));
@@ -651,7 +651,7 @@ fn layout(scan: &Scan, shape: &Shape, data: &[u8]) -> Result<(Vec<String>, usize
             1 => "1 column".to_string(),
             count => format!("{count} columns"),
         };
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "{} has {columns}, but its row type has {}",
             shape.file,
             names.len()
@@ -664,25 +664,25 @@ fn layout(scan: &Scan, shape: &Shape, data: &[u8]) -> Result<(Vec<String>, usize
 
 /// Where each column that is read stands in a row.
 fn places(scan: &Scan, shape: &Shape, names: &[String]) -> Result<Vec<usize>> {
-    shape.places(names).map_err(|Error(mut message)| {
+    shape.places(names).map_err(|mut err| {
         // A header that is one long column was probably cut at the wrong character.
         let others = [('\t', "\\t"), (';', ";"), ('|', "|")];
         let other = others
             .iter()
             .find(|(c, _)| names.len() == 1 && names[0].contains(*c));
         if let Some((_, written)) = other.filter(|_| scan.csv.delimiter == b',') {
-            message.push_str(&format!(
+            err.message.push_str(&format!(
                 "; if the file separates its columns with another character, name it, \
                  as in `delimiter = \"{written}\"`"
             ));
         }
-        Error(message)
+        err
     })
 }
 
 /// What to say of a file that was read as UTF-8 and is not.
 fn not_utf8(file: &str) -> Error {
-    Error(format!(
+    Error::new(format!(
         "{file} is not UTF-8 text; if it is in another encoding, name it, \
          as in `encoding = \"tis-620\"`"
     ))
@@ -691,7 +691,7 @@ fn not_utf8(file: &str) -> Error {
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let text = Arc::new(Text::open(scan)?);
     if text.is_empty() {
-        return Err(Error(format!("{} is empty", scan.display_path)));
+        return Err(Error::new(format!("{} is empty", scan.display_path)));
     }
     // The reader takes UTF-8, so a file in another encoding is converted whole first. A byte
     // order mark at the start of the file overrules the encoding that was named.
@@ -703,7 +703,7 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                 Ok((decoded.into_owned(), malformed))
             })?;
             if malformed {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "{} is not {} text",
                     scan.display_path,
                     encoding.name().to_ascii_lowercase()
@@ -724,7 +724,7 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
         let (places, nulls) = (places.clone(), nulls.clone());
         let open = unclosed.map(|quote| {
             let line = line_of(&text, quote);
-            failed(Error(format!(
+            failed(Error::new(format!(
                 "{}, line {line}: the quote that opens a field here is never closed",
                 shape.file
             )))
@@ -775,7 +775,7 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                     format!("the row has {found}, but the {first} has {width}")
                 }
             };
-            Err(Error(format!("{file}, line {line}: {what}")))
+            Err(Error::new(format!("{file}, line {line}: {what}")))
         };
         std::iter::once(reading(&source, &file, piece)).chain(open)
     });
@@ -1026,7 +1026,7 @@ mod tests {
         }
         let mut batches = Vec::new();
         let source = io::BufReader::with_capacity(1 << 16, Dripping(text.as_bytes(), 9_999));
-        let read = table.receive(source, |err| Error(err.to_string()), &mut batches);
+        let read = table.receive(source, |err| Error::new(err.to_string()), &mut batches);
         read.unwrap();
         let count: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert_eq!(count, 150_000);
@@ -1038,8 +1038,8 @@ mod tests {
 
         let mut batches = Vec::new();
         let source = io::BufReader::new(&b"1,a\nx,b\n"[..]);
-        let read = table.receive(source, |err| Error(err.to_string()), &mut batches);
-        let message = read.unwrap_err().0;
+        let read = table.receive(source, |err| Error::new(err.to_string()), &mut batches);
+        let message = read.unwrap_err().message;
         assert_eq!(
             message,
             "a server: cannot read 'x' as an int for column `id`"

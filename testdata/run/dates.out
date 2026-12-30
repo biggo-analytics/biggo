@@ -52,7 +52,9 @@ null null
 | null    |
 +---------+
 error: cannot read 'bad' as a date in the pattern `%d/%m/%Y`
-  --> run/dates.bgo:76:1
+  --> run/dates.bgo:76:29
    |
 76 | print(rows |> select(read = parse_date(text, "%d/%m/%Y", era = "buddhist")))
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = in the row with text = "bad"
+   = `try_parse_date` gives null instead

@@ -737,6 +737,11 @@ impl<'a> Cx<'a> {
         Expr::error(span)
     }
 
+    /// How many errors have been reported.
+    pub(crate) fn error_count(&self) -> usize {
+        self.diags.len()
+    }
+
     /// Whether an error has been reported inside `span`.
     pub(crate) fn reported_in(&self, span: Span) -> bool {
         let inside = |other: Span| span.start <= other.start && other.end <= span.end;

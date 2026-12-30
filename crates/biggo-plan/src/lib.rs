@@ -14,7 +14,9 @@ mod zone;
 pub use biggo_syntax::ast::{BinaryOp, Date};
 pub use biggo_syntax::{Name, Quoted, scalar, shown_path, visible};
 pub use csv::{CsvOptions, ReadOptions};
-pub use expr::{AggCall, AggFn, Expr, ExprKind, Extra, ScalarFn, SortKey, WindowCall, WindowFn};
+pub use expr::{
+    AggCall, AggFn, Expr, ExprKind, Extra, Origin, ScalarFn, SortKey, WindowCall, WindowFn,
+};
 pub use optimize::{Fold, optimize};
 pub use plan::{Format, Join, JoinColumn, JoinKind, Memory, Plan, Scan, TableOp, schema_of};
 pub use schema::{ColType, DataType, Field, Scalar, Schema, describe_schema, histogram_schema};

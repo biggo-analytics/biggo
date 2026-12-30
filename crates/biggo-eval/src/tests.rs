@@ -584,6 +584,110 @@ fn errors_point_into_the_module_that_failed() {
     );
 }
 
+/// What biggo shows of the error that stops `source`.
+fn shown(repl: &mut Repl, source: &str) -> String {
+    match repl.0.run("test.bgo", source, Outcome::Unused) {
+        Ok(_) => panic!("{source:?} should fail"),
+        Err(failure) => failure.render(),
+    }
+}
+
+#[test]
+fn an_error_in_a_query_shows_the_expression_and_the_row() {
+    let shown = |source: &str| shown(&mut Repl::new(), source);
+    let rows = "let t = from_rows([{ id: 1, text: \"12\" }, { id: 2, text: \"1,200\" }])\n";
+    assert_eq!(
+        shown(&format!(
+            "{rows}let read = t |> derive(n = 1 + to_int(text))\nprint(read)"
+        )),
+        "\
+error: cannot convert '1,200' to an int
+ --> test.bgo:2:32
+  |
+2 | let read = t |> derive(n = 1 + to_int(text))
+  |                                ^^^^^^^^^^^^
+  = in the row with text = \"1,200\"
+  = `try_to_int` gives null instead, and `parse_number` reads it as 1200.0
+  = the query runs at line 3
+"
+    );
+    // A function that is used on columns stands in the query itself, where it is called.
+    let rows = "let t = from_rows([{ a: 1, b: 2 }, { a: 3, b: 0 }])\n";
+    let shares = "fn share(part: int, whole: int) -> int { part % whole }\n";
+    assert_eq!(
+        shown(&format!(
+            "{rows}{shares}print(t |> where(share(a, b) >= 0))"
+        )),
+        "\
+error: division by zero
+ --> test.bgo:3:18
+  |
+3 | print(t |> where(share(a, b) >= 0))
+  |                  ^^^^^^^^^^^
+  = in the row with a = 3, b = 0
+"
+    );
+    // An aggregate is about all the rows of a group.
+    assert_eq!(
+        shown("print(from_rows([{ n: 9223372036854775807 }, { n: 1 }]) |> agg(total = sum(n)))"),
+        "\
+error: integer overflow
+ --> test.bgo:1:72
+  |
+1 | print(from_rows([{ n: 9223372036854775807 }, { n: 1 }]) |> agg(total = sum(n)))
+  |                                                                        ^^^^^^
+"
+    );
+    // Of many columns, those that a division divides by are shown first.
+    let row = "from_rows([{ a: 1, b: 2, c: 3, d: 4, e: 0 }])";
+    assert_eq!(
+        shown(&format!(
+            "let sum = {row} |> select(n = (a + b + c + d) % e)\nprint(sum)"
+        ))
+        .lines()
+        .nth(5),
+        Some("  = in the row with a = 1, b = 2, c = 3, e = 0")
+    );
+    let long = "x".repeat(100);
+    let row = format!("from_rows([{{ text: \"{long}\" }}])");
+    let cut = format!("  = in the row with text = \"{}...\"", long.split_at(60).0);
+    let shown = shown(&format!("print({row} |> select(n = to_int(text)))"));
+    assert_eq!(shown.lines().nth(5), Some(&*cut));
+}
+
+#[test]
+fn an_error_in_a_query_of_another_file_shows_both() {
+    let mut repl = Repl::new();
+    let source = "fn read(rows: table<{ text: string }>) -> table<{ n: int }> {\n  \
+                  rows |> select(n = to_int(text))\n}\n";
+    provide(&mut repl, "lib/read.bgo", source);
+    let program = "import \"lib/read.bgo\"\nprint(read(from_rows([{ text: \"x\" }])))";
+    let expected = "\
+error: cannot convert 'x' to an int
+ --> lib/read.bgo:2:22
+  |
+2 |   rows |> select(n = to_int(text))
+  |                      ^^^^^^^^^^^^
+  = in the row with text = \"x\"
+  = `try_to_int` gives null instead
+  = the query runs at test.bgo:2
+";
+    assert_eq!(shown(&mut repl, program), expected);
+}
+
+#[test]
+fn an_error_of_one_value_says_what_to_write_instead() {
+    let expected = "\
+error: cannot convert 'x' to an int
+ --> test.bgo:1:7
+  |
+1 | print(to_int(\"x\"))
+  |       ^^^^^^^^^^^
+  = `try_to_int` gives null instead
+";
+    assert_eq!(shown(&mut Repl::new(), "print(to_int(\"x\"))"), expected);
+}
+
 #[test]
 fn deep_recursion_works_up_to_a_limit() {
     let count = "fn depth(n: int) -> int { if n == 0 { 0 } else { 1 + depth(n - 1) } }";

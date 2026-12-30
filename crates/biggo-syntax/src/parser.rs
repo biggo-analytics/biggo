@@ -78,6 +78,11 @@ enum Infix {
 /// recurse once per level, so this bounds their stack use.
 const MAX_NESTING: u32 = 256;
 
+/// How long a chain may be: the terms of a sum, the steps of a pipeline, the arms of a `match`
+/// or of an `if`. A chain is as deep a tree as it is long. The engine leaves room for this many
+/// (`WORKER_STACK` in biggo-exec).
+const MAX_LINKS: u32 = 10_000;
+
 const NOT_POWER: u8 = 7;
 const NEG_POWER: u8 = 17;
 
@@ -396,6 +401,18 @@ impl<'a> Parser<'a> {
         Ok(items)
     }
 
+    /// Counts one more link of a chain, which must not become too long.
+    fn link(&mut self, links: u32, what: &str) -> PResult<u32> {
+        if links < MAX_LINKS {
+            return Ok(links + 1);
+        }
+        let message = format!(
+            "this expression has more than {MAX_LINKS} {what}; values that belong together can \
+             stand in a list, or in a table to `join`"
+        );
+        Err(self.error(self.peek().span, message))
+    }
+
     /// Runs one level of a recursive rule, rejecting input that nests too deeply.
     fn nested<T>(&mut self, rule: impl FnOnce(&mut Self) -> PResult<T>) -> PResult<T> {
         if self.nesting == MAX_NESTING {
@@ -652,8 +669,10 @@ impl<'a> Parser<'a> {
         let mut lhs = self.prefix()?;
         // Whether `lhs` is a comparison written without parentheses.
         let mut lhs_is_comparison = false;
+        let mut links = 0;
         loop {
             let tok = self.peek();
+            links = self.link(links, "parts in a row")?;
             // Tokens that can also begin a statement (`(` and `-`) only continue this expression
             // from the same line, unless an open bracket shows the expression is unfinished.
             let same_line = !tok.newline_before || self.depth > 0;
@@ -957,7 +976,9 @@ impl<'a> Parser<'a> {
     /// Parses the arms of a `match` up to its closing brace.
     fn match_arms(&mut self) -> PResult<Vec<MatchArm>> {
         let mut arms = Vec::new();
+        let mut links = 0;
         while !self.at(TokenKind::RBrace) {
+            links = self.link(links, "arms")?;
             let mut patterns = vec![self.pattern()?];
             while self.eat(TokenKind::Bar) {
                 patterns.push(self.pattern()?);
@@ -1001,23 +1022,33 @@ impl<'a> Parser<'a> {
     }
 
     fn if_expr(&mut self) -> PResult<ExprId> {
-        let start = self.bump().span.start;
-        let cond = self.expr()?;
-        let then_branch = self.block()?;
-        let else_branch = if !self.eat(TokenKind::Else) {
-            None
-        } else if self.at(TokenKind::If) {
-            Some(self.if_expr()?)
-        } else {
-            Some(self.block()?)
-        };
-        let span = Span::new(start, self.prev_end());
-        let expr = Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        };
-        Ok(self.ast.alloc(expr, span))
+        let mut arms = Vec::new();
+        let mut links = 0;
+        // What is left when none of the conditions holds.
+        let mut otherwise = None;
+        loop {
+            links = self.link(links, "conditions")?;
+            let start = self.bump().span.start;
+            let cond = self.expr()?;
+            arms.push((start, cond, self.block()?));
+            if !self.eat(TokenKind::Else) {
+                break;
+            }
+            if !self.at(TokenKind::If) {
+                otherwise = Some(self.block()?);
+                break;
+            }
+        }
+        let end = self.prev_end();
+        for (start, cond, then_branch) in arms.into_iter().rev() {
+            let expr = Expr::If {
+                cond,
+                then_branch,
+                else_branch: otherwise,
+            };
+            otherwise = Some(self.ast.alloc(expr, Span::new(start, end)));
+        }
+        Ok(otherwise.expect("an `if` has a condition"))
     }
 
     fn int_value(&mut self, span: Span) -> PResult<i64> {
@@ -1405,6 +1436,26 @@ mod tests {
         assert_eq!(errors(&nested(300)), ["nesting is deeper than 256 levels"]);
         let generic = format!("let x: {}int{} = 1", "a<".repeat(300), ">".repeat(300));
         assert_eq!(errors(&generic), ["nesting is deeper than 256 levels"]);
+    }
+
+    #[test]
+    fn limits_the_length_of_a_chain() {
+        let (sum, steps) = (|terms| vec!["x"; terms].join(" + "), "\n |> f(1)");
+        assert_eq!(errors(&sum(10_000)), [] as [&str; 0]);
+        let too_long = |errors: Vec<String>, what: &str| {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let start = format!("this expression has more than 10000 {what}; ");
+            assert!(errors[0].starts_with(&start), "{errors:?}");
+        };
+        too_long(errors(&sum(10_002)), "parts in a row");
+        too_long(
+            errors(&format!("t{}", steps.repeat(10_001))),
+            "parts in a row",
+        );
+        let arms: String = (0..10_001).map(|n| format!("{n} => 1\n")).collect();
+        too_long(errors(&format!("match x {{\n{arms}_ => 0 }}")), "arms");
+        let ifs = "if x { 1 } else ".repeat(10_001);
+        too_long(errors(&format!("{ifs}{{ 0 }}")), "conditions");
     }
 
     #[test]
