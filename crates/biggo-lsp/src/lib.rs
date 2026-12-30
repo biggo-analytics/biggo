@@ -3,11 +3,13 @@
 //! can be written at the cursor, and formatting. It speaks the Language Server Protocol, JSON-RPC
 //! messages framed by a `Content-Length` header.
 
-use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::{self, BufRead, Read, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 
-use biggo_eval::Session;
+use biggo_eval::{Session, normalize};
 use biggo_plan::Name;
 use biggo_syntax::ast::Ast;
 use biggo_syntax::{Diagnostic, Interner, Span, Token, TokenKind};
@@ -20,9 +22,11 @@ struct Document {
     diagnostics: Vec<Diagnostic>,
     /// The tree and the type of each of its expressions, when the file has no errors.
     checked: Option<(Ast, Vec<Option<Type>>)>,
+    /// The files it imports, directly or through others, whether they are there or not.
+    imports: HashSet<PathBuf>,
 }
 
-/// The path of the file that a `file:` URI names.
+/// The path of the file that a `file:` URI names, without `.` and `..` in it.
 fn file_path(uri: &str) -> Option<PathBuf> {
     let encoded = uri.strip_prefix("file://")?;
     let mut bytes = Vec::with_capacity(encoded.len());
@@ -46,38 +50,57 @@ fn file_path(uri: &str) -> Option<PathBuf> {
             }
         }
     }
-    String::from_utf8(bytes).ok().map(PathBuf::from)
+    let path = String::from_utf8(bytes).ok()?;
+    let path = match path.as_bytes() {
+        // On Windows, `file:///c%3A/sales` is the folder `c:/sales`.
+        [b'/', drive, b':', ..] if cfg!(windows) && drive.is_ascii_alphabetic() => &path[1..],
+        _ => &path,
+    };
+    Some(normalize(Path::new(path)))
 }
 
 impl Document {
-    /// Analyzes the text of a file in `session`, which finds the files it imports.
-    fn new(text: String, mut session: Session<io::Sink>) -> Self {
-        let parsed = biggo_syntax::parse(&text, &mut Interner::new());
-        if !parsed.diagnostics.is_empty() {
-            return Self {
-                text,
-                diagnostics: parsed.diagnostics,
-                checked: None,
-            };
+    /// A text that has not been analyzed yet.
+    fn new(text: String) -> Self {
+        Self {
+            text,
+            diagnostics: Vec::new(),
+            checked: None,
+            imports: HashSet::new(),
         }
-        let (diagnostics, checked) = match session.check("", &text) {
-            Ok(checked) => (Vec::new(), Some((parsed.ast, checked.types))),
+    }
+
+    /// Analyzes the text in `session`, which finds the files it imports.
+    fn analyze(&mut self, mut session: Session<io::Sink>) {
+        self.checked = None;
+        let parsed = biggo_syntax::parse(&self.text, &mut Interner::new());
+        if !parsed.diagnostics.is_empty() {
+            // What the text imported before its last slip is a better guess than nothing.
+            self.diagnostics = parsed.diagnostics;
+            return;
+        }
+        let checked = catch_unwind(AssertUnwindSafe(|| session.check("", &self.text)));
+        self.imports = session.into_asked_for();
+        self.diagnostics = match checked {
+            Ok(Ok(checked)) => {
+                self.checked = Some((parsed.ast, checked.types));
+                Vec::new()
+            }
             // Errors in an imported file show where this file imports it.
-            Err(errors) => match errors.import {
+            Ok(Err(errors)) => match errors.import {
                 Some(import) => {
                     let first = errors.diagnostics.first();
                     let first = first.map_or("", |diagnostic| &diagnostic.message);
                     let message = format!("`{}` has errors: {first}", errors.name);
-                    (vec![Diagnostic::new(import, message)], None)
+                    vec![Diagnostic::new(import, message)]
                 }
-                None => (errors.diagnostics, None),
+                None => errors.diagnostics,
             },
+            Err(_) => {
+                let message = "biggo made a mistake here; please report it with this file";
+                vec![Diagnostic::new(Span::new(0, 0), message)]
+            }
         };
-        Self {
-            text,
-            diagnostics,
-            checked,
-        }
     }
 
     /// Converts a byte offset to a line and a column counted in UTF-16 units, as the
@@ -342,7 +365,17 @@ fn items(found: &Names) -> Vec<Value> {
     items
 }
 
-fn read_message(input: &mut impl BufRead) -> io::Result<Option<Value>> {
+/// What comes from the editor.
+enum Incoming {
+    Message(Value),
+    /// The body of a message that is not JSON, with the reason.
+    Malformed(String),
+    /// Nothing after this can be read: where the next message starts is not known.
+    Lost(io::Error),
+}
+
+/// Reads the next message; none at the end of the input.
+fn read_message(input: &mut impl BufRead) -> io::Result<Option<Incoming>> {
     let mut length = None;
     loop {
         let mut header = String::new();
@@ -353,21 +386,44 @@ fn read_message(input: &mut impl BufRead) -> io::Result<Option<Value>> {
         if header.is_empty() {
             break;
         }
-        if let Some(value) = header.strip_prefix("Content-Length:") {
-            length = value.trim().parse::<usize>().ok();
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("Content-Length")
+        {
+            length = value.trim().parse::<u64>().ok();
         }
     }
     let Some(length) = length else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "message without Content-Length",
-        ));
+        return Err(io::Error::other("message without Content-Length"));
     };
-    let mut body = vec![0; length];
-    input.read_exact(&mut body)?;
-    serde_json::from_slice(&body)
-        .map(Some)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    // The memory grows with what arrives, not with what the header says.
+    let mut body = Vec::new();
+    if input.take(length).read_to_end(&mut body)? < length as usize {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(Some(match serde_json::from_slice(&body) {
+        Ok(message) => Incoming::Message(message),
+        Err(err) => Incoming::Malformed(err.to_string()),
+    }))
+}
+
+/// Hands on every message as it arrives, so that the server knows what is still to come.
+fn read_messages(mut input: impl BufRead, messages: &Sender<Incoming>) {
+    loop {
+        let incoming = match read_message(&mut input) {
+            Ok(Some(incoming)) => incoming,
+            Ok(None) => return,
+            Err(err) => Incoming::Lost(err),
+        };
+        // An editor may wait for the server to end before it closes the input.
+        let last = match &incoming {
+            Incoming::Message(message) => message["method"] == "exit",
+            Incoming::Malformed(_) => false,
+            Incoming::Lost(_) => true,
+        };
+        if messages.send(incoming).is_err() || last {
+            return;
+        }
+    }
 }
 
 fn write_message(output: &mut impl Write, message: &Value) -> io::Result<()> {
@@ -379,6 +435,9 @@ fn write_message(output: &mut impl Write, message: &Value) -> io::Result<()> {
 struct Server<W> {
     output: W,
     documents: HashMap<String, Document>,
+    /// The open files that have to be analyzed again, and whether the editor hears the result
+    /// even if it is the one it knows.
+    stale: Vec<(String, bool)>,
 }
 
 impl<W: Write> Server<W> {
@@ -404,22 +463,68 @@ impl<W: Write> Server<W> {
         session
     }
 
-    /// Analyzes the new text of a file and tells the editor its errors.
-    fn update(&mut self, uri: &str, text: String) -> io::Result<()> {
-        let document = Document::new(text, self.session(uri));
-        let diagnostics: Vec<Value> = document
-            .diagnostics
-            .iter()
-            .map(|diagnostic| {
+    /// Takes the text of a file, or with none closes it. Nothing is analyzed yet: the editor may
+    /// have sent a newer text already.
+    fn update(&mut self, uri: &str, text: Option<String>) -> io::Result<()> {
+        match text {
+            Some(text) => {
+                let known = self.documents.remove(uri);
+                let mut document = Document::new(text);
+                document.imports = known.map(|known| known.imports).unwrap_or_default();
+                self.documents.insert(uri.to_string(), document);
+                self.stale.retain(|(stale, _)| stale != uri);
+                self.stale.push((uri.to_string(), true));
+            }
+            None => {
+                self.documents.remove(uri);
+                self.publish(uri, &[])?;
+            }
+        }
+        // What this file says has a say in whether those that import it are right.
+        let path = file_path(uri);
+        let importers = self.documents.iter().filter(|(other, document)| {
+            let imports = |path| document.imports.contains(path);
+            *other != uri && path.as_ref().is_some_and(imports)
+        });
+        let mut importers: Vec<_> = importers.map(|(other, _)| other.clone()).collect();
+        importers.sort();
+        for importer in importers {
+            if !self.stale.iter().any(|(stale, _)| *stale == importer) {
+                self.stale.push((importer, false));
+            }
+        }
+        Ok(())
+    }
+
+    /// Analyzes the files that have changed since they were analyzed, and tells the editor
+    /// their errors.
+    fn settle(&mut self) -> io::Result<()> {
+        for (uri, always) in std::mem::take(&mut self.stale) {
+            let session = self.session(&uri);
+            let Some(document) = self.documents.get_mut(&uri) else {
+                continue;
+            };
+            let known = std::mem::take(&mut document.diagnostics);
+            // A mistake of biggo itself must not take the open files with it.
+            let analyzed = catch_unwind(AssertUnwindSafe(|| document.analyze(session)));
+            if analyzed.is_err() || (!always && document.diagnostics == known) {
+                continue;
+            }
+            let diagnostics = document.diagnostics.iter().map(|diagnostic| {
                 json!({
                     "range": document.range(diagnostic.span),
                     "severity": 1,
                     "source": "biggo",
                     "message": diagnostic.message,
                 })
-            })
-            .collect();
-        self.documents.insert(uri.to_string(), document);
+            });
+            let diagnostics: Vec<Value> = diagnostics.collect();
+            self.publish(&uri, &diagnostics)?;
+        }
+        Ok(())
+    }
+
+    fn publish(&mut self, uri: &str, diagnostics: &[Value]) -> io::Result<()> {
         let params = json!({ "uri": uri, "diagnostics": diagnostics });
         let method = "textDocument/publishDiagnostics";
         write_message(
@@ -474,8 +579,31 @@ impl<W: Write> Server<W> {
         edits().unwrap_or(Value::Null)
     }
 
-    /// Handles one message. Returns false when the editor says to exit.
+    fn refuse(&mut self, id: &Value, code: i32, message: &str) -> io::Result<()> {
+        let error = json!({ "code": code, "message": message });
+        write_message(
+            &mut self.output,
+            &json!({ "jsonrpc": "2.0", "id": id, "error": error }),
+        )
+    }
+
+    /// Handles one message, and survives a mistake in doing so: the editor goes on with the
+    /// next one. Returns false when the editor says to exit.
+    fn serve(&mut self, message: &Value) -> io::Result<bool> {
+        let handled = catch_unwind(AssertUnwindSafe(|| self.handle(message)));
+        handled.unwrap_or_else(|_| {
+            if let Some(id) = message.get("id") {
+                self.refuse(id, -32603, "biggo made a mistake")?;
+            }
+            Ok(true)
+        })
+    }
+
     fn handle(&mut self, message: &Value) -> io::Result<bool> {
+        // An answer is about the texts as they are now.
+        if message.get("id").is_some() {
+            self.settle()?;
+        }
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let params = message.get("params").unwrap_or(&Value::Null);
         let text_of = |pointer: &str| {
@@ -501,18 +629,18 @@ impl<W: Write> Server<W> {
                 if let (Some(uri), Some(text)) =
                     (text_of("/textDocument/uri"), text_of("/textDocument/text"))
                 {
-                    self.update(&uri, text)?;
+                    self.update(&uri, Some(text))?;
                 }
             }
             ("textDocument/didChange", _) => {
                 let text = text_of("/contentChanges/0/text");
                 if let (Some(uri), Some(text)) = (text_of("/textDocument/uri"), text) {
-                    self.update(&uri, text)?;
+                    self.update(&uri, Some(text))?;
                 }
             }
             ("textDocument/didClose", _) => {
                 if let Some(uri) = text_of("/textDocument/uri") {
-                    self.documents.remove(&uri);
+                    self.update(&uri, None)?;
                 }
             }
             ("textDocument/hover", Some(id)) => {
@@ -531,12 +659,7 @@ impl<W: Write> Server<W> {
             ("exit", _) => return Ok(false),
             // A request this server does not know must still get an answer.
             (_, Some(id)) => {
-                let error =
-                    json!({ "code": -32601, "message": format!("unknown method `{method}`") });
-                write_message(
-                    &mut self.output,
-                    &json!({ "jsonrpc": "2.0", "id": id, "error": error }),
-                )?;
+                self.refuse(id, -32601, &format!("unknown method `{method}`"))?;
             }
             _ => {}
         }
@@ -544,16 +667,57 @@ impl<W: Write> Server<W> {
     }
 }
 
-/// Serves an editor until it says to exit or closes the input.
-pub fn serve(mut input: impl BufRead, output: impl Write) -> io::Result<()> {
+/// Whether the editor does not want the answer to `request` any more, as when the user has typed
+/// on.
+fn given_up(request: &Value, later: &VecDeque<Incoming>) -> bool {
+    let Some(id) = request.get("id") else {
+        return false;
+    };
+    later.iter().any(|incoming| match incoming {
+        Incoming::Message(message) => {
+            message["method"] == "$/cancelRequest" && message.pointer("/params/id") == Some(id)
+        }
+        _ => false,
+    })
+}
+
+/// Serves an editor until it says to exit or closes the input. When it types faster than the
+/// texts can be analyzed, only the last one is.
+pub fn serve(input: impl BufRead + Send, output: impl Write) -> io::Result<()> {
     let mut server = Server {
         output,
         documents: HashMap::new(),
+        stale: Vec::new(),
     };
-    while let Some(message) = read_message(&mut input)? {
-        if !server.handle(&message)? {
-            break;
+    let (sender, messages) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || read_messages(input, &sender));
+        let mut waiting = VecDeque::new();
+        loop {
+            waiting.extend(messages.try_iter());
+            let incoming = match waiting.pop_front() {
+                Some(incoming) => incoming,
+                None => {
+                    server.settle()?;
+                    match messages.recv() {
+                        Ok(incoming) => incoming,
+                        Err(_) => return Ok(()),
+                    }
+                }
+            };
+            let message = match incoming {
+                Incoming::Message(message) => message,
+                Incoming::Malformed(reason) => {
+                    server.refuse(&Value::Null, -32700, &reason)?;
+                    continue;
+                }
+                Incoming::Lost(err) => return Err(err),
+            };
+            if given_up(&message, &waiting) {
+                server.refuse(&message["id"], -32800, "cancelled")?;
+            } else if !server.serve(&message)? {
+                return Ok(());
+            }
         }
-    }
-    Ok(())
+    })
 }

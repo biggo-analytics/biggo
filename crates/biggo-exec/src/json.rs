@@ -16,7 +16,7 @@ use serde_json::value::RawValue;
 
 use crate::csv::{line_end, line_of};
 use crate::fields::{Fault, Notation, Nulls, Texts, shortened};
-use crate::scan::{PIECE_BYTES, Piece, Pieces, Shape, Text};
+use crate::scan::{PIECE_BYTES, Pieces, Shape, Text, reading};
 use crate::{Error, Result};
 
 /// Where a file starts, after the byte order mark that some programs put there.
@@ -561,7 +561,9 @@ impl File {
 
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let text = Arc::new(Text::open(scan)?);
-    let items = array_items(&text, &scan.display_path)?;
+    let items = text.read(&scan.display_path, |text| {
+        array_items(text, &scan.display_path)
+    })?;
     let ranges = Ranges::new(text.clone(), items.clone(), PIECE_BYTES);
     let file = Arc::new(File {
         shape: shape.clone(),
@@ -569,8 +571,11 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
         items,
     });
     let pieces = ranges.enumerate().map(move |(index, range)| {
+        let (text, shown) = (file.text.clone(), file.shape.file.clone());
         let file = file.clone();
-        Box::new(move |batches: &mut Vec<_>| file.read(range, index == 0, batches)) as Piece
+        reading(&text, &shown, move |batches| {
+            file.read(range, index == 0, batches)
+        })
     });
     Ok(Box::new(pieces))
 }

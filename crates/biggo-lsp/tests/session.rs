@@ -5,9 +5,15 @@ fn frame(message: Value) -> String {
     format!("Content-Length: {}\r\n\r\n{body}", body.len())
 }
 
-/// Sends `messages` to the server and returns everything it writes back.
+/// Sends `messages` to the server and returns everything it writes back. It may pass over a text
+/// that a later message replaces, unless there is a request between the two.
 fn exchange(messages: Vec<Value>) -> Vec<Value> {
     let input: String = messages.into_iter().map(frame).collect();
+    answers(&input)
+}
+
+/// What the server writes back to `input`.
+fn answers(input: &str) -> Vec<Value> {
     let mut output = Vec::new();
     biggo_lsp::serve(input.as_bytes(), &mut output).unwrap();
     let mut rest = String::from_utf8(output).unwrap();
@@ -24,9 +30,38 @@ fn exchange(messages: Vec<Value>) -> Vec<Value> {
 }
 
 fn open(text: &str) -> Value {
-    let document =
-        json!({ "uri": "file:///demo.bgo", "languageId": "biggo", "version": 1, "text": text });
+    open_as("file:///demo.bgo", text)
+}
+
+fn open_as(uri: &str, text: &str) -> Value {
+    let document = json!({ "uri": uri, "languageId": "biggo", "version": 1, "text": text });
     json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": document } })
+}
+
+fn close(uri: &str) -> Value {
+    let params = json!({ "textDocument": { "uri": uri } });
+    json!({ "jsonrpc": "2.0", "method": "textDocument/didClose", "params": params })
+}
+
+/// A request that has the server look at the texts it was sent before.
+fn wait() -> Value {
+    request(0, "textDocument/hover", Value::Null)
+}
+
+/// The file and the messages of each report of errors among `replies`.
+fn reports(replies: &[Value]) -> Vec<(&str, Vec<&str>)> {
+    let reports = replies
+        .iter()
+        .filter(|reply| reply["method"] == "textDocument/publishDiagnostics");
+    reports
+        .map(|reply| {
+            let errors = reply["params"]["diagnostics"].as_array().unwrap();
+            let messages = errors
+                .iter()
+                .map(|error| error["message"].as_str().unwrap());
+            (reply["params"]["uri"].as_str().unwrap(), messages.collect())
+        })
+        .collect()
 }
 
 fn request(id: u32, method: &str, params: Value) -> Value {
@@ -99,11 +134,12 @@ fn reports_errors_as_the_text_changes() {
     let replies = exchange(vec![
         request(1, "initialize", json!({})),
         open("let ยอด = 1\nlet y = ยอด + \"a\"\n"),
+        wait(),
         change,
         request(2, "shutdown", Value::Null),
         json!({ "jsonrpc": "2.0", "method": "exit" }),
     ]);
-    assert_eq!(replies.len(), 4);
+    assert_eq!(replies.len(), 5);
     let capabilities = &replies[0]["result"]["capabilities"];
     assert_eq!(capabilities["hoverProvider"], true);
     assert_eq!(
@@ -120,11 +156,88 @@ fn reports_errors_as_the_text_changes() {
     let range =
         json!({ "start": { "line": 1, "character": 8 }, "end": { "line": 1, "character": 17 } });
     assert_eq!(diagnostics[0]["range"], range);
-    assert_eq!(replies[2]["params"]["diagnostics"], json!([]));
+    assert_eq!(replies[3]["params"]["diagnostics"], json!([]));
     assert_eq!(
-        replies[3],
+        replies[4],
         json!({ "jsonrpc": "2.0", "id": 2, "result": null })
     );
+}
+
+/// The errors of a file depend on the files it imports, also through another file.
+#[test]
+fn errors_follow_the_imported_files() {
+    let (main, middle, rates) = (
+        "file:///work/main.bgo",
+        "file:///work/lib/middle.bgo",
+        "file:///work/lib/x/../rates.bgo",
+    );
+    let replies = exchange(vec![
+        open_as(rates, "let rate = 0.07\n"),
+        open_as(middle, "import \"rates.bgo\"\n"),
+        open_as(main, "import \"lib/middle.bgo\"\nlet tax = rate\n"),
+        wait(),
+        open_as(rates, "let rat = 0.07\n"),
+        wait(),
+        open_as(rates, "let rat = \n"),
+        wait(),
+        open_as(rates, "let rate = 0.1\n"),
+        wait(),
+        // Now it is what is on the disk that counts, and there is nothing.
+        close(rates),
+    ]);
+    let broken = "`/work/lib/rates.bgo` has errors: expected an expression, found end of file";
+    let missing = "`/work/lib/middle.bgo` has errors: there is no file `/work/lib/rates.bgo`";
+    let expected: Vec<(&str, Vec<&str>)> = vec![
+        (rates, vec![]),
+        (middle, vec![]),
+        (main, vec![]),
+        // The file in between is as right as it was, so the editor hears nothing of it.
+        (rates, vec![]),
+        (main, vec!["undefined name `rate`; did you mean `rat`?"]),
+        (rates, vec!["expected an expression, found end of file"]),
+        (middle, vec![broken]),
+        (main, vec![broken]),
+        (rates, vec![]),
+        (middle, vec![]),
+        (main, vec![]),
+        // The errors of a file go when it is closed.
+        (rates, vec![]),
+        (middle, vec!["there is no file `/work/lib/rates.bgo`"]),
+        (main, vec![missing]),
+    ];
+    assert_eq!(reports(&replies), expected);
+}
+
+#[test]
+fn the_last_of_several_texts_counts() {
+    let mut messages: Vec<Value> = (0..200)
+        .map(|n| open(&format!("let n = {n} + \"a\"\n")))
+        .collect();
+    messages.push(open("let n = m\n"));
+    messages.push(request(1, "shutdown", Value::Null));
+    let replies = exchange(messages);
+    let reports = reports(&replies);
+    assert!(reports.len() <= 201);
+    assert_eq!(
+        reports.last().unwrap().1,
+        ["undefined name `m`"]
+    );
+    assert_eq!(replies.last().unwrap()["id"], 1);
+}
+
+#[test]
+fn a_malformed_message_does_not_end_the_session() {
+    let input = String::from("content-length: 7\r\nContent-Type: x\r\n\r\n{\"id\": ")
+        + &frame(request(1, "shutdown", Value::Null));
+    let replies = answers(&input);
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies[0]["id"], Value::Null);
+    assert_eq!(replies[1]["id"], 1);
+    // A header that promises more than there is, or nothing, ends it.
+    let mut output = Vec::new();
+    let claims = "Content-Length: 99999999999999\r\n\r\n{}";
+    assert!(biggo_lsp::serve(claims.as_bytes(), &mut output).is_err());
+    assert!(biggo_lsp::serve("Content-Type: x\r\n\r\n{}".as_bytes(), &mut output).is_err());
 }
 
 #[test]
@@ -182,49 +295,37 @@ fn formats_a_document() {
 
 #[test]
 fn imports_use_the_open_text_of_a_file() {
-    let did_open = |uri: &str, text: &str| {
-        let document = json!({ "uri": uri, "languageId": "biggo", "version": 1, "text": text });
-        json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": document } })
-    };
+    let (rates, main) = ("file:///work/my%20lib/rates.bgo", "file:///work/main.bgo");
     let replies = exchange(vec![
-        request(1, "initialize", json!({})),
         // The imported file exists only in the editor, not on disk.
-        did_open("file:///work/my%20lib/rates.bgo", "let rate = 0.07\n"),
-        did_open(
-            "file:///work/main.bgo",
-            "let before = 1\nimport \"my lib/rates.bgo\"\n",
-        ),
-        did_open(
-            "file:///work/main.bgo",
-            "import \"my lib/rates.bgo\"\nlet tax = 100 * rate\n",
-        ),
-        did_open("file:///work/my%20lib/rates.bgo", "let rate = \n"),
-        did_open("file:///work/my%20lib/rates.bgo", "let rate: int = 0.07\n"),
-        did_open(
-            "file:///work/main.bgo",
-            "let x = 1\n\nimport \"my lib/rates.bgo\"\n",
-        ),
-        did_open("file:///work/other.bgo", "import \"nowhere.bgo\"\n"),
+        open_as(rates, "let rate = 0.07\n"),
+        open_as(main, "let before = 1\nimport \"my lib/rates.bgo\"\n"),
+        wait(),
+        open_as(main, "import \"my lib/rates.bgo\"\nlet tax = 100 * rate\n"),
+        wait(),
+        open_as(rates, "let rate: int = 0.07\n"),
+        open_as(main, "let x = 1\n\nimport \"my lib/rates.bgo\"\n"),
+        open_as("file:///work/other.bgo", "import \"nowhere.bgo\"\n"),
+        wait(),
         json!({ "jsonrpc": "2.0", "method": "exit" }),
     ]);
-    let diagnostics = |reply: usize| replies[reply]["params"]["diagnostics"].clone();
-    assert_eq!(diagnostics(1), json!([]));
-    assert_eq!(
-        diagnostics(2)[0]["message"],
-        "imports come before everything else in a file"
-    );
-    assert_eq!(diagnostics(3), json!([]));
-    assert_eq!(diagnostics(5)[0]["message"], "expected int, found float");
     // An error in an imported file shows at the import, with the name of the file.
-    assert_eq!(
-        diagnostics(6)[0]["message"],
-        "`/work/my lib/rates.bgo` has errors: expected int, found float"
-    );
-    assert_eq!(diagnostics(6)[0]["range"]["start"]["line"], 2);
-    assert_eq!(
-        diagnostics(7)[0]["message"],
-        "there is no file `/work/nowhere.bgo`"
-    );
+    let imported = "`/work/my lib/rates.bgo` has errors: expected int, found float";
+    let expected: Vec<(&str, Vec<&str>)> = vec![
+        (rates, vec![]),
+        (main, vec!["imports come before everything else in a file"]),
+        (main, vec![]),
+        (rates, vec!["expected int, found float"]),
+        (main, vec![imported]),
+        (
+            "file:///work/other.bgo",
+            vec!["there is no file `/work/nowhere.bgo`"],
+        ),
+    ];
+    assert_eq!(reports(&replies), expected);
+    let in_main = replies.iter().rfind(|reply| reply["params"]["uri"] == main);
+    let error = &in_main.unwrap()["params"]["diagnostics"][0];
+    assert_eq!(error["range"]["start"]["line"], 2);
 }
 
 #[test]
@@ -439,37 +540,32 @@ fn completion_offers_the_keywords_and_types_of_the_language() {
     let items = completions("$");
     let mut messages = Vec::new();
     for keyword in labels(&items, KEYWORD) {
-        messages.push(open(&format!("let {keyword} = 1\n")));
+        messages.extend([open(&format!("let {keyword} = 1\n")), wait()]);
     }
     for name in labels(&items, TYPE) {
-        messages.push(open(&format!("type {name} = bool\n")));
+        messages.extend([open(&format!("type {name} = bool\n")), wait()]);
     }
     let replies = exchange(messages);
-    assert_eq!(replies.len(), 14 + 11);
-    for reply in &replies[..14] {
-        let message = reply["params"]["diagnostics"][0]["message"].as_str();
-        assert!(message.unwrap().contains("is a word of the language"));
+    let reports = reports(&replies);
+    assert_eq!(reports.len(), 14 + 11);
+    for (_, errors) in &reports[..14] {
+        assert!(errors[0].contains("is a word of the language"));
     }
-    for reply in &replies[14..] {
-        let message = reply["params"]["diagnostics"][0]["message"].as_str();
-        assert!(message.unwrap().ends_with("is a built-in type"));
+    for (_, errors) in &reports[14..] {
+        assert!(errors[0].ends_with("is a built-in type"));
     }
 }
 
 #[test]
 fn completion_offers_the_names_of_an_imported_file() {
-    let did_open = |uri: &str, text: &str| {
-        let document = json!({ "uri": uri, "languageId": "biggo", "version": 1, "text": text });
-        json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": document } })
-    };
     let params = json!({
         "textDocument": { "uri": "file:///work/main.bgo" },
         "position": { "line": 1, "character": 10 },
     });
     let replies = exchange(vec![
         // The imported file exists only in the editor, not on disk.
-        did_open("file:///work/rates.bgo", "let rate = 0.07\n"),
-        did_open("file:///work/main.bgo", "import \"rates.bgo\"\nlet tax = "),
+        open_as("file:///work/rates.bgo", "let rate = 0.07\n"),
+        open_as("file:///work/main.bgo", "import \"rates.bgo\"\nlet tax = "),
         request(1, "textDocument/completion", params),
     ]);
     let items = replies[2]["result"].as_array().unwrap();

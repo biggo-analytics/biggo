@@ -397,9 +397,9 @@ print(parse_number("1.234,50 €", decimal = ","), parse_number("12,90"), parse_
 +-----+--------+-------+--------+-------+
 | age | joined | years | member | known |
 +-----+--------+-------+--------+-------+
-| 42  | yes    | 42    | true   | yes   |
-| n/a | -      | null  | null   | null  |
-| 17  | N      | 17    | false  | N     |
+| 42  | yes    |    42 | true   | yes   |
+| n/a | -      |  null | null   | null  |
+| 17  | N      |    17 | false  | N     |
 +-----+--------+-------+--------+-------+
 1234.5 0.45 -120.0 1500.0 null
 1234.5 null 12.9
@@ -487,10 +487,10 @@ t
 
 ```text output
 +---+---+----+-------+-------------------+-----+--------+------+-------+-------+-------+
-| g | n | ys | total | avg               | mid | spread | low  | start | r     | line  |
+| g | n | ys | total |               avg | mid | spread |  low | start |     r |  line |
 +---+---+----+-------+-------------------+-----+--------+------+-------+-------+-------+
-| a | 3 | 3  | 7     | 4.666666666666667 | 2.0 | 1.528  | 2.0  | 1     | 0.991 | 1.786 |
-| b | 1 | 0  | 5     | null              | 5.0 | null   | null | 5     | null  | null  |
+| a | 3 |  3 |     7 | 4.666666666666667 | 2.0 |  1.528 |  2.0 |     1 | 0.991 | 1.786 |
+| b | 1 |  0 |     5 |              null | 5.0 |   null | null |     5 |  null |  null |
 +---+---+----+-------+-------------------+-----+--------+------+-------+-------+-------+
 ```
 
@@ -511,13 +511,13 @@ read_csv<Sale>("data/sales.csv")
 ```
 
 ```text output
-+--------+-----+-------+--------------------+-------------------------------+--------+------+
-| region | big | every | p90                | products                      | best   | paid |
-+--------+-----+-------+--------------------+-------------------------------+--------+------+
-| east   | 1   | true  | 3.6                | gizmo, widget, gadget         | widget | 31.4 |
-| north  | 2   | true  | 9.100000000000001  | widget, gadget, widget, gizmo | widget | 8.21 |
-| south  | 2   | false | 10.600000000000001 | widget, gadget, widget        | widget | 2.5  |
-+--------+-----+-------+--------------------+-------------------------------+--------+------+
++--------+-----+-------+--------------------+-------------------------------+--------+-------+
+| region | big | every |                p90 | products                      | best   |  paid |
++--------+-----+-------+--------------------+-------------------------------+--------+-------+
+| east   |   1 | true  |  3.6               | gizmo, widget, gadget         | widget | 31.4  |
+| north  |   2 | true  |  9.100000000000001 | widget, gadget, widget, gizmo | widget |  8.21 |
+| south  |   2 | false | 10.600000000000001 | widget, gadget, widget        | widget |  2.5  |
++--------+-----+-------+--------------------+-------------------------------+--------+-------+
 ```
 
 - `quantile` places the share between the two nearest values, in proportion: of the values 1, 2,
@@ -580,13 +580,13 @@ read_csv<Visit>("data/visits.csv")
 +------------+------+--------+--------+--------+--------+------+-------+------+
 | day        | site | visits | filled | change | growth | best | last2 | half |
 +------------+------+--------+--------+--------+--------+------+-------+------+
-| 2026-01-01 | a    | 10     | 10     | null   | null   | 10   | 10    | 1    |
-| 2026-01-02 | a    | 15     | 15     | 5      | 0.5    | 15   | 25    | 1    |
-| 2026-01-03 | a    | null   | 15     | null   | null   | 15   | 15    | 2    |
-| 2026-01-04 | a    | 20     | 20     | null   | null   | 20   | 20    | 2    |
-| 2026-01-01 | b    | 7      | 7      | null   | null   | 7    | 7     | 1    |
-| 2026-01-02 | b    | 7      | 7      | 0      | 0.0    | 7    | 14    | 1    |
-| 2026-01-03 | b    | 3      | 3      | -4     | -0.57  | 7    | 10    | 2    |
+| 2026-01-01 | a    |     10 |     10 |   null |   null |   10 |    10 |    1 |
+| 2026-01-02 | a    |     15 |     15 |      5 |   0.5  |   15 |    25 |    1 |
+| 2026-01-03 | a    |   null |     15 |   null |   null |   15 |    15 |    2 |
+| 2026-01-04 | a    |     20 |     20 |   null |   null |   20 |    20 |    2 |
+| 2026-01-01 | b    |      7 |      7 |   null |   null |    7 |     7 |    1 |
+| 2026-01-02 | b    |      7 |      7 |      0 |   0.0  |    7 |    14 |    1 |
+| 2026-01-03 | b    |      3 |      3 |     -4 |  -0.57 |    7 |    10 |    2 |
 +------------+------+--------+--------+--------+--------+------+-------+------+
 ```
 
@@ -655,21 +655,21 @@ print(columns(sales))
 +---------+-------+
 | product | count |
 +---------+-------+
-| widget  | 5     |
-| gadget  | 3     |
-| gizmo   | 2     |
+| widget  |     5 |
+| gadget  |     3 |
+| gizmo   |     2 |
 +---------+-------+
 9
 +-------+
 | least |
 +-------+
-| 0.0   |
+|   0.0 |
 +-------+
 +---------+-------+
 | product | price |
 +---------+-------+
-| gadget  | null  |
-| widget  | 2.5   |
+| gadget  |  null |
+| widget  |   2.5 |
 +---------+-------+
 +------------+---------+
 | date       | product |
@@ -854,7 +854,7 @@ Details: [statistics](04-tables.md#statistics)
 
 | Function | Meaning |
 | --- | --- |
-| `print(a, b, ...)`, `print(t, rows = n)` | Prints the values separated by spaces, then a newline; a table is run and its first 50 rows are printed, or its first `n` |
+| `print(a, b, ...)`, `print(t, rows = n)` | Prints the values separated by spaces, then a newline; a table is run and its first 50 rows are printed, or its first `n`. On a terminal, a wide table is made to fit |
 | `to_markdown(t)`, `to_html(t)` | The whole table as the text of a Markdown table, or of an HTML `<table>` |
 | `write_markdown(t, path)`, `write_html(t, path)` | Writes the whole table as a Markdown file, or as a page that a browser opens |
 | `explain(t)` | Prints the query's plan, both before and after it is optimized, without running it |
@@ -881,7 +881,8 @@ optimized plan:
     Table: 2 rows
 ```
 
-`print` shows strings and dates bare when they are top-level values, and as literals
+In a table, a character that cannot be seen shows as it is written in a program: a line break as
+`\n`. Outside of tables, `print` shows strings and dates bare when they are top-level values, and as literals
 (with `"` or `@`) when they are inside a list, record or map. Details of `assert`:
 [biggo test](07-tools.md#biggo-test)
 
@@ -933,10 +934,10 @@ write_html(totals, "out/totals.html")
 +--------+-------+-------+
 | branch | units | share |
 +--------+-------+-------+
-| north  | 21    | 0.467 |
-| south  | 17    | 0.378 |
+| north  |    21 | 0.467 |
+| south  |    17 | 0.378 |
 +--------+-------+-------+
-... only the first 2 rows are shown
+... 2 of 3 rows are shown
 | branch | units | share |
 | --- | ---: | --- |
 | north | 21 | 46.7% |

@@ -11,7 +11,7 @@ use biggo_plan::Scan;
 use rayon::prelude::*;
 
 use crate::fields::{Nulls, Plainly, Texts};
-use crate::scan::{PIECE_BYTES, Piece, Pieces, Shape, Text, failed};
+use crate::scan::{PIECE_BYTES, Pieces, Shape, Text, failed, reading};
 use crate::{Error, Result};
 
 /// Where a reader of CSV text stands between two characters.
@@ -347,11 +347,10 @@ fn separators(data: &[u8], delimiter: u8) -> Vec<u32> {
     // The high bit of each byte that is zero.
     let zeros = |word: u64| !(((word & LOW) + LOW) | word | LOW);
     let mut found = Vec::with_capacity(data.len() / 5);
-    let words = data.chunks_exact(8);
-    let rest = words.remainder();
+    let (words, rest) = data.as_chunks::<8>();
     let mut base = 0u32;
     for word in words {
-        let word = u64::from_le_bytes(word.try_into().expect("eight bytes"));
+        let word = u64::from_le_bytes(*word);
         let mut hits = zeros(word ^ first) | zeros(word ^ second);
         while hits != 0 {
             found.push(base + (hits.trailing_zeros() >> 3));
@@ -690,7 +689,7 @@ fn not_utf8(file: &str) -> Error {
 }
 
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
-    let text = Text::open(scan)?;
+    let text = Arc::new(Text::open(scan)?);
     if text.is_empty() {
         return Err(Error(format!("{} is empty", scan.display_path)));
     }
@@ -699,7 +698,10 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let text = match scan.csv.encoding {
         None => text,
         Some(encoding) => {
-            let (decoded, _, malformed) = encoding.decode(&text);
+            let (decoded, malformed) = text.read(&scan.display_path, |text| {
+                let (decoded, _, malformed) = encoding.decode(text);
+                Ok((decoded.into_owned(), malformed))
+            })?;
             if malformed {
                 return Err(Error(format!(
                     "{} is not {} text",
@@ -707,17 +709,17 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                     encoding.name().to_ascii_lowercase()
                 )));
             }
-            Text::Held(decoded.into_owned().into_bytes())
+            Arc::new(Text::Held(decoded.into_bytes()))
         }
     };
-    let (names, body) = layout(scan, shape, &text)?;
+    let (names, body) = text.read(&scan.display_path, |text| layout(scan, shape, text))?;
     let places: Arc<[usize]> = places(scan, shape, &names)?.into();
     let (delimiter, width, header) = (scan.csv.delimiter, names.len(), scan.read.header);
     let nulls: Arc<[Arc<str>]> = scan.read.nulls.clone().into();
-    let text = Arc::new(text);
     let (shape, most) = (shape.clone(), shape.most());
     let ranges = Ranges::new(text.clone(), body, PIECE_BYTES, delimiter);
     let pieces = ranges.flat_map(move |(range, unclosed)| {
+        let (source, file) = (text.clone(), shape.file.clone());
         let (text, shape) = (text.clone(), shape.clone());
         let (places, nulls) = (places.clone(), nulls.clone());
         let open = unclosed.map(|quote| {
@@ -775,7 +777,7 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
             };
             Err(Error(format!("{file}, line {line}: {what}")))
         };
-        std::iter::once(Box::new(piece) as Piece).chain(open)
+        std::iter::once(reading(&source, &file, piece)).chain(open)
     });
     Ok(Box::new(pieces))
 }
@@ -844,7 +846,7 @@ mod tests {
         for _ in 0..20_000 {
             let count = below(30) + 1;
             let text: String = (0..count).map(|_| parts[below(parts.len())]).collect();
-            for delimiter in [b',', b';'] {
+            for &delimiter in b",;" {
                 let known = records(text.as_bytes(), delimiter);
                 for width in 1..4 {
                     let even = known.iter().take_while(|row| row.len() == width);

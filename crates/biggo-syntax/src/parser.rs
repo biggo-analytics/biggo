@@ -289,6 +289,8 @@ impl<'a> Parser<'a> {
             }
             Eq if after_value => "`==` compares, and `let x = 1` gives a name its value",
             Bar if after_value => "`or` joins conditions, and `|>` goes on with a pipeline",
+            // `map(xs, |x| x + 1)`
+            Bar if what == "an expression" => "a function is written as in `fn(x) { x + 1 }`",
             Question if after_value => "`if a { b } else { c }` chooses a value",
             FatArrow | Arrow if after_value => "a function is written as in `fn(x) { x + 1 }`",
             Colon if what.contains('{') => "a block is written in braces, as in `if a { b }`",

@@ -1,11 +1,12 @@
 use std::io::{self, BufRead, IsTerminal, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
 use biggo_eval::{Outcome, Session};
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
-use crate::help;
+use crate::{help, signals};
 
 const NAME: &str = "<repl>";
 
@@ -122,7 +123,11 @@ pub fn repl() -> u8 {
         }
     };
     let mut session = Session::new(io::stdout());
+    if io::stdout().is_terminal() {
+        session.vm().set_screen(crate::screen_width);
+    }
     if matches!(input, Input::Terminal(_)) {
+        signals::at_prompt();
         let version = env!("CARGO_PKG_VERSION");
         println!("biggo {version} (:help for commands, Ctrl-D to exit)");
     }
@@ -147,7 +152,9 @@ pub fn repl() -> u8 {
             && line.starts_with(':')
         {
             input.remember(line);
-            if !command(&mut session, line) {
+            // A mistake of biggo itself, which has been reported by now, only ends the entry.
+            let goes_on = catch_unwind(AssertUnwindSafe(|| command(&mut session, line)));
+            if !goes_on.unwrap_or(true) {
                 break 0;
             }
             continue;
@@ -164,12 +171,17 @@ pub fn repl() -> u8 {
                 continue;
             }
             input.remember(&entry);
-            if let Err(failure) = session.run(NAME, &entry, Outcome::Shown) {
+            biggo_exec::go_on();
+            let run = || session.run(NAME, &entry, Outcome::Shown);
+            if let Ok(Err(failure)) = catch_unwind(AssertUnwindSafe(run)) {
                 // Once standard output is gone there is no one left to talk to.
                 if failure.io().is_some() {
                     break 0;
                 }
-                eprint!("{}", failure.render());
+                match biggo_exec::stopped() {
+                    true => eprintln!("stopped"),
+                    false => eprint!("{}", failure.render()),
+                }
             }
         }
         entry.clear();

@@ -7,7 +7,7 @@ use crate::csv::{CsvOptions, ReadOptions};
 use crate::expr::{AggCall, Expr, SortKey, WindowCall};
 use crate::schema::{ColType, Field, Scalar, Schema};
 use crate::zone::Zone;
-use crate::{Name, Quoted, shown_path};
+use crate::{Name, Quoted, shown_path, source};
 
 /// A query: a tree of relational operators, each producing a table from its inputs. Plans are
 /// immutable and shared, so one table value can feed several pipelines.
@@ -399,11 +399,18 @@ impl TableOp {
                 // `read_sql` reads a file, or a server when its source is the address of one.
                 // The address is shown without its password.
                 let server = match format {
-                    Format::Sqlite => crate::source::server(&path),
-                    _ => None,
+                    Format::Sqlite => source::server(&path)?,
+                    _ => match source::not_a_file(&path) {
+                        Some(message) => return Err(message),
+                        None => None,
+                    },
                 };
                 let (format, file, shown) = match server {
-                    Some((format, shown)) => (format, PathBuf::from(&*path), shown.into()),
+                    Some(server) => (
+                        server.format,
+                        PathBuf::from(server.address),
+                        server.shown.into(),
+                    ),
                     None => (*format, base_dir.join(&*path), shown_path(&*path).into()),
                 };
                 Plan::Scan(Scan {

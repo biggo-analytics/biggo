@@ -19,17 +19,19 @@ use biggo_plan::read::{self, Read, Unread};
 use biggo_plan::{
     ColType, DataType, Expr, Field, Format, Quoted, Scalar, Scan, Schema, Zone, shown_path,
 };
-use memmap2::Mmap;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
+use parquet::errors::ParquetError;
 use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch, decimals, scalars_to_array};
 use crate::expr::{eval_array, to_strings};
 use crate::fields::{Bad, Fault, Notation, Nulls, Plainly, Texts, checked, column};
-use crate::{BatchIter, Error, Result, csv, json};
+use crate::guard::guarded;
+use crate::mapped::Mapped;
+use crate::{BatchIter, Error, Result, csv, json, stop};
 
 /// Rows per batch. Large enough that per-batch overhead is small, small enough that a batch
 /// of a few columns stays in the cache.
@@ -63,7 +65,7 @@ pub fn scan(scan: &Scan) -> Result<BatchIter> {
 /// The pieces of one file.
 fn pieces(scan: &Scan) -> Result<Pieces> {
     let shape = Arc::new(Shape::new(scan));
-    match scan.format {
+    let pieces = guarded(&shape.file, || match scan.format {
         Format::Csv => csv::pieces(scan, &shape),
         Format::Parquet => parquet_pieces(scan, &shape),
         Format::Json => json::pieces(scan, &shape),
@@ -71,7 +73,11 @@ fn pieces(scan: &Scan) -> Result<Pieces> {
         Format::Excel => crate::excel::pieces(scan, &shape),
         Format::Postgres => crate::database::pieces(scan, &shape),
         Format::Mysql => crate::database::mysql_pieces(scan, &shape),
-    }
+    })?;
+    Ok(Box::new(pieces.map(move |piece| {
+        let shape = shape.clone();
+        Box::new(move |batches: &mut Vec<_>| guarded(&shape.file, || piece(batches))) as Piece
+    })))
 }
 
 /// The files that a scan reads, each as a scan of its own: the file at the path, or, when
@@ -160,6 +166,10 @@ impl Iterator for ScanIter {
                 return Some(Ok(batch));
             }
             if let Some(err) = self.error.take() {
+                return Some(Err(err));
+            }
+            if let Err(err) = stop::check() {
+                self.pieces = Box::new(std::iter::empty());
                 return Some(Err(err));
             }
             let group: Vec<Piece> = self.pieces.by_ref().take(self.group).collect();
@@ -427,6 +437,7 @@ impl<'s> Gathered<'s> {
         if rows == 0 {
             return Ok(());
         }
+        stop::check()?;
         let columns = self.shape.read.fields.iter().zip(&mut self.columns);
         let arrays = columns.map(|(field, values)| {
             // A row that was not finished may have left a value.
@@ -445,7 +456,7 @@ fn open(scan: &Scan) -> Result<File> {
 
 /// The bytes of a file: the file itself, mapped into memory, or a copy.
 pub(crate) enum Text {
-    Mapped(Mmap),
+    Mapped(Mapped),
     Held(Vec<u8>),
 }
 
@@ -461,17 +472,51 @@ impl Text {
         // be read from its start to its end. So has a file that a system makes up as it is
         // read, which is said to be empty.
         let known = file.metadata().map_err(fail)?;
-        if !known.is_file() || known.len() == 0 {
-            let mut held = Vec::new();
-            file.read_to_end(&mut held).map_err(fail)?;
-            return Ok(Text::Held(held));
+        if known.is_file()
+            && known.len() > 0
+            && let Some(mapped) = Mapped::of(&file, known).map_err(fail)?
+        {
+            return Ok(Text::Mapped(mapped));
         }
-        // SAFETY: the mapping is only read. If another process truncates the file while the
-        // query runs, the read fails with a signal instead of an error; that is the accepted
-        // cost of not copying the file into memory.
-        let mapped = unsafe { Mmap::map(&file) }.map_err(fail)?;
-        Ok(Text::Mapped(mapped))
+        let mut held = Vec::new();
+        file.read_to_end(&mut held).map_err(fail)?;
+        Ok(Text::Held(held))
     }
+
+    /// What `read` makes of the text of the file that messages call `shown`. If the file
+    /// changes meanwhile, that is worth nothing, and so is an error about what is in it.
+    pub(crate) fn read<T>(&self, shown: &str, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        let made = guarded(shown, || read(self));
+        self.unchanged(shown)?;
+        made
+    }
+
+    /// An error if another program changed the file since it was opened.
+    fn unchanged(&self, shown: &str) -> Result<()> {
+        match self {
+            Text::Mapped(data) if data.changed() => Err(Error(format!(
+                "another program changed {shown} while it was being read"
+            ))),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// A piece that reads `text`, the text of `file`. What it made of it only counts if the file
+/// has not changed since.
+pub(crate) fn reading(
+    text: &Arc<Text>,
+    file: &str,
+    piece: impl FnOnce(&mut Vec<RecordBatch>) -> Result<()> + Send + 'static,
+) -> Piece {
+    let (text, file) = (text.clone(), file.to_string());
+    Box::new(move |batches| {
+        let before = batches.len();
+        let done = guarded(&file, || piece(batches));
+        text.unchanged(&file)
+            .inspect_err(|_| batches.truncate(before))?;
+        done
+    })
 }
 
 impl Deref for Text {
@@ -674,8 +719,12 @@ fn declared(
 }
 
 fn parquet_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
+    fn unreadable(file: &str) -> impl Fn(ParquetError) -> Error {
+        move |err| Error(format!("cannot read {file}: {}", Error::from(err)))
+    }
     // The footer describes the whole file. It is read once and shared by the pieces.
-    let metadata = ArrowReaderMetadata::load(&open(scan)?, ArrowReaderOptions::new())?;
+    let metadata = ArrowReaderMetadata::load(&open(scan)?, ArrowReaderOptions::new())
+        .map_err(unreadable(&shape.file))?;
     let available: Vec<String> = metadata
         .schema()
         .fields()
@@ -710,14 +759,14 @@ fn parquet_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                 .with_projection(mask)
                 .with_row_groups(vec![row_group])
                 .with_batch_size(BATCH_ROWS);
-            let reader = match shape.most() {
-                usize::MAX => builder.build()?,
-                most => builder.with_limit(most).build()?,
+            let file = &shape.file;
+            let builder = match shape.most() {
+                usize::MAX => builder,
+                most => builder.with_limit(most),
             };
-            for batch in reader {
+            for batch in builder.build().map_err(unreadable(file))? {
+                let batch = batch.map_err(|err| unreadable(file)(err.into()))?;
                 // The file stores its columns in its own order.
-                let batch = batch?;
-                let file = &shape.file;
                 let mut columns = Vec::with_capacity(names.len());
                 for (name, field) in names.iter().zip(&shape.read.fields) {
                     let column = batch.column_by_name(name);
@@ -789,7 +838,7 @@ fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = rusqlite::Connection::open_with_flags(&path, flags).map_err(fail)?;
         let mut statement = connection.prepare(&query).map_err(fail)?;
-        let names = statement.column_names().into_iter().map(String::from);
+        let names = statement.column_names().map(String::from);
         let places = shape.places(&names.collect::<Vec<_>>())?;
         let mut gathered = Gathered::new(&shape);
         let mut rows = statement.query([]).map_err(fail)?;

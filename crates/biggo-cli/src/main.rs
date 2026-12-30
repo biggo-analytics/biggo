@@ -2,9 +2,10 @@ mod build;
 mod help;
 mod infer;
 mod repl;
+mod signals;
 mod test;
 
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -20,7 +21,7 @@ commands:
   run -e <code> [<arg>...] run a program given on the command line
   repl                     evaluate code interactively
   check <file>             report the syntax and type errors of a program
-  explain <file> [<arg>...]  show the query plans of a program without running them
+  explain <file> [<arg>...]  show the query plans of a program
   test [<path>...]         run the tests in the `*_test.bgo` files under the paths
   fmt [--check] <file>...  format programs in place, or list those that need it
   infer <file>             print the row type of a data file, to copy into a program
@@ -38,7 +39,24 @@ output.
 /// the nesting of a program; this leaves room for programs far deeper than people write.
 const STACK_SIZE: usize = 256 << 20;
 
+/// Says that biggo itself has a mistake, where a program that is wrong gets an error.
+fn report_panic(info: &std::panic::PanicHookInfo) {
+    let place = info.location().map_or(String::new(), |place| {
+        format!(" ({}:{})", place.file(), place.line())
+    });
+    let message = info.payload_as_str().unwrap_or("no reason is known");
+    let version = env!("CARGO_PKG_VERSION");
+    eprintln!(
+        "biggo {version} made a mistake{place}: {message}\n\
+         It is not the fault of your program. Please report it, with the program if you can: \
+         {}/issues",
+        env!("CARGO_PKG_REPOSITORY")
+    );
+}
+
 fn main() -> ExitCode {
+    signals::watch();
+    std::panic::set_hook(Box::new(report_panic));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = std::thread::scope(|scope| {
@@ -110,7 +128,8 @@ fn command(args: &[&str]) -> u8 {
             eprintln!("biggo build: expected a file and optionally `-o <output>`\n\n{USAGE}");
             2
         }
-        ["lsp"] => match biggo_lsp::serve(io::stdin().lock(), io::stdout().lock()) {
+        // Editors say by which channel they speak; there is one.
+        ["lsp"] | ["lsp", "--stdio"] => match serve_editor() {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("biggo lsp: {err}");
@@ -123,6 +142,10 @@ fn command(args: &[&str]) -> u8 {
         }
         [command @ ("check" | "parse"), ..] => {
             eprintln!("biggo {command}: expected exactly one file\n\n{USAGE}");
+            2
+        }
+        ["lsp", ..] => {
+            eprintln!("biggo lsp: takes no arguments but `--stdio`\n\n{USAGE}");
             2
         }
         ["repl", ..] => {
@@ -138,6 +161,10 @@ fn command(args: &[&str]) -> u8 {
             2
         }
     }
+}
+
+fn serve_editor() -> io::Result<()> {
+    biggo_lsp::serve(BufReader::new(io::stdin()), io::stdout().lock())
 }
 
 /// The name that stands for standard input where a file is expected.
@@ -273,6 +300,12 @@ fn run(path: &str, explain: bool, args: &[&str]) -> u8 {
     run_source(&shown(path), &source, base_dir(path), explain, &[], args)
 }
 
+/// The number of characters in a line of the terminal that shows the output.
+fn screen_width() -> Option<usize> {
+    let (width, _) = terminal_size::terminal_size_of(io::stdout())?;
+    (width.0 > 0).then_some(width.0.into())
+}
+
 /// Runs a program. `bundled` are the files it imports, when they come with it and are not
 /// to be read from disk: their paths from `base_dir`, and their sources.
 fn run_source(
@@ -284,6 +317,9 @@ fn run_source(
     args: &[&str],
 ) -> u8 {
     let mut session = Session::new(BufWriter::new(io::stdout().lock()));
+    if io::stdout().is_terminal() {
+        session.vm().set_screen(screen_width);
+    }
     session.vm().set_base_dir(base_dir);
     session.vm().set_explain(explain);
     session

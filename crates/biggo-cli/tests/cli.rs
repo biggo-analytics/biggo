@@ -165,6 +165,83 @@ fn explain_prints_plans_without_running() {
 }
 
 #[test]
+fn explain_runs_what_the_program_goes_on_with() {
+    let folder = scratch("explain-needed");
+    let program = folder.join("p.bgo");
+    let source = "\
+let t = from_rows([{ id: 1, qty: 5 }, { id: 2, qty: 12 }])
+let top = to_rows(t |> agg(most = max(qty)))[0].most ?? 0
+assert(100 / count(t) == 50.0)
+print(t |> where(qty == top) |> select(id))
+write_csv(t, \"out.csv\")
+";
+    std::fs::write(&program, source).unwrap();
+    let (stdout, stderr, code) = biggo(&["explain", program.to_str().unwrap()], "");
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    // The last plans know what the query before them gave.
+    assert_eq!(stdout.matches("optimized plan:").count(), 4, "{stdout}");
+    assert!(stdout.contains("Filter: qty == 12"), "{stdout}");
+    assert!(!folder.join("out.csv").exists());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A program that is stopped takes the file with it that it has not finished.
+#[test]
+#[cfg(unix)]
+fn a_stopped_program_leaves_no_file() {
+    use std::os::unix::process::ExitStatusExt;
+    let folder = scratch("stopped");
+    let program = folder.join("p.bgo");
+    let source = "\
+let few = from_rows(map(range(0, 3000), fn(i) { { k: 1, i: i } }))
+write_csv(join(few, few |> select(k, j = i), on = k), \"out.csv\")
+";
+    std::fs::write(&program, source).unwrap();
+    let partial = || {
+        let mut entries = std::fs::read_dir(&folder).unwrap();
+        entries.any(|entry| entry.unwrap().path().extension() == Some("partial".as_ref()))
+    };
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_biggo"))
+            .args(["run", program.to_str().unwrap()])
+            .spawn()
+            .unwrap();
+        while !partial() {
+            let ended = child.try_wait().unwrap();
+            assert!(ended.is_none(), "it ended on its own: {ended:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // SAFETY: the process is a child of this one that has not been waited for.
+        unsafe { libc::kill(child.id() as i32, signal) };
+        assert_eq!(child.wait().unwrap().signal(), Some(signal));
+        assert!(!partial() && !folder.join("out.csv").exists());
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// An editor reads the imports of every file that is opened in it.
+#[test]
+#[cfg(unix)]
+fn only_a_file_of_some_size_is_imported() {
+    let folder = scratch("imports");
+    let program = folder.join("p.bgo");
+    let check = |target: &str| {
+        std::fs::write(&program, format!("import \"{target}\"\n")).unwrap();
+        biggo(&["check", program.to_str().unwrap()], "").1
+    };
+    let refused = check("/dev/zero");
+    assert!(
+        refused.contains("cannot read `/dev/zero`: it is not a file"),
+        "{refused}"
+    );
+    assert!(check(".").contains("it is not a file"));
+    let large = std::fs::File::create(folder.join("large.bgo")).unwrap();
+    large.set_len(17 << 20).unwrap();
+    assert!(check("large.bgo").contains("it is larger than 16 MB"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[test]
 fn check_reports_type_errors() {
     let (stdout, stderr, code) = biggo(&["check", "testdata/check/core.bgo"], "");
     assert_eq!(stdout, "");
@@ -199,9 +276,9 @@ sales |> count()
 +--------+-------+
 | region | units |
 +--------+-------+
-| east   | 7     |
-| north  | 21    |
-| south  | 17    |
+| east   |     7 |
+| north  |    21 |
+| south  |    17 |
 +--------+-------+
 10
 "
@@ -1226,7 +1303,7 @@ print(read_sql<{ nope: int }>(db, "select id from biggo_test_people"))
 ";
     assert_eq!(stdout, expected, "{stderr}");
     // The address is named without its password.
-    let (_, shown) = biggo_plan::source::server(&address).unwrap();
+    let shown = biggo_plan::source::server(&address).unwrap().unwrap().shown;
     let complaint = format!("error: {shown} has no column `nope`; its columns are id\n");
     assert!(stderr.starts_with(&complaint), "{stderr}");
     if let Some((_, rest)) = address.split_once("://")
@@ -1339,7 +1416,7 @@ print(read_sql<{ nope: int }>(db, "select id from biggo_test_people"))
 1
 ";
     assert_eq!(stdout, expected, "{stderr}");
-    let (_, shown) = biggo_plan::source::server(&address).unwrap();
+    let shown = biggo_plan::source::server(&address).unwrap().unwrap().shown;
     let complaint = format!("error: {shown} has no column `nope`; its columns are id\n");
     assert!(stderr.starts_with(&complaint), "{stderr}");
 }

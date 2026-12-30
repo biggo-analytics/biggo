@@ -2,6 +2,7 @@
 //! operators of the plan.
 
 mod aggregate;
+mod connect;
 mod convert;
 mod csv;
 mod database;
@@ -10,21 +11,27 @@ mod draft;
 mod excel;
 mod expr;
 mod fields;
+mod guard;
 pub mod infer;
 mod join;
 mod json;
+mod mapped;
 mod math;
 mod ops;
+mod print;
 mod report;
 mod rows;
 mod scan;
+mod stop;
 mod text;
 mod window;
 
 pub use database::write_server;
 pub use draft::{Target, remove_unfinished, write_file};
 pub use excel::write_excel;
+pub use print::format_table;
 pub use report::{to_html, to_markdown, write_html, write_markdown};
+pub use stop::{go_on, stop, stopped};
 
 use std::fmt;
 use std::fs::File;
@@ -38,8 +45,6 @@ use arrow::datatypes::{
     Schema as ArrowSchema,
 };
 use arrow::error::ArrowError;
-use arrow::util::display::FormatOptions;
-use arrow::util::pretty::pretty_format_batches_with_options;
 use biggo_plan::{
     AggCall, AggFn, ColType, CsvOptions, DataType, Expr, ExprKind, Field, Memory, Plan, Scalar,
     ScalarFn, Schema, describe_schema, histogram_schema,
@@ -231,62 +236,6 @@ pub fn from_rows(schema: &Arc<Schema>, rows: &[Vec<Scalar>]) -> Result<Plan> {
     }
     let batch = convert::batch(schema, columns, rows.len())?;
     Ok(memory(schema.clone(), vec![batch]))
-}
-
-/// Replaces the columns whose values Arrow would print differently from the rest of the
-/// language, decimals, datetimes, and durations, by their text.
-fn printable(batch: &RecordBatch) -> Result<RecordBatch> {
-    let schema = batch.schema();
-    let mut fields = Vec::with_capacity(batch.num_columns());
-    let mut columns = Vec::with_capacity(batch.num_columns());
-    for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        match field.data_type() {
-            ArrowType::Decimal128(..) | ArrowType::Duration(_) | ArrowType::Timestamp(..) => {
-                fields.push(ArrowField::new(field.name(), ArrowType::Utf8, true));
-                columns.push(expr::to_strings(column)?);
-            }
-            _ => {
-                fields.push(field.as_ref().clone());
-                columns.push(column.clone());
-            }
-        }
-    }
-    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-    let schema = Arc::new(ArrowSchema::new(fields));
-    Ok(RecordBatch::try_new_with_options(
-        schema, columns, &options,
-    )?)
-}
-
-/// Runs `plan` and draws its first `max_rows` rows as a text table.
-pub fn format_table(plan: &Arc<Plan>, max_rows: usize) -> Result<String> {
-    let preview = Arc::new(Plan::Limit {
-        input: plan.clone(),
-        skip: 0,
-        fetch: Some(max_rows.saturating_add(1)),
-    });
-    let mut batches = collect(&preview)?;
-    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    if rows > max_rows {
-        let all = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-        batches = vec![all.slice(0, max_rows)];
-    }
-    if batches.is_empty() {
-        let schema = convert::arrow_schema(&plan.schema());
-        batches.push(RecordBatch::new_empty(schema));
-    }
-    let batches = batches.iter().map(printable).collect::<Result<Vec<_>>>()?;
-    let options = FormatOptions::default().with_null("null");
-    let mut text = pretty_format_batches_with_options(&batches, &options)?.to_string();
-    text.push('\n');
-    if rows > max_rows {
-        text.push_str(&match max_rows {
-            0 => "... its rows are not shown\n".to_string(),
-            1 => "... only the first row is shown\n".to_string(),
-            shown => format!("... only the first {shown} rows are shown\n"),
-        });
-    }
-    Ok(text)
 }
 
 /// Gives the columns of a batch the form they have in a text file, which is the form the

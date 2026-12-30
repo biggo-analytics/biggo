@@ -1,7 +1,7 @@
 // Starts `biggo lsp` for biggo files, and adds commands that run the file being edited.
 
 const vscode = require("vscode");
-const { LanguageClient, TransportKind } = require("vscode-languageclient/node");
+const { LanguageClient } = require("vscode-languageclient/node");
 
 let client;
 let terminal;
@@ -11,11 +11,8 @@ function executable() {
 }
 
 function startClient() {
-  const serverOptions = {
-    command: executable(),
-    args: ["lsp"],
-    transport: TransportKind.stdio,
-  };
+  // The client speaks over standard input and output unless it is told otherwise.
+  const serverOptions = { command: executable(), args: ["lsp"] };
   const clientOptions = {
     documentSelector: [{ scheme: "file", language: "biggo" }],
   };

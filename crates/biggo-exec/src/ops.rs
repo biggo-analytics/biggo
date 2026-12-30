@@ -14,7 +14,7 @@ use rayon::prelude::*;
 
 use crate::convert::{arrow_schema, batch as make_batch};
 use crate::expr::eval_array;
-use crate::{BatchIter, Error, Result, in_order};
+use crate::{BatchIter, Error, Result, in_order, stop};
 
 /// Applies `f` to every batch of `input`, several batches at a time on different cores, and
 /// yields the results in input order.
@@ -57,6 +57,10 @@ where
             }
             if self.done {
                 return None;
+            }
+            if let Err(err) = stop::check() {
+                self.done = true;
+                return Some(Err(err));
             }
             let mut pending = Vec::new();
             for _ in 0..rayon::current_num_threads() {

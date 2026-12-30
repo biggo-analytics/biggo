@@ -1,5 +1,6 @@
 //! Tables as text for people: Markdown for a document or a message, HTML for a page.
 
+use std::borrow::Cow;
 use std::io::Write;
 use std::sync::Arc;
 
@@ -28,15 +29,28 @@ fn cells(plan: &Arc<Plan>) -> Result<Vec<Vec<Option<String>>>> {
 }
 
 /// Whether the values of a column are set to the right, as numbers are.
-fn numeric(dtype: DataType) -> bool {
+pub(crate) fn numeric(dtype: DataType) -> bool {
     matches!(dtype, DataType::Int | DataType::Float | DataType::Decimal)
 }
 
+/// Text without the characters that no document may hold, such as those that control a
+/// terminal.
+fn printed(text: &str) -> Cow<'_, str> {
+    let bad = |c: char| c.is_control() && !matches!(c, '\n' | '\r' | '\t');
+    match text.contains(bad) {
+        true => text.replace(bad, "\u{fffd}").into(),
+        false => text.into(),
+    }
+}
+
 /// Text as a cell of a Markdown table, where a bar would end the cell and a line break the
-/// row.
+/// row, and where `<` and `&` mean what they do in HTML.
 fn markdown_cell(text: &str) -> String {
-    text.replace('\\', "\\\\")
+    printed(text)
+        .replace('\\', "\\\\")
         .replace('|', "\\|")
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
         .replace("\r\n", "<br>")
         .replace(['\n', '\r'], "<br>")
 }
@@ -78,7 +92,8 @@ pub fn to_markdown(plan: &Arc<Plan>) -> Result<String> {
 
 /// Text as it is written in HTML, where `<` and `&` would start something else.
 fn html_text(text: &str) -> String {
-    text.replace('&', "&amp;")
+    printed(text)
+        .replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
@@ -157,6 +172,8 @@ mod tests {
         assert_eq!(markdown_cell("a|b"), "a\\|b");
         assert_eq!(markdown_cell("one\ntwo\r\nthree"), "one<br>two<br>three");
         assert_eq!(markdown_cell("back\\slash"), "back\\\\slash");
+        assert_eq!(markdown_cell("<b> &lt;"), "&lt;b> &amp;lt;");
+        assert_eq!(markdown_cell("\u{1b}[2J\tx"), "\u{fffd}[2J\tx");
         assert_eq!(
             html_text("a < b & \"c\" > d"),
             "a &lt; b &amp; &quot;c&quot; &gt; d"

@@ -752,7 +752,7 @@ print(area(door), area(unit_square))
   names from the files that it imports in turn, can be used directly. A name that is declared again
   later shadows the earlier one.
 - The paths of data files in an imported file are relative to the location of that file itself.
-- A circular import (A imports B, B imports A) is an error.
+- A circular import (A imports B, B imports A) is an error, and so is a file larger than 16 MB.
 - `biggo build` also bundles the imported files into the executable.
 
 ## Names

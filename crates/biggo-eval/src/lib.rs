@@ -12,7 +12,8 @@ mod vm;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -99,6 +100,8 @@ pub struct Session<W> {
     imported: HashSet<PathBuf>,
     /// The files whose own imports are being loaded, outermost first.
     importing: Vec<PathBuf>,
+    /// The files that any source asked for, those too that could not be imported.
+    asked_for: HashSet<PathBuf>,
     /// Sources that stand in for files, by path.
     provided: HashMap<PathBuf, String>,
 }
@@ -161,6 +164,7 @@ impl<W: Write> Session<W> {
             vm: Vm::new(out),
             imported: HashSet::new(),
             importing: Vec::new(),
+            asked_for: HashSet::new(),
             provided: HashMap::new(),
         }
     }
@@ -177,6 +181,12 @@ impl<W: Write> Session<W> {
     /// The files the session has imported, in no particular order.
     pub fn imported(&self) -> impl Iterator<Item = &Path> {
         self.imported.iter().map(PathBuf::as_path)
+    }
+
+    /// The files that the sources so far depend on: if one of them changes, or comes into being,
+    /// a source may be right that was wrong, or the other way round.
+    pub fn into_asked_for(self) -> HashSet<PathBuf> {
+        self.asked_for
     }
 
     /// Whether `source` only fails to parse because it stops too early, so that an
@@ -248,7 +258,15 @@ impl<W: Write> Session<W> {
             import: None,
         };
         let mut ready = Vec::new();
-        let checked = self.prepare(source, outcome, &mut ready);
+        let (mark, imported) = (self.checker.mark(), self.imported.clone());
+        let prepare = AssertUnwindSafe(|| self.prepare(source, outcome, &mut ready));
+        let checked = panic::catch_unwind(prepare).unwrap_or_else(|panic| {
+            // Whoever goes on after a mistake of biggo itself has the session as it was.
+            self.checker.rewind(mark);
+            self.imported = imported;
+            self.importing.clear();
+            panic::resume_unwind(panic)
+        });
         let mut program = checked.map_err(Failure::Static)?.program;
         if outcome == Outcome::Shown {
             show_value(&mut program);
@@ -322,6 +340,7 @@ impl<W: Write> Session<W> {
         ready: &mut Vec<Ready>,
     ) -> Result<(), StaticErrors> {
         let path = normalize(&from.dir.join(target));
+        self.asked_for.insert(path.clone());
         if self.imported.contains(&path) {
             return Ok(());
         }
@@ -334,7 +353,7 @@ impl<W: Write> Session<W> {
         }
         let text = match self.provided.get(&path) {
             Some(text) => text.clone(),
-            None => match std::fs::read_to_string(&path) {
+            None => match read_import(&path) {
                 Ok(text) => text,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     return fail(format!("there is no file `{}`", shown_path(&path)));
@@ -360,6 +379,24 @@ impl<W: Write> Session<W> {
         });
         self.imported.insert(path);
         Ok(())
+    }
+}
+
+/// The largest file that can be imported: far larger than any that somebody writes. An editor
+/// reads the imports of each file that is opened in it, whatever it names.
+const MAX_IMPORT: u64 = 16 << 20;
+
+fn read_import(path: &Path) -> io::Result<String> {
+    // To open something else, such as a pipe, can take forever.
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::other("it is not a file"));
+    }
+    let mut text = String::new();
+    let file = std::fs::File::open(path)?;
+    file.take(MAX_IMPORT + 1).read_to_string(&mut text)?;
+    match text.len() as u64 > MAX_IMPORT {
+        true => Err(io::Error::other("it is larger than 16 MB")),
+        false => Ok(text),
     }
 }
 

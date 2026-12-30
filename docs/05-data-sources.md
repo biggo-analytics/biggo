@@ -61,8 +61,8 @@ print(read_csv<Sale>("data/sales.csv") |> count())
 +-----+---------+
 | qty | product |
 +-----+---------+
-| 10  | widget  |
-| 3   | gadget  |
+|  10 | widget  |
+|   3 | gadget  |
 +-----+---------+
 10
 ```
@@ -174,8 +174,8 @@ read_csv<Payment>("data/payments.csv", zone = "Asia/Bangkok")
 +----------+--------+------+
 | month    | orders | paid |
 +----------+--------+------+
-| February | 1      | 100  |
-| March    | 3      | 600  |
+| February |      1 |  100 |
+| March    |      3 |  600 |
 +----------+--------+------+
 ```
 
@@ -223,11 +223,11 @@ print(read_csv<{ region: string, units: int, best: float?, latest: date }>("out/
 
 ```text output
 +--------+-------+-------+------------+
-| region | units | best  | latest     |
+| region | units |  best | latest     |
 +--------+-------+-------+------------+
-| east   | 7     | 99.9  | 2026-03-09 |
-| north  | 21    | 100.0 | 2026-03-15 |
-| south  | 17    | 2.5   | 2026-03-01 |
+| east   |     7 |  99.9 | 2026-03-09 |
+| north  |    21 | 100.0 | 2026-03-15 |
+| south  |    17 |   2.5 | 2026-03-01 |
 +--------+-------+-------+------------+
 ```
 
@@ -287,15 +287,15 @@ print(count(read_csv<Customer>("out/customers.txt", delimiter = ";", encoding = 
 +------+---------------+-------+
 | code | name          | price |
 +------+---------------+-------+
-| W-01 | widget        | 2.5   |
-| G-07 | gadget, large | 10.0  |
-| Z-99 | gizmo         | 99.9  |
+| W-01 | widget        |   2.5 |
+| G-07 | gadget, large |  10.0 |
+| Z-99 | gizmo         |  99.9 |
 +------+---------------+-------+
 +----+-------+---------+
 | id | name  | city    |
 +----+-------+---------+
-| 2  | สมหญิง | เชียงใหม่ |
-| 3  | Anna  | ภูเก็ต    |
+|  2 | สมหญิง | เชียงใหม่ |
+|  3 | Anna  | ภูเก็ต    |
 +----+-------+---------+
 3
 ```
@@ -357,20 +357,20 @@ print(read_csv<Plain>("data/plain.csv", header = false) |> where(units > 5))
 +--------+-------+-------+------+
 | branch | units | price | note |
 +--------+-------+-------+------+
-| north  | 10    | 2.5   | ok   |
-| south  | null  | null  | null |
-| east   | 5     | null  | null |
+| north  |    10 |   2.5 | ok   |
+| south  |  null |  null | null |
+| east   |     5 |  null | null |
 +--------+-------+-------+------+
 +-------+--------+
 | units | priced |
 +-------+--------+
-| 15    | 1      |
+|    15 |      1 |
 +-------+--------+
 +----+--------+-------+
 | id | branch | units |
 +----+--------+-------+
-| 1  | north  | 10    |
-| 2  | south  | 7     |
+|  1 | north  |    10 |
+|  2 | south  |     7 |
 +----+--------+-------+
 ```
 
@@ -409,15 +409,15 @@ print(logs |> group(source) |> agg(hits = sum(hits)) |> sort(source))
 +------------+------+-----------------------+
 | day        | hits | source                |
 +------------+------+-----------------------+
-| 2026-01-01 | 10   | data/logs/2026-01.csv |
-| 2026-01-02 | 12   | data/logs/2026-01.csv |
-| 2026-02-01 | 7    | data/logs/2026-02.csv |
+| 2026-01-01 |   10 | data/logs/2026-01.csv |
+| 2026-01-02 |   12 | data/logs/2026-01.csv |
+| 2026-02-01 |    7 | data/logs/2026-02.csv |
 +------------+------+-----------------------+
 +-----------------------+------+
 | source                | hits |
 +-----------------------+------+
-| data/logs/2026-01.csv | 22   |
-| data/logs/2026-02.csv | 7    |
+| data/logs/2026-01.csv |   22 |
+| data/logs/2026-02.csv |    7 |
 +-----------------------+------+
 ```
 
@@ -451,9 +451,9 @@ read_parquet<{ region: string, qty: int }>("out/sales.parquet")
 +--------+-----+
 | region | qty |
 +--------+-----+
-| north  | 10  |
-| north  | 7   |
-| south  | 12  |
+| north  |  10 |
+| north  |   7 |
+| south  |  12 |
 +--------+-----+
 ```
 
@@ -496,17 +496,17 @@ print(read_json<{ id: int, day: date, cost: decimal? }>("out/ok.json"))
 +----+-------+---------------------+------+-------+
 | id | kind  | at                  | cost | ok    |
 +----+-------+---------------------+------+-------+
-| 1  | click | 2026-01-05T09:00:00 | 0.25 | true  |
-| 2  | view  | 2026-01-05T09:01:30 | null | true  |
-| 3  | click | 2026-01-06T17:45:00 | 1.5  | false |
-| 4  | click | 2026-01-07T08:00:00 | null | true  |
+|  1 | click | 2026-01-05T09:00:00 | 0.25 | true  |
+|  2 | view  | 2026-01-05T09:01:30 | null | true  |
+|  3 | click | 2026-01-06T17:45:00 | 1.5  | false |
+|  4 | click | 2026-01-07T08:00:00 | null | true  |
 +----+-------+---------------------+------+-------+
 +----+------------+------+
 | id | day        | cost |
 +----+------------+------+
-| 1  | 2026-01-05 | 0.25 |
-| 2  | 2026-01-05 | null |
-| 4  | 2026-01-07 | null |
+|  1 | 2026-01-05 | 0.25 |
+|  2 | 2026-01-05 | null |
+|  4 | 2026-01-07 | null |
 +----+------------+------+
 ```
 
@@ -539,8 +539,8 @@ print(read_json<Person>("data/people.json") |> where(score > 5.0))
 +----+------+-------+------------+
 | id | name | score | joined     |
 +----+------+-------+------------+
-| 1  | Ann  | 9.5   | null       |
-| 3  | Cy   | 7.0   | 2026-01-05 |
+|  1 | Ann  |   9.5 | null       |
+|  3 | Cy   |   7.0 | 2026-01-05 |
 +----+------+-------+------------+
 ```
 
@@ -587,16 +587,16 @@ print(count(read_excel<{ branch: string, reached: bool }>("out/report.xlsx")))
 +--------+-------+-------+------------+-------+
 | branch | units | price | sold on    | paid  |
 +--------+-------+-------+------------+-------+
-| north  | 10    | 2.5   | 2026-01-05 | true  |
-| south  | null  | 7.25  | 2026-01-06 | false |
-| east   | 5     | null  | 2026-02-28 | true  |
+| north  |    10 |  2.5  | 2026-01-05 | true  |
+| south  |  null |  7.25 | 2026-01-06 | false |
+| east   |     5 |  null | 2026-02-28 | true  |
 +--------+-------+-------+------------+-------+
 +--------+-------+--------+---------+
 | branch | units | target | reached |
 +--------+-------+--------+---------+
-| north  | 10    | 8      | true    |
-| south  | null  | 6      | false   |
-| east   | 5     | 9      | false   |
+| north  |    10 |      8 | true    |
+| south  |  null |      6 | false   |
+| east   |     5 |      9 | false   |
 +--------+-------+--------+---------+
 3
 ```
@@ -677,15 +677,15 @@ read_sql<{ product: string, units: int }>("out/shop.db", "select * from product_
 +--------+------------+---------+
 | region | day        | revenue |
 +--------+------------+---------+
-| east   | 2026-02-20 | 199.8   |
-| north  | 2026-03-15 | 100.0   |
-| north  | 2026-01-17 | 30.0    |
+| east   | 2026-02-20 |   199.8 |
+| north  | 2026-03-15 |   100.0 |
+| north  | 2026-01-17 |    30.0 |
 +--------+------------+---------+
 +---------+-------+
 | product | units |
 +---------+-------+
-| widget  | 33    |
-| gadget  | 9     |
+| widget  |    33 |
+| gadget  |     9 |
 +---------+-------+
 ```
 
@@ -749,24 +749,31 @@ write_sql(daily, shop, "reports.daily_revenue")
   `numeric(38, 6)`; a `duration` is stored as its seconds.
 - Rows cross the connection with PostgreSQL's `COPY`, which is the fastest way in and out of
   the server. The result of a query is held in memory while it is read, on one thread.
-- A password with characters such as `@`, `:` or `/` is written with percent signs in an
-  address: `p@ss` is `p%40ss`.
+- A password can hold any character, such as `@` or `/`, except that a `%` which two digits or
+  letters from A to F follow is written `%25`. Percent signs work as in every address: `p%40ss`
+  is `p@ss`.
 - In messages and in `explain`, an address is shown without its password:
   `postgres://report:***@db.example.com:5432/shop`.
+- A server that does not answer is given up after 30 seconds. `connect_timeout=5` after a `?` at
+  the end of the address makes that 5 seconds. It is the time for connecting and logging in; a
+  query may take as long as it needs.
 
-How the connection is protected is said with `sslmode`, in the words PostgreSQL's own tools use,
-after a `?` at the end of the address:
+A connection to another machine is encrypted, and the server has to prove with its certificate that
+it is the one you mean. Otherwise anybody on the way could read the password and the rows. A
+connection to this machine (`localhost`) is encrypted if the server can do that. The setting
+`sslmode`, in the words of PostgreSQL's own tools and after a `?` at the end of the address, asks for
+something else:
 
 | `sslmode` | Meaning |
 | --- | --- |
-| (not given), `prefer` | Encrypted if the server can, and plain if it cannot |
-| `require` | Encrypted, or the connection fails |
-| `verify-full`, `verify-ca` | Encrypted, and the certificate of the server must be one this machine trusts, made out for the host in the address |
+| `verify-full`, `verify-ca` | Encrypted, and the certificate of the server must be one this machine trusts, made out for the host in the address. This is what another machine gets without the setting |
+| `require` | Encrypted, without a look at who answers |
+| `prefer` | Encrypted if the server can, and plain if it cannot. This is what `localhost` gets |
 | `disable` | Not encrypted |
 
-As with PostgreSQL's tools, `prefer` and `require` encrypt the connection without checking who
-the server is. Use `verify-full` across a network that is not your own:
-`postgres://report:...@db.example.com/shop?sslmode=verify-full`.
+A company or a cloud provider may sign the certificates of its servers itself. Name the file that
+holds the certificate of that authority (in the form of PEM) with `sslrootcert`:
+`postgres://report:...@db.example.com/shop?sslrootcert=/etc/ssl/shop-ca.pem`.
 
 ## MySQL and MariaDB
 
@@ -799,18 +806,23 @@ write_sql(orders |> where(not paid), shop, "unpaid_orders")
   `BOOLEAN`, `LONGTEXT`, `DATE`, `DATETIME(6)` and `DECIMAL(38, 6)`.
 - A MySQL table cannot hold a `float` that is not a number (`NaN`) or is infinite: writing one
   is an error that names the column.
-- The password is hidden in messages, and percent signs write the characters that an address
-  cannot hold, as for PostgreSQL.
+- The password, its characters and `connect_timeout` are as for PostgreSQL.
 
-How the connection is protected is said with `ssl-mode`, in MySQL's own words (in upper or lower
-case), after a `?` at the end of the address:
+As with PostgreSQL, a server on another machine has to prove with its certificate who it is. The
+setting `ssl-mode`, in MySQL's own words (in upper or lower case) and after a `?` at the end of the
+address, asks for something else:
 
 | `ssl-mode` | Meaning |
 | --- | --- |
-| (not given), `PREFERRED` | Encrypted if the server can, and plain if it cannot |
-| `REQUIRED` | Encrypted, or the connection fails |
-| `VERIFY_CA`, `VERIFY_IDENTITY` | Encrypted, and the certificate of the server must be signed by a public authority; with `VERIFY_IDENTITY` it must also be made out for the host in the address |
+| `VERIFY_IDENTITY` | Encrypted, and the certificate of the server must be signed by a public authority and made out for the host in the address. This is what another machine gets without the setting |
+| `VERIFY_CA` | The same, whatever host the certificate is made out for |
+| `REQUIRED` | Encrypted, without a look at who answers |
+| `PREFERRED` | Encrypted if the server can, and plain if it cannot. This is what `localhost` gets |
 | `DISABLED` | Not encrypted |
+
+A MySQL server that was set up without a certificate makes one for itself, which nobody vouches for.
+Connect to it with `ssl-mode=REQUIRED`, or name the file with the certificate of its authority
+(`ca.pem` in the folder of its data) with `ssl-ca`, together with `ssl-mode=VERIFY_CA`.
 
 ## Common errors
 
@@ -838,6 +850,7 @@ case), after a `?` at the end of the address:
 | `cannot write x.xlsx: the workbook that is there has other sheets, which would be lost: Notes` | `write_excel` makes a workbook with one sheet. Write to a file of its own |
 | `x.db: no such table: t` | A message straight from SQLite |
 | `cannot connect to postgres://app:***@db/shop: password authentication failed for user "app"` | What the PostgreSQL server said. `Connection refused` means no server answers at that host and port |
+| `cannot connect to postgres://app:***@db/shop: ... invalid peer certificate ...` | The certificate of the server is not from an authority that this machine trusts, or is made out for another host: see [PostgreSQL](#postgresql) |
 | `postgres://app:***@db/shop: relation "orders" does not exist` | A message straight from PostgreSQL, here for a table that is not there or is in another schema |
 
 Errors from data point to the program line that *runs* the query (such as `print`), not the line

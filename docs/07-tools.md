@@ -11,9 +11,10 @@ commands:
   run -e <code> [<arg>...] run a program given on the command line
   repl                     evaluate code interactively
   check <file>             report the syntax and type errors of a program
-  explain <file> [<arg>...]  show the query plans of a program without running them
+  explain <file> [<arg>...]  show the query plans of a program
   test [<path>...]         run the tests in the `*_test.bgo` files under the paths
   fmt [--check] <file>...  format programs in place, or list those that need it
+  infer <file>             print the row type of a data file, to copy into a program
   help <function>          describe a built-in function
 
 `-` in place of a file is standard input. `fmt -` writes the formatted program to standard
@@ -85,6 +86,13 @@ cat report.bgo | biggo run - 2026-01 north
 Paths in such a program are relative to the folder you run the command from. `biggo explain`
 and `biggo check` take `-` the same way, and `biggo explain` takes `-e`.
 
+Ctrl-C stops a program, and so does a signal such as `SIGTERM`. A file that it was writing is
+removed: under the name that the program gave it, a file is either whole or as it was before.
+
+On a terminal, a table is made to fit the width of the window. Long texts are cut, which `…` shows,
+and if that is not enough, columns in the middle are left out and named below the table. In a file or
+a pipe, a table is always printed whole.
+
 The number of threads the engine uses is set with `RAYON_NUM_THREADS` (the default is the total
 number of cores):
 
@@ -132,10 +140,11 @@ It fits well in CI or in a pre-commit hook, together with `biggo fmt --check`.
 biggo explain report.bgo
 ```
 
-Runs the program in a mode where **no query is actually run**: at every point where the program
-would print, write, count, or fetch the rows of a table, it prints the plan of that query instead,
-both the plan as written (`plan`) and the optimized plan (`optimized plan`).
-Code that is not about tables runs as usual. Use it to see whether:
+Runs the program in a mode where **no table is printed or written**: at every point where the
+program would do that, it prints the plan of the query instead, both the plan as written (`plan`)
+and the optimized plan (`optimized plan`). Code that is not about tables runs as usual. A query
+whose result the program goes on with, as with `count`, `to_rows` or `collect`, runs once its plan is
+printed: what the program does next depends on it. Use it to see whether:
 
 - a filter is pushed down into the step that reads the file (`Scan ... where ...`)
 - only the columns that are needed are read (the list after `Scan`)
@@ -155,9 +164,9 @@ biggo 0.2.0 (:help for commands, Ctrl-D to exit)
 +--------+-------+
 | region | units |
 +--------+-------+
-| north  | 21    |
-| south  | 17    |
-| east   | 7     |
+| north  |    21 |
+| south  |    17 |
+| east   |     7 |
 +--------+-------+
 >> sales |> where(qty > "many")
 error: cannot apply `>` to int and string
@@ -180,6 +189,9 @@ error: cannot apply `>` to int and string
 - On a terminal the line can be edited with the arrow keys, Home and End, and Up and Down bring
   back earlier entries, those of earlier sessions too (they are kept in `~/.biggo_history`).
   Ctrl-C drops the entry being typed, and Ctrl-D leaves.
+- Ctrl-C while an entry runs stops it, and the session goes on with everything declared before. If
+  the work does not stop within a second, as when a server does not answer, Ctrl-C once more leaves
+  the session.
 
 A line that starts with `:` is a command to the REPL itself:
 

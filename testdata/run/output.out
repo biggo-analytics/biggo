@@ -5,20 +5,19 @@
 | 1 |
 | 2 |
 +---+
-... only the first 3 rows are shown
+... 3 of 60 rows are shown
 first two:
 +--------+-------+
 | region | units |
 +--------+-------+
-| north  | 10    |
-| south  | 3     |
+| north  |    10 |
+| south  |     3 |
 +--------+-------+
-... only the first 2 rows are shown
+... 2 of 3 rows are shown
 +--------+
 | region |
 +--------+
-+--------+
-... its rows are not shown
+... 0 of 3 rows are shown
 +--------+
 | region |
 +--------+
@@ -31,13 +30,13 @@ first two:
 +----------------+
 | widget | large |
 +----------------+
-... only the first row is shown
+... 1 of 3 rows is shown
 +---+
 | n |
 +---+
 | 0 |
 +---+
-... only the first row is shown
+... 1 of 60 rows is shown
 | region | units | amount | share |
 | --- | ---: | ---: | ---: |
 | north | 10 | 15 | 0.5 |

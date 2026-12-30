@@ -26,9 +26,9 @@ read_csv<Sale>("docs/data/sales.csv")
 +--------+-------+-------+--------+
 | region | month | total | orders |
 +--------+-------+-------+--------+
-| east   | 2     | 199.8 | 1      |
-| north  | 3     | 100.0 | 1      |
-| north  | 1     | 55.0  | 2      |
+| east   |     2 | 199.8 |      1 |
+| north  |     3 | 100.0 |      1 |
+| north  |     1 |  55.0 |      2 |
 +--------+-------+-------+--------+
 ```
 
@@ -147,23 +147,23 @@ print(describe(sales |> select(qty, price)))
 +---------+-------+-------+------+
 | product | north | south | east |
 +---------+-------+-------+------+
-| gadget  | 3     | 5     | 1    |
-| gizmo   | 1     | null  | 2    |
-| widget  | 17    | 12    | 4    |
+| gadget  |     3 |     5 |    1 |
+| gizmo   |     1 |  null |    2 |
+| widget  |    17 |    12 |    4 |
 +---------+-------+-------+------+
 +--------+---------+-----+
 | region | product | qty |
 +--------+---------+-----+
-| east   | widget  | 4   |
-| north  | widget  | 10  |
-| south  | widget  | 12  |
+| east   | widget  |   4 |
+| north  | widget  |  10 |
+| south  | widget  |  12 |
 +--------+---------+-----+
-+--------+--------+-------+-------+--------------------+-------------------+-----+--------+-------+
-| column | type   | count | nulls | mean               | stddev            | min | median | max   |
-+--------+--------+-------+-------+--------------------+-------------------+-----+--------+-------+
-| qty    | int    | 10    | 0     | 4.5                | 4.034572812303401 | 0.0 | 3.5    | 12.0  |
-| price  | float? | 9     | 1     | 25.822222222222223 | 42.14584136595739 | 2.5 | 2.5    | 100.0 |
-+--------+--------+-------+-------+--------------------+-------------------+-----+--------+-------+
++--------+--------+-------+-------+--------------------+--------------------+-----+--------+-------+
+| column | type   | count | nulls |               mean |             stddev | min | median |   max |
++--------+--------+-------+-------+--------------------+--------------------+-----+--------+-------+
+| qty    | int    |    10 |     0 |  4.5               |  4.034572812303401 | 0.0 |    3.5 |  12.0 |
+| price  | float? |     9 |     1 | 25.822222222222223 | 42.14584136595739  | 2.5 |    2.5 | 100.0 |
++--------+--------+-------+-------+--------------------+--------------------+-----+--------+-------+
 ```
 
 The type of a table is tracked through the whole pipeline:
@@ -213,7 +213,7 @@ ok
 | `biggo run file.bgo` | Runs a program; `biggo run -e '...'` runs one given on the command line |
 | `biggo repl` | Interactive mode, with line editing, history, `:type` and `:help` |
 | `biggo check file.bgo` | Reports syntax and type errors without running the program |
-| `biggo explain file.bgo` | Shows each query's plan before and after optimization, without running it |
+| `biggo explain file.bgo` | Shows each query's plan before and after optimization, in place of its result |
 | `biggo test [path]` | Runs the tests in `*_test.bgo` files |
 | `biggo fmt [--check] files` | Formats code |
 | `biggo build file.bgo -o app` | Builds a standalone executable |

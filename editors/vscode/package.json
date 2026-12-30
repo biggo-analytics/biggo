@@ -75,6 +75,7 @@
         "biggo.path": {
           "type": "string",
           "default": "biggo",
+          "scope": "machine-overridable",
           "description": "The biggo executable: a full path, or a name to look up on PATH."
         }
       }

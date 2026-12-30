@@ -185,6 +185,9 @@ impl Lexer<'_> {
                         "there is a character here that cannot be seen, U+{:04X}; delete it",
                         u32::from(c)
                     ),
+                    '\\' => "unexpected character `\\`; a function is written as in \
+                             `fn(x) { x + 1 }`"
+                        .to_string(),
                     _ => format!("unexpected character {c:?}"),
                 };
                 self.error(start, message);

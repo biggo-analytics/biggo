@@ -207,7 +207,7 @@ pub fn command(args: &[&str]) -> u8 {
             0
         }
         Err(err) => {
-            eprintln!("biggo infer: {}", err.0);
+            eprintln!("biggo infer: {}", visible(&err.0));
             1
         }
     }

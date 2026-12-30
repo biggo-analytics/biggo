@@ -97,6 +97,8 @@ pub struct Vm<W> {
     loops: Vec<LoopState>,
     base_dir: PathBuf,
     explain: bool,
+    /// How wide the terminal is that shows the output, if there is one.
+    screen: Option<fn() -> Option<usize>>,
     /// Whether scalar functions of single values are computed here where they can be.
     own_scalars: bool,
     /// What `args()` gives: the arguments the program was started with.
@@ -117,6 +119,7 @@ impl<W: Write> Vm<W> {
             loops: Vec::new(),
             base_dir: PathBuf::new(),
             explain: false,
+            screen: None,
             own_scalars: true,
             args: Rc::new([]),
             started: None,
@@ -175,8 +178,15 @@ impl<W: Write> Vm<W> {
         self.own_scalars = own;
     }
 
-    /// In explain mode no query runs: wherever the program would print, write, or count a
-    /// table, the query's plan is printed instead.
+    /// Makes the output fit a terminal, of which `width` gives the number of characters in a
+    /// line. What is printed then shows at once.
+    pub fn set_screen(&mut self, width: fn() -> Option<usize>) {
+        self.screen = Some(width);
+    }
+
+    /// In explain mode, the plan of a query is printed where the program would run it to print
+    /// a table or to write one. A query whose result the program goes on with still runs, since
+    /// what comes next depends on it.
     pub fn set_explain(&mut self, explain: bool) {
         self.explain = explain;
     }
@@ -492,6 +502,9 @@ impl<W: Write> Vm<W> {
                     });
                 }
                 Op::LoopNext(end) => {
+                    if biggo_exec::stopped() {
+                        return self.fail(&frame, "stopped");
+                    }
                     let state = self.loops.last_mut().expect("emitted inside a loop");
                     match state.items.get(state.next) {
                         Some(item) => {
@@ -537,6 +550,9 @@ impl<W: Write> Vm<W> {
                         return self
                             .fail(&frame, "stack overflow: the program recurses too deeply");
                     }
+                    if biggo_exec::stopped() {
+                        return self.fail(&frame, "stopped");
+                    }
                     let proto = self.protos[id as usize].clone();
                     let callee = Frame {
                         base: self.stack.len() - proto.params as usize,
@@ -551,6 +567,9 @@ impl<W: Write> Vm<W> {
                     if self.frames.len() == MAX_FRAMES {
                         return self
                             .fail(&frame, "stack overflow: the program recurses too deeply");
+                    }
+                    if biggo_exec::stopped() {
+                        return self.fail(&frame, "stopped");
                     }
                     let base = self.stack.len() - args as usize;
                     let Value::Fn(closure) = &self.stack[base - 1] else {
@@ -655,7 +674,28 @@ impl<W: Write> Vm<W> {
     }
 
     fn write(&mut self, frame: &Frame, text: &str) -> Result<()> {
-        self.out.write_all(text.as_bytes()).map_err(|err| {
+        let written = self.out.write_all(text.as_bytes());
+        self.written(frame, written)
+    }
+
+    fn flush(&mut self, frame: &Frame) -> Result<()> {
+        let written = self.out.flush();
+        self.written(frame, written)
+    }
+
+    /// Hands on what has been printed so far, so that nobody waits for it while a query runs.
+    /// In explain mode this is a query whose result the program goes on with, which has to run
+    /// then too. Its plan is printed first.
+    fn before_query(&mut self, frame: &Frame, plan: &Arc<Plan>) -> Result<()> {
+        if self.explain {
+            let text = explanation(plan);
+            self.write(frame, &text)?;
+        }
+        self.flush(frame)
+    }
+
+    fn written(&self, frame: &Frame, written: io::Result<()>) -> Result<()> {
+        written.map_err(|err| {
             Box::new(RuntimeError {
                 module: frame.proto.module.clone(),
                 span: frame.proto.spans[frame.pc - 1],
@@ -666,21 +706,24 @@ impl<W: Write> Vm<W> {
     }
 
     /// The text that shows a table: its first rows, or in explain mode its plan.
-    fn show_table(&self, frame: &Frame, plan: &Arc<Plan>, rows: usize) -> Result<String> {
+    fn show_table(&mut self, frame: &Frame, plan: &Arc<Plan>, rows: usize) -> Result<String> {
         if let Plan::Group { .. } = &**plan {
             return Ok("<grouped table; call agg(...) on it to get rows>\n".to_string());
         }
         if self.explain {
             return Ok(explanation(plan));
         }
-        match biggo_exec::format_table(plan, rows) {
+        self.before_query(frame, plan)?;
+        let width = self.screen.and_then(|width| width());
+        match biggo_exec::format_table(plan, rows, width) {
             Ok(text) => Ok(text),
             Err(err) => self.fail(frame, err.0),
         }
     }
 
     /// The rows of a table as records.
-    fn rows(&self, frame: &Frame, plan: &Arc<Plan>) -> Result<Vec<Value>> {
+    fn rows(&mut self, frame: &Frame, plan: &Arc<Plan>) -> Result<Vec<Value>> {
+        self.before_query(frame, plan)?;
         let names: Arc<[Arc<str>]> = plan.schema().names().cloned().collect();
         let rows = match biggo_exec::to_rows(plan) {
             Ok(rows) => rows,
@@ -697,7 +740,7 @@ impl<W: Write> Vm<W> {
     }
 
     /// Checks that two tables hold the same rows in the same order.
-    fn same_tables(&self, frame: &Frame, left: &Arc<Plan>, right: &Arc<Plan>) -> Result<()> {
+    fn same_tables(&mut self, frame: &Frame, left: &Arc<Plan>, right: &Arc<Plan>) -> Result<()> {
         let (left, right) = (self.rows(frame, left)?, self.rows(frame, right)?);
         let differing = left.iter().zip(&right).position(|(l, r)| !l.same(r));
         let message = match differing {
@@ -771,6 +814,9 @@ impl<W: Write> Vm<W> {
                     text.push('\n');
                 }
                 self.write(frame, &text)?;
+                if self.screen.is_some() {
+                    self.flush(frame)?;
+                }
                 Ok(Value::Unit)
             }
             Builtin::Explain => {
@@ -792,12 +838,19 @@ impl<W: Write> Vm<W> {
                     return Ok(Value::Unit);
                 }
                 // `write_sql` writes to a server when it is given the address of one.
-                let server = builtin == Builtin::WriteSqlite
-                    && biggo_plan::source::server(&text(1)).is_some();
-                if let Some(parent) = path.parent().filter(|_| !server) {
+                let server = match builtin {
+                    Builtin::WriteSqlite => biggo_plan::source::server(&text(1)),
+                    _ => biggo_plan::source::not_a_file(&text(1)).map_or(Ok(None), Err),
+                };
+                let server = match server {
+                    Ok(server) => server,
+                    Err(message) => return self.fail(frame, message),
+                };
+                if let Some(parent) = path.parent().filter(|_| server.is_none()) {
                     // Failing to create the directory shows up as failing to create the file.
                     let _ = std::fs::create_dir_all(parent);
                 }
+                self.flush(frame)?;
                 let target = biggo_exec::Target::new(path, &*text(1));
                 let written = match builtin {
                     Builtin::WriteCsv => {
@@ -821,8 +874,10 @@ impl<W: Write> Vm<W> {
                     Builtin::WriteExcel => biggo_exec::write_excel(&plan, &target, &text(2)),
                     Builtin::WriteMarkdown => biggo_exec::write_markdown(&plan, &target),
                     Builtin::WriteHtml => biggo_exec::write_html(&plan, &target),
-                    _ if server => biggo_exec::write_server(&plan, &text(1), &text(2)),
-                    _ => biggo_exec::write_sqlite(&plan, &target, &text(2)),
+                    _ => match server {
+                        Some(server) => biggo_exec::write_server(&plan, &server, &text(2)),
+                        None => biggo_exec::write_sqlite(&plan, &target, &text(2)),
+                    },
                 };
                 match written {
                     Ok(()) => Ok(Value::Unit),
@@ -831,9 +886,7 @@ impl<W: Write> Vm<W> {
             }
             Builtin::Collect => {
                 let plan = table(0);
-                if self.explain {
-                    return Ok(Value::Table(plan));
-                }
+                self.before_query(frame, &plan)?;
                 match biggo_exec::materialize(&plan) {
                     Ok(memory) => Ok(Value::Table(Arc::new(memory))),
                     Err(err) => self.fail(frame, err.0),
@@ -841,11 +894,7 @@ impl<W: Write> Vm<W> {
             }
             Builtin::ToMarkdown | Builtin::ToHtml => {
                 let plan = table(0);
-                if self.explain {
-                    let text = explanation(&plan);
-                    self.write(frame, &text)?;
-                    return Ok(Value::Str("".into()));
-                }
+                self.before_query(frame, &plan)?;
                 let text = match builtin {
                     Builtin::ToMarkdown => biggo_exec::to_markdown(&plan),
                     _ => biggo_exec::to_html(&plan),
@@ -857,36 +906,15 @@ impl<W: Write> Vm<W> {
             }
             Builtin::Count => {
                 let plan = table(0);
-                if self.explain {
-                    let text = explanation(&biggo_exec::count_plan(&plan));
-                    self.write(frame, &text)?;
-                    return Ok(Value::Int(0));
-                }
+                self.before_query(frame, &biggo_exec::count_plan(&plan))?;
                 match biggo_exec::count(&plan) {
                     Ok(rows) => Ok(Value::Int(rows)),
                     Err(err) => self.fail(frame, err.0),
                 }
             }
-            Builtin::ToRows => {
-                let plan = table(0);
-                if self.explain {
-                    let text = explanation(&plan);
-                    self.write(frame, &text)?;
-                    return Ok(Value::List(Rc::new([])));
-                }
-                Ok(Value::List(self.rows(frame, &plan)?.into()))
-            }
+            Builtin::ToRows => Ok(Value::List(self.rows(frame, &table(0))?.into())),
             Builtin::OnlyRow => {
-                let plan = table(0);
-                if self.explain {
-                    // The query does not run, so its row is not known.
-                    let text = explanation(&plan);
-                    self.write(frame, &text)?;
-                    let names: Arc<[Arc<str>]> = plan.schema().names().cloned().collect();
-                    let values = vec![Value::Null; names.len()];
-                    return Ok(Value::Record(Rc::new(Record { names, values })));
-                }
-                let mut rows = self.rows(frame, &plan)?;
+                let mut rows = self.rows(frame, &table(0))?;
                 match (rows.pop(), rows.is_empty()) {
                     (Some(row), true) => Ok(row),
                     _ => self.fail(frame, "internal error: expected a table of one row"),
@@ -894,10 +922,6 @@ impl<W: Write> Vm<W> {
             }
             Builtin::Describe | Builtin::Histogram => {
                 let plan = table(0);
-                if self.explain {
-                    let text = explanation(&plan);
-                    self.write(frame, &text)?;
-                }
                 let bins = match builtin {
                     Builtin::Histogram => match int(2) {
                         bins @ 1..=MAX_BINS => bins as usize,
@@ -910,15 +934,10 @@ impl<W: Write> Vm<W> {
                     },
                     _ => 0,
                 };
-                let result = match (builtin, self.explain) {
-                    (Builtin::Describe, false) => biggo_exec::describe(&plan),
-                    (Builtin::Describe, true) => {
-                        biggo_exec::from_rows(&Arc::new(biggo_plan::describe_schema()), &[])
-                    }
-                    (_, false) => biggo_exec::histogram(&plan, &text(1), bins),
-                    (_, true) => {
-                        biggo_exec::from_rows(&Arc::new(biggo_plan::histogram_schema()), &[])
-                    }
+                self.before_query(frame, &plan)?;
+                let result = match builtin {
+                    Builtin::Describe => biggo_exec::describe(&plan),
+                    _ => biggo_exec::histogram(&plan, &text(1), bins),
                 };
                 match result {
                     Ok(summary) => Ok(Value::Table(Arc::new(summary))),
@@ -995,7 +1014,7 @@ impl<W: Write> Vm<W> {
             },
             Builtin::AssertEq => {
                 if let (Value::Table(left), Value::Table(right)) = (&args[0], &args[1]) {
-                    // Nothing runs in explain mode, so there are no rows to compare.
+                    // In explain mode, a query runs only for what the program does next.
                     if !self.explain {
                         self.same_tables(frame, left, right)?;
                     }

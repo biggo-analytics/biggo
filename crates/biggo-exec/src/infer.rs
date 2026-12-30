@@ -14,6 +14,7 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 
 use crate::csv::{Place, after_blank_lines, header_names, line_end, line_of, row_end};
 use crate::fields::shortened;
+use crate::guard::guarded;
 use crate::json::{OuterCommas, after_mark, array_items};
 use crate::scan::Text;
 use crate::{Error, Result, excel};
@@ -290,12 +291,17 @@ fn zone_of(columns: &[Column], notes: &mut Vec<String>) -> Option<String> {
     Some(zone)
 }
 
-fn open(path: &Path, shown: &str) -> Result<Text> {
+/// What `infer` finds in the text of a file.
+fn of_text(
+    path: &Path,
+    shown: &str,
+    infer: impl FnOnce(&[u8], &str) -> Result<Guess>,
+) -> Result<Guess> {
     let text = Text::of(crate::open(path, shown)?, shown)?;
-    match text.is_empty() {
-        true => Err(Error(format!("{shown} is empty"))),
-        false => Ok(text),
+    if text.is_empty() {
+        return Err(Error(format!("{shown} is empty")));
     }
+    text.read(shown, |text| infer(text, shown))
 }
 
 /// The delimiter that cuts the first rows of a file into the same number of fields, and
@@ -319,8 +325,7 @@ fn find_delimiter(rows: &[&[u8]]) -> u8 {
     }
 }
 
-fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
-    let text = open(path, shown)?;
+fn infer_csv(text: &[u8], shown: &str, known: &Known) -> Result<Guess> {
     // A file that starts with the mark of UTF-16 says so itself.
     let marked = match text.get(..2) {
         Some([0xff, 0xfe]) => Some(UTF_16LE),
@@ -331,7 +336,7 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
     let decoded;
     let data: &[u8] = match encoding {
         Some(encoding) => {
-            let (text, _, malformed) = encoding.decode(&text);
+            let (text, _, malformed) = encoding.decode(text);
             if malformed {
                 let name = encoding.name().to_ascii_lowercase();
                 return Err(Error(format!("{shown} is not {name} text")));
@@ -339,7 +344,7 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
             decoded = text.into_owned();
             decoded.as_bytes()
         }
-        None => &text,
+        None => text,
     };
 
     let mut start = 0;
@@ -486,9 +491,8 @@ fn sample_objects(text: &[u8], shown: &str) -> Result<(Vec<Object>, bool)> {
     Ok((objects, whole))
 }
 
-fn infer_json(path: &Path, shown: &str) -> Result<Guess> {
-    let text = open(path, shown)?;
-    let (objects, whole) = sample_objects(&text, shown)?;
+fn infer_json(text: &[u8], shown: &str) -> Result<Guess> {
+    let (objects, whole) = sample_objects(text, shown)?;
     let mut columns: Vec<Column> = Vec::new();
     let mut nested: Vec<String> = Vec::new();
     for (rows, object) in objects.iter().enumerate() {
@@ -841,16 +845,16 @@ pub fn infer(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
              .sqlite and .sqlite3"
         )));
     };
-    let guess = match format {
-        Format::Csv => infer_csv(path, shown, known)?,
-        Format::Json => infer_json(path, shown)?,
-        Format::Parquet => infer_parquet(path, shown)?,
-        Format::Sqlite => infer_sqlite(path, shown, known)?,
-        Format::Excel => infer_excel(path, shown, known)?,
+    let guess = guarded(shown, || match format {
+        Format::Csv => of_text(path, shown, |text, shown| infer_csv(text, shown, known)),
+        Format::Json => of_text(path, shown, infer_json),
+        Format::Parquet => infer_parquet(path, shown),
+        Format::Sqlite => infer_sqlite(path, shown, known),
+        Format::Excel => infer_excel(path, shown, known),
         Format::Postgres | Format::Mysql => {
             unreachable!("no name of a file says it is a server")
         }
-    };
+    })?;
     if guess.fields.is_empty() {
         return Err(Error(format!("{shown} has no column that can be declared")));
     }
