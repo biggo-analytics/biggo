@@ -91,7 +91,7 @@ optimized plan:
   Scan csv "data/logs/*.csv" nulls ["NA"] file name in file: day, hits, file where hits > 9
 
 null unset false
-error: no file matches data/logs/1999-*.csv
+error: no file matches data/logs/1999-*.csv in `run`, the folder of the program
   --> run/read_options.bgo:48:1
    |
 48 | print(read_csv<Hits>("data/logs/1999-*.csv", file_name = "file"))

@@ -24,3 +24,6 @@ sales
 
 // A limit directly over a scan stops the scan early.
 sales |> select(product, qty) |> take(5) |> explain()
+
+// The first rows of tables one after another are among the first rows of each.
+union(sales, sales |> sort(qty)) |> skip(1) |> take(2) |> select(region) |> explain()

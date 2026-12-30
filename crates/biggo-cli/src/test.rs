@@ -1,17 +1,16 @@
 //! `biggo test`: runs test files and reports which of their tests pass. A test file is one
 //! whose name ends in `_test.bgo`; its tests are its top-level functions named `test_...`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use biggo_eval::{Outcome, Session};
 use biggo_syntax::Interner;
 use biggo_syntax::ast::StmtKind;
 use biggo_syntax::shown_path;
 
-const SUFFIX: &str = "_test.bgo";
+use crate::files;
 
-/// Directories that hold no tests of the project itself.
-const SKIPPED: [&str; 2] = ["target", "node_modules"];
+const SUFFIX: &str = "_test.bgo";
 
 #[derive(Default)]
 struct Totals {
@@ -22,57 +21,25 @@ struct Totals {
 /// Runs the tests under `paths`, which are test files or directories to search for them; the
 /// current directory if there are none. Returns the exit code.
 pub fn test(paths: &[&str]) -> u8 {
-    let mut files = Vec::new();
     let paths = if paths.is_empty() { &["."][..] } else { paths };
-    for path in paths {
-        let path = Path::new(path);
-        if path.is_dir() {
-            find(path, &mut files);
-        } else if path.is_file() {
-            files.push(path.to_path_buf());
-        } else {
-            eprintln!(
-                "biggo test: there is no file or directory `{}`",
-                shown_path(path)
-            );
-            return 2;
-        }
+    if let Some(path) = paths.iter().find(|path| !Path::new(path).exists()) {
+        eprintln!(
+            "biggo test: there is no file or directory `{}`",
+            shown_path(path)
+        );
+        return 2;
     }
+    let files = files::named(paths, SUFFIX);
     if files.is_empty() {
         println!("no test files found; they are the files named `*{SUFFIX}`");
         return 0;
     }
     let mut totals = Totals::default();
     for file in &files {
-        run_file(file, &mut totals);
+        run_file(Path::new(file), &mut totals);
     }
     println!("\n{} passed, {} failed", totals.passed, totals.failed);
     u8::from(totals.failed > 0)
-}
-
-/// Collects the test files in `dir` and the directories below it, in name order.
-fn find(dir: &Path, files: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    paths.sort();
-    for path in paths {
-        let name = path.file_name().map(|name| name.to_string_lossy());
-        let name = name.unwrap_or_default();
-        if path.is_dir() {
-            if !name.starts_with('.') && !SKIPPED.contains(&&*name) {
-                find(&path, files);
-            }
-        } else if name.ends_with(SUFFIX) {
-            // `./a_test.bgo` reads better as `a_test.bgo`.
-            files.push(
-                path.strip_prefix(".")
-                    .map(Path::to_path_buf)
-                    .unwrap_or(path),
-            );
-        }
-    }
 }
 
 /// The names of the test functions of a file, in the order they are declared, each with

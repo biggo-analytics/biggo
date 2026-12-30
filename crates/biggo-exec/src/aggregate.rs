@@ -18,6 +18,7 @@ use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch, decimals, scalar_at, scalars_to_array};
 use crate::expr::{canonical, eval_array};
+use crate::held::Held;
 use crate::keys::{Format, Groups};
 use crate::ops::slices;
 use crate::{BatchIter, Error, Result, in_order};
@@ -1228,6 +1229,12 @@ impl Acc {
                 Arc::new(products)
             }
             Acc::Strings { texts, seen, .. } => {
+                let bytes: usize = texts.iter().map(String::len).sum();
+                if i32::try_from(bytes).is_err() {
+                    return Err(Error::new(
+                        "the texts that `string_agg` puts together take more than 2 GB",
+                    ));
+                }
                 let texts = texts.into_iter().zip(seen);
                 let texts: StringArray = texts.map(|(text, seen)| seen.then_some(text)).collect();
                 Arc::new(texts)
@@ -1423,16 +1430,14 @@ pub fn aggregate(
 
     let groups: usize = runs.iter().map(|run| run.groups.len()).sum();
     let partitions = rayon::current_num_threads();
-    let batch = if groups < PARTITION_MIN || partitions == 1 {
-        let mut total = new_state()?;
-        for run in &runs {
-            total.merge(run, |_| true)?;
-        }
-        total.finish(aggs, schema)?
-    } else {
-        merge_partitioned(&runs, partitions, &new_state, aggs, schema)?
-    };
-    Ok(slices(batch))
+    if groups >= PARTITION_MIN && partitions > 1 {
+        return merge_partitioned(&runs, partitions, &new_state, aggs, schema);
+    }
+    let mut total = new_state()?;
+    for run in &runs {
+        total.merge(run, |_| true)?;
+    }
+    Ok(slices(total.finish(aggs, schema)?))
 }
 
 /// Merges runs that hold many groups. The groups are divided by a hash of their key, and
@@ -1445,7 +1450,7 @@ fn merge_partitioned(
     new_state: &(impl Fn() -> Result<State> + Sync),
     aggs: &Named<AggCall>,
     schema: &Schema,
-) -> Result<RecordBatch> {
+) -> Result<BatchIter> {
     let hasher = DefaultHashBuilder::default();
     let part_of: Vec<Vec<u32>> = runs
         .par_iter()
@@ -1472,8 +1477,6 @@ fn merge_partitioned(
         .collect::<Vec<_>>();
     let merged = in_order(merged)?;
 
-    let batches: Vec<&RecordBatch> = merged.iter().map(|(batch, _)| batch).collect();
-    let all = arrow::compute::concat_batches(&batches[0].schema(), batches)?;
     let mut order: Vec<(u64, u32)> = merged
         .iter()
         .flat_map(|(_, first_seen)| first_seen)
@@ -1482,5 +1485,6 @@ fn merge_partitioned(
         .collect();
     order.par_sort_unstable();
     let rows = UInt32Array::from_iter_values(order.into_iter().map(|(_, row)| row));
-    Ok(arrow::compute::take_record_batch(&all, &rows)?)
+    let parts = Held::of(merged.into_iter().map(|(batch, _)| batch).collect())?;
+    Ok(parts.in_order_of(rows))
 }

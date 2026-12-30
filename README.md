@@ -218,7 +218,7 @@ ok
 | `biggo fmt [--check] files` | Formats code |
 | `biggo build file.bgo -o app` | Builds a standalone executable |
 | `biggo infer data.csv` | Prints the row type of a data file, so that it need not be typed |
-| `biggo help substring` | What a built-in function does |
+| `biggo help substring` | What a built-in function does; `biggo help --list` names them all |
 | `biggo lsp` | Language server for editors (errors as you type, hover, completion, formatting) |
 
 The VS Code extension is in [`editors/vscode`](editors/vscode).

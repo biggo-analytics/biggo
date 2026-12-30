@@ -32,6 +32,10 @@
 (let stock
   (call read_excel <Stock> "data/book.xlsx" (sheet: "Block") (range: "C3:D5")))
 (call print stock (|> stock (call agg (total: (call sum qty)))))
+(call print
+  (|>
+    (call read_excel <Stock> "data/book.xlsx" (sheet: "Block") (range: "C:D"))
+    (call agg (total: (call sum qty)))))
 (call explain
   (|>
     (call read_excel <Stock> "data/book.xlsx" (sheet: "Block") (range: "C3:D5"))

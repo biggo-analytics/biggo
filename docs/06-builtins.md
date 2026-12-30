@@ -709,7 +709,7 @@ Details: [Working with tables](04-tables.md)
 | Function | Meaning |
 | --- | --- |
 | `read_csv<T>(path)`, `read_csv<T>(path, delimiter = d, encoding = e, header = false, skip = n, nulls = [...])` | A table from a CSV file, which can have another delimiter than `,`, another encoding than UTF-8, lines before its header or no header, and texts that mean null |
-| `read_csv<T>(path, zone = "Asia/Bangkok")`, and so every other `read_` function | Times with an offset from UTC, `2026-01-05T09:30:00+07:00`, are read as what the clocks of the zone show. Without `zone` they are an error |
+| `read_csv<T>(path, zone = "Asia/Bangkok")`, and so every other function that reads | Times with an offset from UTC, `2026-01-05T09:30:00+07:00`, are read as what the clocks of the zone show. Without `zone` they are an error |
 | `read_parquet<T>(path)` | A table from a Parquet file |
 | `read_json<T>(path)` | A table from a file of JSON objects: one per line, or one array of them |
 | `read_csv<T>(pattern, file_name = "column")`, and so `read_json` and `read_parquet` | A table from every file that a pattern such as `"logs/*.csv"` matches; the column named takes the path of the file of each row |
@@ -955,3 +955,27 @@ write_html(totals, "out/totals.html")
   the file.
 - To choose how numbers look, format them into text first, with `format_number` or
   `format_percent`.
+
+## Keywords and operators
+
+These are not functions, but the words and signs of the language itself. They are listed here so
+that `biggo help match` and `biggo help '??'` find them.
+
+| Form | Meaning |
+| --- | --- |
+| `let name = value`, `let name: int = value` | Gives a value a [name](02-language.md#variables) |
+| `fn name(x: int) -> int { ... }` | Declares a [function](02-language.md#functions) |
+| `fn(x) { ... }` | A function without a name, to pass to [another one](02-language.md#lambda-and-functions-as-values) |
+| `type Name = { column: type, ... }` | Names a [record type](03-types.md), such as that of the rows of a file |
+| `import "file.bgo"` | Brings in the functions, variables and types of [another file](02-language.md#import) |
+| `if condition { a } else { b }` | `a` or `b`, by a [condition](02-language.md#if). It works on columns too |
+| `match value { 1 => a, 2 \| 3 => b, _ => c }` | The arm of the first [pattern](02-language.md#match) that the value fits. It works on columns too |
+| `true`, `false`, `null` | The truth values, and a [value that is missing](02-language.md#null) |
+| `a and b`, `a or b`, `not a` | Whether both, one or none of the conditions hold |
+| `x in list`, `x not in list` | Whether a list has the value |
+| `a == b`, `a != b`, `a < b`, `a <= b`, `a > b`, `a >= b` | Comparisons. Compared with null, a value gives null: use `is_null(x)` |
+| `a ?? b` | `a` if it is not null, otherwise `b` |
+| `a + b`, `a - b`, `a * b`, `a / b`, `a % b` | Arithmetic. `/` gives a fraction and `%` the remainder; `+` also joins strings and lists |
+| `x \|> f(y)` | `f(x, y)`: passes a value on to the next [step](02-language.md#pipeline) |
+
+The order in which operators bind is in [Operators](02-language.md#operators).

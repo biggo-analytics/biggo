@@ -125,6 +125,9 @@ pub struct Scan {
     /// The columns the program declared for the file.
     pub declared: Arc<Schema>,
     pub schema: Arc<Schema>,
+    /// Whether the rows are only counted. Nobody looks at what the column of `schema` holds
+    /// then, and it is not read.
+    pub counted: bool,
     pub filters: Vec<Expr>,
     /// Stop after producing this many rows.
     pub limit: Option<usize>,
@@ -424,6 +427,7 @@ impl TableOp {
                     read,
                     declared: schema.clone(),
                     schema: schema.clone(),
+                    counted: false,
                     filters: Vec::new(),
                     limit: None,
                 })
@@ -590,9 +594,12 @@ impl Plan {
                     write!(f, " {}", Quoted(query))?;
                 }
                 f.write_str(": ")?;
-                write_list(f, &scan.schema.fields, |f, field| {
-                    write!(f, "{}", Name(&field.name))
-                })?;
+                match scan.counted {
+                    true => f.write_str("no columns")?,
+                    false => write_list(f, &scan.schema.fields, |f, field| {
+                        write!(f, "{}", Name(&field.name))
+                    })?,
+                }
                 if !scan.filters.is_empty() {
                     f.write_str(" where ")?;
                     write_list(f, &scan.filters, |f, filter| write!(f, "{filter}"))?;

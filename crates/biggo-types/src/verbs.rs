@@ -9,8 +9,8 @@ use biggo_plan::{
     JoinKind, Origin, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, Zone,
     dates, text,
 };
-use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp, Date, ExprId};
+use biggo_syntax::{Name, Span};
 
 use crate::check::{ArgSrc, Call, Cx, FnHint, NameKind, Named, Place, coerce};
 use crate::guards::When;
@@ -1085,12 +1085,13 @@ impl Cx<'_> {
     fn read(&mut self, call: &Call, format: Format) -> Expr {
         let name = call.name;
         let [row_type] = call.type_args else {
-            let example = match format {
-                Format::Sqlite => "(\"app.db\", \"select id from users\")",
-                _ => "(\"file\")",
+            let (example, infer) = match format {
+                Format::Sqlite => ("(\"app.db\", \"select id from users\")", "app.db users"),
+                _ => ("(\"file\")", "file"),
             };
             let message = format!(
-                "`{name}` needs the row type of the data, as in `{name}<{{id: int}}>{example}`"
+                "`{name}` needs the row type of the data, as in `{name}<{{id: int}}>{example}`; \
+                 the command `biggo infer {infer}` writes it"
             );
             return self.error(call.span, message);
         };
@@ -2874,6 +2875,95 @@ impl Cx<'_> {
         Some(keys)
     }
 
+    /// What is wrong with the `on` of a join, if it is something other than the names of
+    /// columns that both tables have: which part of it, and what to write.
+    fn unshared(&self, on: ExprId, left: &Schema, right: &Schema) -> Option<(ExprId, String)> {
+        let (mut pairs, mut compared) = (Vec::new(), false);
+        for value in self.one_or_many(on) {
+            let message = match self.ast.expr(value) {
+                // Whoever is about to write the name wants to see those that there are.
+                ast::Expr::Name(_) if self.asked_at(self.ast.span(value)) => return None,
+                ast::Expr::Name(name) => {
+                    let name = self.text(*name);
+                    pairs.push((name.clone(), name.clone()));
+                    let all = |schema: &Schema| schema.names().cloned().collect::<Vec<_>>();
+                    let (which, are, names) = match (left.field(&name), right.field(&name)) {
+                        (Some(_), Some(_)) => continue,
+                        (Some(_), None) => ("the right one has no", "its columns are", all(right)),
+                        (None, Some(_)) => ("the left one has no", "its columns are", all(left)),
+                        (None, None) => {
+                            let mut shared = all(left);
+                            shared.retain(|name| right.field(name).is_some());
+                            ("neither has a", "both have", shared)
+                        }
+                    };
+                    let names: Vec<&str> = names.iter().map(|name| &**name).collect();
+                    let instead = names::instead(&name, are, names.into_iter());
+                    format!(
+                        "`on` names a column of both tables, as `left_on` and `right_on` do for \
+                         a key with two names, and {which} column `{name}`{instead}"
+                    )
+                }
+                ast::Expr::Binary { .. } if self.equal_names(value, &mut pairs) => {
+                    compared = true;
+                    continue;
+                }
+                ast::Expr::Binary { .. } => "`join` pairs the rows whose keys are equal, and `on` \
+                                             names the keys; any other condition goes into a \
+                                             `where` after it"
+                    .to_string(),
+                ast::Expr::Str(text) if left.field(text).and(right.field(text)).is_some() => {
+                    names::in_quotes(text)
+                }
+                ast::Expr::Str(_) => "`join` takes column names without quotes".to_string(),
+                _ => "`join` takes column names here; compute the column with `derive` first"
+                    .to_string(),
+            };
+            return Some((value, message));
+        }
+        if !compared {
+            return None;
+        }
+        // `on = id == customer` says which columns are meant, and so the message can.
+        let (mut of_left, mut of_right) = (Vec::new(), Vec::new());
+        for (one, other) in pairs {
+            let turned = left.field(&one).is_none() && left.field(&other).is_some();
+            let (l, r) = if turned { (other, one) } else { (one, other) };
+            of_left.push(Name(&l).to_string());
+            of_right.push(Name(&r).to_string());
+        }
+        let list = |names: &[String]| match names {
+            [name] => name.clone(),
+            names => format!("[{}]", names.join(", ")),
+        };
+        let message = match of_left == of_right {
+            true => format!("`on` names the keys: write `on = {}`", list(&of_left)),
+            false => format!(
+                "`on` names columns that both tables have; for these write \
+                 `left_on = {}, right_on = {}`",
+                list(&of_left),
+                list(&of_right)
+            ),
+        };
+        Some((on, message))
+    }
+
+    /// Whether a condition is `a == b`, or several of them joined by `and`, whose names go
+    /// into `pairs`.
+    fn equal_names(&self, value: ExprId, pairs: &mut Vec<(Arc<str>, Arc<str>)>) -> bool {
+        let ast::Expr::Binary { op, lhs, rhs } = self.ast.expr(value) else {
+            return false;
+        };
+        match (op, self.ast.expr(*lhs), self.ast.expr(*rhs)) {
+            (BinaryOp::And, ..) => self.equal_names(*lhs, pairs) && self.equal_names(*rhs, pairs),
+            (BinaryOp::Eq, ast::Expr::Name(one), ast::Expr::Name(other)) => {
+                pairs.push((self.text(*one), self.text(*other)));
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn verb_join(&mut self, call: &Call) -> Expr {
         let Some((left, left_schema)) = self.table_arg(call, 0) else {
             return Expr::error(call.span);
@@ -2931,10 +3021,16 @@ impl Cx<'_> {
         }
         let shared = on.is_some();
         let (left_keys, right_keys) = match (on, left_on, right_on) {
-            (Some(on), None, None) => (
-                self.key_columns(call, &left_schema, on),
-                self.key_columns(call, &right_schema, on),
-            ),
+            (Some(on), None, None) => {
+                if let Some((value, message)) = self.unshared(on, &left_schema, &right_schema) {
+                    let span = self.ast.span(value);
+                    return self.error(span, message);
+                }
+                (
+                    self.key_columns(call, &left_schema, on),
+                    self.key_columns(call, &right_schema, on),
+                )
+            }
             (None, Some(left_on), Some(right_on)) => (
                 self.key_columns(call, &left_schema, left_on),
                 self.key_columns(call, &right_schema, right_on),

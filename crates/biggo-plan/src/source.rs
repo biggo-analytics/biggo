@@ -1,5 +1,7 @@
 //! Where a call such as `read_sql` reads from: a file, or a database server named by a URL.
 
+use std::path::Path;
+
 use crate::plan::Format;
 
 /// A database server.
@@ -19,12 +21,7 @@ pub fn server(source: &str) -> Result<Option<Server>, String> {
     // An address that comes from the environment may have a line break at its end.
     let trimmed = source.trim();
     let Some((scheme, rest)) = with_scheme(trimmed) else {
-        // The way to write an address without `://`: `host=db user=app password=...`.
-        let settings = trimmed.to_ascii_lowercase();
-        if ["password=", "passwd=", "pwd="]
-            .iter()
-            .any(|name| settings.contains(name))
-        {
+        if meant_as_address(trimmed) {
             return Err(format!("this is not the path of a file. {ADDRESSES}"));
         }
         return Ok(None);
@@ -44,6 +41,19 @@ pub fn server(source: &str) -> Result<Option<Server>, String> {
         address: format!("{scheme}://{}", escaped(rest)),
         shown: format!("{scheme}://{}", hidden(rest)),
     }))
+}
+
+/// Whether a text without `://` is an address that somebody wrote in another way, or not to the
+/// end: `host=db user=app password=...`, `postgres:app:secret@db/shop`, `app:secret@db/shop`.
+fn meant_as_address(text: &str) -> bool {
+    let small = text.to_ascii_lowercase();
+    let holds = |names: &[&str]| names.iter().any(|name| small.contains(name));
+    let begins = |names: &[&str]| names.iter().any(|name| small.starts_with(name));
+    // A single letter is the drive of a path.
+    let login = |(user, rest): (&str, &str)| user.len() > 1 && rest.contains('@');
+    holds(&["password=", "passwd=", "pwd="])
+        || begins(&["postgres:", "postgresql:", "mysql:", "mariadb:"])
+        || text.split_once(':').is_some_and(login) && !Path::new(text).exists()
 }
 
 const ADDRESSES: &str = "The address of a server is written \
@@ -191,6 +201,8 @@ mod tests {
     fn a_server_is_told_from_a_file() {
         assert_eq!(server("data/shop.db"), Ok(None));
         assert_eq!(server("C://data/shop.db"), Ok(None));
+        assert_eq!(server("C:\\me@work\\shop.db"), Ok(None));
+        assert_eq!(server("me@work/shop.db"), Ok(None));
         let found = known("postgres://db.example.com/shop");
         assert_eq!(found.format, Format::Postgres);
         assert_eq!(found.address, "postgres://db.example.com/shop");
@@ -211,6 +223,9 @@ mod tests {
             "sqlite:///data/s3cret.db",
             "host=db user=app password=s3cret",
             "Server=db;Uid=app;Pwd=s3cret",
+            "postgres:app:s3cret@db/shop",
+            "MySQL:/app:s3cret@db/shop",
+            "app:s3cret@db/shop",
         ] {
             let message = server(source).unwrap_err();
             assert!(!message.contains("s3cret"), "{message}");

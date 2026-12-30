@@ -36,10 +36,10 @@ const DAY_SECONDS: f64 = 86_400.0;
 const EXACT: i64 = 1 << 53;
 
 /// The row and the column of a cell that is named as Excel names it, counted from 0: `B7` is
-/// the second column of the seventh row.
-fn cell_at(name: &str) -> Option<(u32, u32)> {
-    let digits = name.find(|c: char| c.is_ascii_digit())?;
-    let (letters, row) = name.split_at(digits);
+/// the second column of the seventh row. `B`, the name of a column, has no row.
+fn cell_at(name: &str) -> Option<(Option<u32>, u32)> {
+    let digits = name.find(|c: char| c.is_ascii_digit());
+    let (letters, row) = name.split_at(digits.unwrap_or(name.len()));
     if letters.is_empty() || letters.len() > 3 {
         return None;
     }
@@ -48,20 +48,29 @@ fn cell_at(name: &str) -> Option<(u32, u32)> {
         let place = u32::from(letter.to_ascii_uppercase()).checked_sub(u32::from('A'))?;
         column = column * 26 + (place < 26).then_some(place + 1)?;
     }
-    let row: u32 = row.parse().ok().filter(|&row| row > 0)?;
-    Some((row - 1, column - 1))
+    let row = match row {
+        "" => None,
+        row => Some(row.parse::<u32>().ok()?.checked_sub(1)?),
+    };
+    Some((row, column - 1))
 }
 
-/// The two corners of a range written as `B3:F200`.
+/// The two corners of a range written as `B3:F200`. Where a row is left out, as in `B:F` and
+/// in `B3:F`, the block begins with the first row of the sheet, or goes on to the last.
 fn corners(range: &str) -> Result<((u32, u32), (u32, u32))> {
-    let parsed = range
-        .split_once(':')
-        .and_then(|(from, to)| Some((cell_at(from.trim())?, cell_at(to.trim())?)));
+    let parsed = range.split_once(':').and_then(|(from, to)| {
+        let (top, left) = cell_at(from.trim())?;
+        let (bottom, right) = cell_at(to.trim())?;
+        Some((
+            (top.unwrap_or(0), left),
+            (bottom.unwrap_or(u32::MAX), right),
+        ))
+    });
     match parsed {
         Some((from, to)) if from.0 <= to.0 && from.1 <= to.1 => Ok((from, to)),
         _ => Err(Error::new(format!(
-            "`range` names the first and the last cell of a block, as in \"B3:F200\"; \
-             found {}",
+            "`range` names the first and the last cell of a block, as in \"B3:F200\", or its \
+             first and last column, as in \"B:F\"; found {}",
             Quoted(range)
         ))),
     }
@@ -714,13 +723,15 @@ mod tests {
             ("XFD1048576", (1_048_575, 16_383)),
         ];
         for (name, place) in cells {
-            assert_eq!(cell_at(name), Some(place), "{name}");
+            let (row, column) = place;
+            assert_eq!(cell_at(name), Some((Some(row), column)), "{name}");
         }
-        for bad in ["", "7", "B", "B0", "7B", "ABCD1", "B-1", "é1"] {
+        assert_eq!(cell_at("AA"), Some((None, 26)));
+        for bad in ["", "7", "B0", "7B", "ABCD1", "ABCD", "B-1", "é1"] {
             assert_eq!(cell_at(bad), None, "{bad}");
         }
         for column in [0, 25, 26, 51, 52, 701, 702, 16_383] {
-            assert_eq!(cell_at(&cell_name((4, column))), Some((4, column)));
+            assert_eq!(cell_at(&cell_name((4, column))), Some((Some(4), column)));
         }
     }
 
@@ -728,7 +739,9 @@ mod tests {
     fn a_range_has_two_corners() {
         assert_eq!(corners("B3:F200").unwrap(), ((2, 1), (199, 5)));
         assert_eq!(corners(" a1 : a1 ").unwrap(), ((0, 0), (0, 0)));
-        for bad in ["B3", "F200:B3", "B3:", "B:F", "B3:F200:G1"] {
+        assert_eq!(corners("B:F").unwrap(), ((0, 1), (u32::MAX, 5)));
+        assert_eq!(corners("B3:F").unwrap(), ((2, 1), (u32::MAX, 5)));
+        for bad in ["B3", "F200:B3", "B3:", ":B3", "F:B", "B3:F200:G1"] {
             assert!(corners(bad).is_err(), "{bad}");
         }
     }

@@ -15,15 +15,16 @@ use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64
 use arrow::row::{RowConverter, Rows, SortField};
 use biggo_plan::dates::DAY;
 use biggo_plan::{
-    AggCall, BinaryOp, DataType, Expr, ExprKind, Field, Scalar, Schema, SortKey, WindowCall,
-    WindowFn, scalar,
+    AggCall, BinaryOp, DataType, Expr, ExprKind, Scalar, Schema, SortKey, WindowCall, WindowFn,
+    scalar,
 };
 use rayon::prelude::*;
 
 use crate::aggregate::aggregate_groups;
 use crate::convert::{DECIMAL_PRECISION, arrow_type, batch as make_batch, decimals};
-use crate::expr::{canonical, eval_array};
-use crate::ops::{concat, par_map, slices, sort_indices};
+use crate::expr::canonical;
+use crate::held::Held;
+use crate::ops::{par_map, slices, sort_indices};
 use crate::{BatchIter, Error, Result, in_order};
 
 /// For each position in sorted order, whether its row differs from the previous row in the
@@ -322,17 +323,17 @@ fn sort_keys(values: &ArrayRef) -> Result<Rows> {
     Ok(RowConverter::new(vec![field])?.convert_columns(std::slice::from_ref(values))?)
 }
 
-/// Computes one window function. `sorted` maps positions to input rows; the result has one
-/// value per position.
+/// Computes one window function of `argument`, which has a value for each input row. `sorted`
+/// maps positions to input rows; the result has one value per position.
 fn compute(
     call: &WindowCall,
-    batch: &RecordBatch,
+    argument: Option<&ArrayRef>,
     sorted: &UInt32Array,
     layout: &Layout,
 ) -> Result<ArrayRef> {
     let rows = sorted.len();
-    let values = match &call.arg {
-        Some(arg) => Some(take(&eval_array(arg, batch)?, sorted, None)?),
+    let values = match argument {
+        Some(argument) => Some(take(argument, sorted, None)?),
         None => None,
     };
     let argument = || {
@@ -626,8 +627,19 @@ pub fn window(
     if over.partition.is_empty() && over.order.is_empty() && funcs.iter().all(numbers_rows) {
         return Ok(numbered(input, funcs.len(), schema.clone()));
     }
-    let batch = concat(input, input_schema)?;
-    Ok(slices(with_functions(&batch, over, funcs, schema)?))
+    let mut held = Held::new(input, input_schema)?;
+    let computed = functions(&mut held, over, funcs)?;
+    // The rows stay as they are. Each batch of them gets its part of the new columns.
+    let mut first = 0;
+    let batches = held.batches().iter().map(|batch| {
+        let rows = batch.num_rows();
+        let mut columns = batch.columns().to_vec();
+        columns.extend(computed.iter().map(|column| column.slice(first, rows)));
+        first += rows;
+        make_batch(schema, columns, rows)
+    });
+    let batches = batches.collect::<Result<Vec<_>>>()?;
+    Ok(Box::new(batches.into_iter().flat_map(slices)))
 }
 
 /// The rows as they come, with `count` columns that number them from 1. The table need not be
@@ -692,7 +704,6 @@ pub fn first_of_each(
     over: &Over,
     funcs: &Funcs,
     condition: &Expr,
-    input_schema: &Schema,
 ) -> Result<BatchIter> {
     // A row that is left may get another number than it has among all rows. The condition
     // must not stop the program because of it.
@@ -701,14 +712,11 @@ pub fn first_of_each(
         return Ok(input);
     };
     let func = funcs[func].clone();
-    let mut fields = input_schema.fields.clone();
-    fields.push(Field::new(func.0.clone(), func.1.ty));
-    let schema = Schema::new(fields);
     let over = over.clone();
     let first = move |batch: RecordBatch| -> Result<RecordBatch> {
-        let numbered = with_functions(&batch, &over, std::slice::from_ref(&func), &schema)?;
-        let numbers = numbered.column(numbered.num_columns() - 1);
-        let numbers = numbers.as_primitive::<Int64Type>().values();
+        let mut held = Held::of(vec![batch.clone()])?;
+        let numbers = functions(&mut held, &over, std::slice::from_ref(&func))?;
+        let numbers = numbers[0].as_primitive::<Int64Type>().values();
         let keep: Vec<bool> = numbers.iter().map(|number| *number <= most).collect();
         Ok(filter_record_batch(&batch, &BooleanArray::from(keep))?)
     };
@@ -727,21 +735,20 @@ pub fn first_of_each(
     ))
 }
 
-/// The rows of `batch`, in their order, with a column for each function.
-fn with_functions(
-    batch: &RecordBatch,
+/// A column for each function, with a value for each of the rows that `held` has.
+fn functions(
+    held: &mut Held,
     Over { partition, order }: &Over,
     funcs: &Funcs,
-    schema: &Schema,
-) -> Result<RecordBatch> {
-    let rows = batch.num_rows();
+) -> Result<Vec<ArrayRef>> {
+    let rows = held.rows();
     let mut partition_columns = Vec::with_capacity(partition.len());
     for expr in partition {
-        partition_columns.push(eval_array(expr, batch)?);
+        partition_columns.push(held.eval(expr)?);
     }
     let mut order_columns = Vec::with_capacity(order.len());
     for key in order {
-        order_columns.push(eval_array(&key.expr, batch)?);
+        order_columns.push(held.eval(&key.expr)?);
     }
     let options = |descending, nulls_first| SortOptions {
         descending,
@@ -753,7 +760,7 @@ fn with_functions(
     let by_order = order_columns.iter().zip(order);
     let by_order =
         by_order.map(|(column, key)| (column.clone(), options(key.descending, key.nulls_first)));
-    let sorted = sort_indices(batch, by_partition.chain(by_order), None)?;
+    let sorted = sort_indices(rows, by_partition.chain(by_order), None)?;
 
     let new_partition = changes(&partition_columns, &sorted)?;
     let order_changes = match order_columns.is_empty() {
@@ -770,9 +777,22 @@ fn with_functions(
     }
     let positions = UInt32Array::from(positions);
 
+    let mut arguments: Vec<Option<ArrayRef>> = Vec::with_capacity(funcs.len());
+    for (at, (_, call)) in funcs.iter().enumerate() {
+        let same = funcs[..at]
+            .iter()
+            .position(|(_, other)| other.arg == call.arg);
+        arguments.push(match (&call.arg, same) {
+            (_, Some(same)) => arguments[same].clone(),
+            (Some(arg), None) => Some(held.eval(arg).map_err(|err| err.at(call.origin))?),
+            (None, None) => None,
+        });
+    }
+
     // The functions do not depend on each other: each is computed on a core of its own.
-    let computed = funcs.par_iter().map(|(_, call)| -> Result<ArrayRef> {
-        let computed = compute(call, batch, &sorted, &layout);
+    let computed = funcs.par_iter().zip(&arguments);
+    let computed = computed.map(|((_, call), argument)| -> Result<ArrayRef> {
+        let computed = compute(call, argument.as_ref(), &sorted, &layout);
         let in_sorted_order = canonical(computed.map_err(|err| err.at(call.origin))?);
         let mut column = take(&in_sorted_order, &positions, None)?;
         if call.ty.dtype == DataType::Date && column.data_type() != &ArrowType::Date32 {
@@ -780,7 +800,5 @@ fn with_functions(
         }
         Ok(column)
     });
-    let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-    columns.extend(in_order(computed.collect())?);
-    make_batch(schema, columns, rows)
+    in_order(computed.collect())
 }

@@ -118,18 +118,42 @@ fn rejects_bad_usage() {
     let (_, stderr, code) = biggo(&["run"], "");
     assert!(stderr.starts_with("biggo run: expected a file"), "{stderr}");
     assert_eq!(code, Some(2));
-    let (_, stderr, code) = biggo(&["check", "a.bgo", "b.bgo"], "");
+    let (_, stderr, code) = biggo(&["check"], "");
     assert!(
-        stderr.starts_with("biggo check: expected exactly one file"),
+        stderr.starts_with("biggo check: expected at least one file"),
         "{stderr}"
     );
     assert_eq!(code, Some(2));
     let (_, stderr, code) = biggo(&["frobnicate"], "");
     assert!(
-        stderr.starts_with("biggo: unknown command `frobnicate`"),
+        stderr
+            .starts_with("biggo: unknown command `frobnicate`\n\nusage: biggo <command> [args]\n"),
         "{stderr}"
     );
     assert_eq!(code, Some(2));
+    let known = [
+        ("chek", "did you mean `check`?"),
+        (
+            "testdata/sales.bgo",
+            "a program is run with `biggo run testdata/sales.bgo`",
+        ),
+    ];
+    for (command, advice) in known {
+        let (_, stderr, code) = biggo(&[command], "");
+        let expected = format!("biggo: unknown command `{command}`; {advice}\n");
+        assert_eq!((stderr, code), (expected, Some(2)));
+    }
+}
+
+#[test]
+fn the_usage_is_the_one_in_the_documentation() {
+    let (usage, stderr, code) = biggo(&["help"], "");
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    assert!(snapshot("docs/07-tools.md").contains(&usage), "{usage}");
+    for asked in [&["run", "--help"][..], &["fmt", "-h"], &["help", "check"]] {
+        let answer = biggo(asked, "");
+        assert_eq!(answer, (usage.clone(), String::new(), Some(0)), "{asked:?}");
+    }
 }
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -138,12 +162,37 @@ fn snapshot(path: &str) -> String {
     std::fs::read_to_string(format!("{ROOT}/{path}")).unwrap()
 }
 
+/// A directory for the files of one test, which goes when the test has passed.
+struct Scratch(std::path::PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for Scratch {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 /// A fresh directory for the files of one test.
-fn scratch(name: &str) -> std::path::PathBuf {
+fn scratch(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("biggo-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 #[test]
@@ -189,7 +238,7 @@ write_csv(t, \"out.csv\")
 #[test]
 #[cfg(unix)]
 fn a_stopped_program_leaves_no_file() {
-    use std::os::unix::process::ExitStatusExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
     let folder = scratch("stopped");
     let program = folder.join("p.bgo");
     let source = "\
@@ -202,10 +251,16 @@ write_csv(join(few, few |> select(k, j = i), on = k), \"out.csv\")
         entries.any(|entry| entry.unwrap().path().extension() == Some("partial".as_ref()))
     };
     for signal in [libc::SIGTERM, libc::SIGINT] {
-        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_biggo"))
-            .args(["run", program.to_str().unwrap()])
-            .spawn()
-            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_biggo"));
+        command.args(["run", program.to_str().unwrap()]);
+        // Whoever runs the tests in the background may have them ignore Ctrl-C.
+        let heed = move || {
+            // SAFETY: the call takes a signal and one of its two standard answers.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+            Ok(())
+        };
+        // SAFETY: a process that has just been split off may call `signal`.
+        let mut child = unsafe { command.pre_exec(heed) }.spawn().unwrap();
         while !partial() {
             let ended = child.try_wait().unwrap();
             assert!(ended.is_none(), "it ended on its own: {ended:?}");
@@ -316,6 +371,53 @@ fn check_reports_type_errors() {
         biggo(&["check", "testdata/sales.bgo"], ""),
         (String::new(), String::new(), Some(0))
     );
+}
+
+#[test]
+fn check_and_fmt_take_files_and_folders() {
+    let dir = scratch("folders");
+    let files = [
+        ("good.bgo", "print(1)\n"),
+        ("notes.txt", "not a program"),
+        ("lib/bad.bgo", "print(nope)\n"),
+        ("lib/.old/bad.bgo", "print(nope)\n"),
+        ("target/bad.bgo", "print(nope)\n"),
+        ("untidy.bgo", "print( 2 )\n"),
+    ];
+    for (name, text) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let folder = shown_path(&dir);
+    let errors = |stderr: &str| {
+        let errors = stderr.lines().filter(|line| line.contains(" error in "));
+        errors.map(String::from).collect::<Vec<_>>()
+    };
+
+    let (_, stderr, code) = biggo(&["check", &folder], "");
+    let bad = format!("1 error in {folder}/lib/bad.bgo");
+    assert_eq!((errors(&stderr), code), (vec![bad.clone()], Some(1)));
+    // The files after a bad one are checked too.
+    let (bad_file, good) = (
+        format!("{folder}/lib/bad.bgo"),
+        format!("{folder}/good.bgo"),
+    );
+    let (_, stderr, code) = biggo(&["check", &bad_file, &good, &bad_file], "");
+    assert_eq!((errors(&stderr), code), (vec![bad.clone(), bad], Some(1)));
+
+    let untidy = format!("{folder}/untidy.bgo");
+    let (stdout, _, code) = biggo(&["fmt", "--check", &folder], "");
+    assert_eq!((stdout, code), (format!("{untidy}\n"), Some(1)));
+    let (stdout, stderr, code) = biggo(&["fmt", &folder], "");
+    assert_eq!((&*stdout, &*stderr, code), ("", "", Some(0)));
+    assert_eq!(std::fs::read_to_string(&untidy).unwrap(), "print(2)\n");
+
+    let empty = format!("{folder}/empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (_, stderr, code) = biggo(&["check", &empty], "");
+    let nothing = format!("biggo check: no `.bgo` file in {empty}\n");
+    assert_eq!((stderr, code), (nothing, Some(0)));
 }
 
 #[test]
@@ -434,6 +536,48 @@ fn build_makes_a_standalone_executable() {
         "{stderr}"
     );
     assert_eq!(code, Some(1));
+}
+
+#[test]
+fn build_replaces_only_what_it_made() {
+    let dir = scratch("build-over");
+    let build = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_biggo"))
+            .current_dir(&dir)
+            .arg("build")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        (stderr, output.status.code())
+    };
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    // The executable would have the name of the program.
+    std::fs::write(dir.join("report"), "print(1)\n").unwrap();
+    let message = "biggo: report is part of the program; name another file for the executable \
+                   with `-o`\n";
+    assert_eq!(build(&["report"]), (message.to_string(), Some(1)));
+    assert_eq!(
+        build(&["report", "-o", "report"]),
+        (message.to_string(), Some(1))
+    );
+    assert_eq!(read("report"), b"print(1)\n");
+    // Or that of another file.
+    std::fs::write(dir.join("sales.bgo"), "print(1)\n").unwrap();
+    std::fs::write(dir.join("sales"), "keep me\n").unwrap();
+    let message = "biggo: sales is there already, and `biggo build` did not make it; name the \
+                   file for the executable with `-o`\n";
+    assert_eq!(build(&["sales.bgo"]), (message.to_string(), Some(1)));
+    assert_eq!(read("sales"), b"keep me\n");
+    // A name that is given is meant, and an executable of an earlier time makes room.
+    assert_eq!(
+        build(&["sales.bgo", "-o", "sales"]),
+        (String::new(), Some(0))
+    );
+    std::fs::write(dir.join("sales.bgo"), "print(2)\n").unwrap();
+    assert_eq!(build(&["sales.bgo"]), (String::new(), Some(0)));
+    let output = Command::new(dir.join("sales")).output().unwrap();
+    assert_eq!(output.stdout, b"2\n");
 }
 
 #[test]
@@ -838,6 +982,16 @@ fn help_describes_a_builtin_function() {
         "{stderr}"
     );
     assert_eq!((stdout.as_str(), code), ("", Some(1)));
+
+    let (stdout, _, code) = biggo(&["help", "??"], "");
+    let entry = "Keywords and operators:\n  a ?? b\n    a if it is not null, otherwise b\n";
+    assert!(stdout.starts_with(entry) && code == Some(0), "{stdout}");
+    let (stdout, _, code) = biggo(&["help", "--list", "window"], "");
+    let entry = "Window function:\n  row_number()\n";
+    assert!(stdout.starts_with(entry) && code == Some(0), "{stdout}");
+    let (_, stderr, code) = biggo(&["help", "--list", "colours"], "");
+    let answer = "biggo help: there is no group `colours`; the groups are ";
+    assert!(stderr.starts_with(answer) && code == Some(1), "{stderr}");
 }
 
 /// `biggo help` knows every function that the checker does.
@@ -896,6 +1050,13 @@ error: undefined name `y`
     // Asking for a type defines nothing: `y` is still unknown afterwards.
     assert!(stderr.starts_with(complaints), "{stderr}");
     assert_eq!(code, Some(0));
+
+    // The words of other languages work too, until the session gives them a meaning.
+    let (stdout, stderr, code) = biggo(&["repl"], "help\nexit()\nprint(\"not reached\")\n");
+    assert!(stdout.starts_with(":help ") && !stdout.contains("not reached"));
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    let (stdout, stderr, code) = biggo(&["repl"], "let quit = 5\nquit\nquit + 1\n");
+    assert_eq!((&*stdout, &*stderr, code), ("5\n6\n", "", Some(0)));
 }
 
 /// Runs a one-line program from the root of the project and gives what it wrote as an error.
@@ -962,8 +1123,10 @@ fn files_that_do_not_fit_their_options_are_explained() {
             format!("error: {data}/book.xlsx has no sheet \"Nope\"; its sheets are Sales, Plain, สาขา, Block"),
         ),
         (
-            format!("print(read_excel<{{ id: int }}>(\"{data}/book.xlsx\", range = \"B:F\"))"),
-            "error: `range` names the first and the last cell of a block, as in \"B3:F200\"; found \"B:F\"".to_string(),
+            format!("print(read_excel<{{ id: int }}>(\"{data}/book.xlsx\", range = \"F:B\"))"),
+            "error: `range` names the first and the last cell of a block, as in \"B3:F200\", or its \
+             first and last column, as in \"B:F\"; found \"F:B\""
+                .to_string(),
         ),
         (
             format!("print(read_excel<{{ id: int }}>(\"{data}/missing.xlsx\"))"),
@@ -1036,15 +1199,18 @@ fn infer_writes_the_row_type_of_a_file() {
         "",
     );
     let expected = "\
+// \"NA\" and \"-\" seem to stand for missing values, and `nulls` names them; \
+that makes null of them in `region`, `note` too
 type ReportTitle = {
   id: int,
-  region: string,
-  units: string?,
-  price: string,
+  region: string?,
+  units: int?,
+  price: float?,
   note: string?,
 }
 
-let report_title = read_csv<ReportTitle>(\"testdata/run/data/report_title.csv\", skip = 3)
+let report_title = read_csv<ReportTitle>(\"testdata/run/data/report_title.csv\", skip = 3, \
+nulls = [\"NA\", \"-\"])
 ";
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
@@ -1123,7 +1289,7 @@ let items = read_json<Items>(\"testdata/run/data/items.json\")
     assert_eq!(code, Some(1));
     let (_, stderr, code) = biggo(&["infer"], "");
     assert!(
-        stderr.starts_with("biggo infer: expected one file\n\nusage: biggo infer"),
+        stderr.starts_with("biggo infer: expected a file\n\nusage: biggo infer"),
         "{stderr}"
     );
     assert_eq!(code, Some(2));
@@ -1210,6 +1376,77 @@ fn what_infer_writes_runs() {
         ),
         "{stderr}"
     );
+}
+
+/// What `infer` says of columns that no type reads as they are is what a program can call.
+#[test]
+fn what_infer_says_of_a_column_reads_it() {
+    let dir = scratch("infer-calls");
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_biggo"));
+        let output = command.args(args).current_dir(&dir).output().unwrap();
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        (text(output.stdout), text(output.stderr))
+    };
+    std::fs::create_dir(dir.join("orders")).unwrap();
+    let january = "id,paid,share,open,qty\n1,13/01/2026,12.5%,Yes,5\n2,N/A,3%,No,TBD\n";
+    let february = "qty,id,paid,share,open,note\n7,3,05/02/2026,100%,No,x\n8,4,14/02/2026,0%,No,\n";
+    std::fs::write(dir.join("orders/2026-01.csv"), january).unwrap();
+    std::fs::write(dir.join("orders/2026-02.csv"), february).unwrap();
+    let (program, stderr) = run(&["infer", "orders/*.csv"]);
+    let expected = "\
+// 2 files match, and the types are those that fit all of them
+// `note` is not in orders/2026-01.csv, and is left out
+// `paid` holds dates written like 13/01/2026: parse_date(paid, \"%d/%m/%Y\") reads them
+// `share` holds numbers written like 12.5%: parse_number(share) reads that one as 0.125
+// `open` holds truth values written like Yes: to_bool(open) reads them
+// `qty` is an int but for \"TBD\" in orders/2026-01.csv, line 3: \
+try_to_int(qty) makes null of that
+// \"N/A\" seems to stand for a missing value, and `nulls` names it
+type Orders = {
+  id: int,
+  paid: string?,
+  share: string,
+  open: string,
+  qty: string,
+}
+
+let orders = read_csv<Orders>(\"orders/*.csv\", nulls = [\"N/A\"])
+";
+    assert_eq!((program.as_str(), stderr.as_str()), (expected, ""));
+    let calls = "\
+orders
+  |> derive(paid = parse_date(paid, \"%d/%m/%Y\"), share = parse_number(share),
+            open = to_bool(open), qty = try_to_int(qty))
+  |> agg(last = max(paid), share = sum(share), open = count_if(open), qty = sum(qty))
+  |> print()
+";
+    let (stdout, stderr) = run(&["run", "-e", &format!("{program}{calls}")]);
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("| 2026-02-14 | 1.155 |    1 |  20 |"),
+        "{stdout}"
+    );
+
+    // What stands for a missing value can be named, and hides no type then.
+    let (program, _) = run(&["infer", "orders/2026-01.csv", "--nulls", "TBD,x"]);
+    assert!(
+        program.contains("  qty: int?,\n") && program.contains("nulls = [\"TBD\", \"x\", \"N/A\"]"),
+        "{program}"
+    );
+
+    // One call reads files of one kind only.
+    std::fs::write(dir.join("orders/2026-03.csv"), "id;paid\n5;1\n").unwrap();
+    let (stdout, stderr) = run(&["infer", "orders/*.csv"]);
+    assert!(
+        stdout.is_empty()
+            && stderr.contains(
+                "orders/2026-01.csv has \",\" between its columns, and orders/2026-03.csv has \";\""
+            ),
+        "{stderr}"
+    );
+    let (_, stderr) = run(&["infer", "orders/2027*.csv"]);
+    assert_eq!(stderr, "biggo infer: no file matches orders/2027*.csv\n");
 }
 
 /// The names in a data file are written by whoever made the file. However odd they are, the

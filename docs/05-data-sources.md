@@ -611,7 +611,7 @@ The named arguments of `read_excel`:
 | Argument | Default | Meaning |
 | --- | --- | --- |
 | `sheet` | the first sheet | The name of the sheet |
-| `range` | all of the sheet | The block of cells that holds the table, by its first and last cell: `"B3:F200"` |
+| `range` | all of the sheet | The block of cells that holds the table, by its first and last cell: `"B3:F200"`. `"B3:F"` goes on to the last row, and `"B:F"` is all of the columns |
 | `skip` | `0` | The number of rows of the sheet to pass over before the header, empty ones included: the header is in row `skip` + 1. With `range`, they are the rows of the block |
 | `header` | `true` | Whether the first row names the columns; with `header = false` they are the columns of the row type, in order |
 | `nulls` | `[]` | Texts that mean null, besides an empty cell |

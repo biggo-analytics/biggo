@@ -2,6 +2,7 @@
 //! operators of the plan.
 
 mod aggregate;
+mod columns;
 mod compare;
 mod connect;
 mod convert;
@@ -13,6 +14,7 @@ mod excel;
 mod expr;
 mod fields;
 mod guard;
+mod held;
 mod histogram;
 pub mod infer;
 mod join;
@@ -21,6 +23,7 @@ mod keys;
 mod mapped;
 mod math;
 mod ops;
+mod parts;
 mod print;
 mod report;
 mod row_groups;
@@ -29,6 +32,7 @@ mod scan;
 mod stop;
 mod text;
 mod window;
+mod written;
 
 pub use compare::{Difference, difference};
 pub use database::write_server;
@@ -70,6 +74,8 @@ pub struct Error {
     pub origin: Origin,
     /// What else helps to find the cause, such as the row.
     pub notes: Vec<String>,
+    /// Whether it is about many rows together, so that no one of them is to blame.
+    pub(crate) of_many: bool,
 }
 
 impl Error {
@@ -78,6 +84,20 @@ impl Error {
             message: message.into(),
             origin: Origin::default(),
             notes: Vec::new(),
+            of_many: false,
+        }
+    }
+
+    /// The texts of a column are held in one piece for each batch of rows, up to 2 GB.
+    pub(crate) fn too_much_text() -> Self {
+        let message = format!(
+            "the texts of a column take more than 2 GB in a few rows ({} at most), which is too \
+             much to hold together",
+            scan::BATCH_ROWS
+        );
+        Self {
+            of_many: true,
+            ..Self::new(message)
         }
     }
 
@@ -109,11 +129,27 @@ pub fn start_workers() {
 /// said in the same words on every system, and not in those of the system.
 pub(crate) fn open(path: &Path, shown: &str) -> Result<File> {
     File::open(path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => {
-            Error::new(format!("cannot open {shown}: there is no such file"))
-        }
+        std::io::ErrorKind::NotFound => no_such_file(path, shown),
         _ => Error::new(format!("cannot open {shown}: {err}")),
     })
+}
+
+pub(crate) fn no_such_file(path: &Path, shown: &str) -> Error {
+    let place = looked_in(path, shown);
+    Error::new(format!("cannot open {shown}: there is no such file{place}"))
+}
+
+/// Where a file was looked for, unless `shown`, its name in messages, says so already. The
+/// paths in a program start at the folder of the program, wherever it is run from.
+pub(crate) fn looked_in(path: &Path, shown: &str) -> String {
+    let path = biggo_plan::shown_path(path);
+    match path
+        .strip_suffix(shown)
+        .map(|path| path.trim_end_matches('/'))
+    {
+        None | Some("") => String::new(),
+        Some(folder) => format!(" in `{folder}`, the folder of the program"),
+    }
 }
 
 impl fmt::Display for Error {
@@ -130,6 +166,7 @@ impl From<ArrowError> for Error {
             ArrowError::DivideByZero => Error::new("division by zero"),
             ArrowError::ArithmeticOverflow(_) => Error::new("integer overflow"),
             ArrowError::ComputeError(message) => Error::new(message),
+            ArrowError::OffsetOverflowError(_) => Error::too_much_text(),
             other => Error::new(other.to_string()),
         }
     }
@@ -235,7 +272,7 @@ fn run_window(plan: &Plan, condition: Option<&Expr>) -> Result<BatchIter> {
     let input_schema = input.schema();
     let mut rows = execute(input)?;
     if let Some(condition) = condition {
-        rows = window::first_of_each(rows, &over, funcs, condition, &input_schema)?;
+        rows = window::first_of_each(rows, &over, funcs, condition)?;
     }
     window::window(rows, &over, funcs, &input_schema, schema)
 }

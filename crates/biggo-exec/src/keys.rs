@@ -158,7 +158,7 @@ impl Groups {
             Form::Rows(_) => false,
             _ => keys.nulls.is_some(),
         };
-        self.number_rows(keys, 0..keys.rows, |groups, row| {
+        self.number_rows(keys, |groups, row| {
             (nulls && keys.is_null(row)).then(|| groups.number_null())
         })
     }
@@ -166,27 +166,26 @@ impl Groups {
     /// The number of each key, and `NONE` for one with a null: in a join it equals no other.
     pub fn number_whole(&mut self, keys: &Keys) -> Vec<u32> {
         let nulls = keys.nulls.is_some();
-        let skip = |_: &mut Self, row| (nulls && keys.is_null(row)).then_some(NONE);
-        // Whether most keys differ shows in the first of them. If so, there is room for all
-        // from the start: to make more later is to put every key into its place again.
-        let first = keys.rows.min(8192);
-        let mut numbers = self.number_rows(keys, 0..first, skip);
-        if self.len() > first / 2 {
-            let (hasher, known) = (&self.hasher, &self.known);
-            let hash = |number: &u32| known.hash(hasher, *number);
-            self.numbers.reserve(keys.rows - first, hash);
-        }
-        numbers.extend(self.number_rows(keys, first..keys.rows, skip));
-        numbers
+        self.number_rows(keys, |_, row| (nulls && keys.is_null(row)).then_some(NONE))
+    }
+
+    /// Makes room for so many more keys.
+    pub fn reserve(&mut self, more: usize) {
+        let (hasher, known) = (&self.hasher, &self.known);
+        let hash = |number: &u32| known.hash(hasher, *number);
+        self.numbers.reserve(more, hash);
     }
 
     fn number_rows(
         &mut self,
         keys: &Keys,
-        rows: std::ops::Range<usize>,
         null: impl Fn(&mut Self, usize) -> Option<u32>,
     ) -> Vec<u32> {
-        let mut numbers = Vec::with_capacity(rows.len());
+        let rows = 0..keys.rows;
+        // The numbers would start again from 0, and different keys share them.
+        let most = self.len() + keys.rows;
+        assert!(most < NONE as usize, "{most} keys are too many");
+        let mut numbers = Vec::with_capacity(keys.rows);
         // Rows with the same key often follow one another.
         let mut last = None;
         match &keys.form {

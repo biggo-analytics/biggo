@@ -48,6 +48,11 @@
 +-------+
 |     7 |
 +-------+
++-------+
+| total |
++-------+
+|    14 |
++-------+
 plan:
   Filter: qty > 3
     Scan excel "data/book.xlsx" sheet "Block" range C3:D5: code, qty
@@ -64,7 +69,7 @@ optimized plan:
 +--------+-------+------+------------+---------------------+--------+
 4
 error: cannot write data/book.xlsx: the workbook that is there has other sheets, which would be lost: Sales, สาขา, Block; write to another file, or delete this one first
-  --> run/excel.bgo:51:1
+  --> run/excel.bgo:53:1
    |
-51 | write_excel(summary, "data/book.xlsx", sheet = "Plain")
+53 | write_excel(summary, "data/book.xlsx", sheet = "Plain")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

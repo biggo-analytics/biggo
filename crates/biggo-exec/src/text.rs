@@ -58,7 +58,13 @@ fn strings<S: AsRef<str>>(
     let mut built = StringBuilder::new();
     for row in 0..rows {
         match f(row)? {
-            Some(value) => built.append_value(value),
+            Some(value) => {
+                let bytes = built.values_slice().len() + value.as_ref().len();
+                if i32::try_from(bytes).is_err() {
+                    return Err(Error::too_much_text());
+                }
+                built.append_value(value);
+            }
             None => built.append_null(),
         }
     }

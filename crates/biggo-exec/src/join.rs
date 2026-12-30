@@ -12,8 +12,9 @@ use biggo_plan::{Expr, Join, JoinColumn, JoinKind};
 
 use crate::convert::{arrow_type, batch as make_batch};
 use crate::expr::eval_array;
+use crate::held::{Held, Places};
 use crate::keys::{Format, Groups, Keys, NONE};
-use crate::ops::{Stream, concat, par_map, parallel, slices};
+use crate::ops::{Stream, par_map, parallel, ranges, slices};
 use crate::scan::BATCH_ROWS;
 use crate::{BatchIter, Error, Result};
 
@@ -29,9 +30,21 @@ fn keys_of(format: &Format, join: &Join, left: bool, batch: &RecordBatch) -> Res
     format.keys(&columns.collect::<Result<Vec<_>>>()?)
 }
 
+/// The keys in each of `batches`, those of several at a time.
+fn keys_of_each(
+    batches: Vec<RecordBatch>,
+    format: &Arc<Format>,
+    join: &Arc<Join>,
+    left: bool,
+) -> Stream<Keys> {
+    let (format, join) = (format.clone(), join.clone());
+    let batches = Box::new(batches.into_iter().map(Ok));
+    parallel(batches, move |batch| keys_of(&format, &join, left, &batch))
+}
+
 /// The right side of a join, by key.
 struct Table {
-    batch: RecordBatch,
+    held: Held,
     keys: Groups,
     /// Not there when every row has a key of its own, whose number is then that of the row.
     by_key: Option<ByKey>,
@@ -76,18 +89,34 @@ impl ByKey {
 }
 
 impl Table {
-    fn build(batch: RecordBatch, format: &Format, join: &Join) -> Result<Table> {
-        let rows = batch.num_rows();
+    fn build(held: Held, format: &Arc<Format>, join: &Arc<Join>) -> Result<Table> {
+        let rows = held.rows();
         let mut keys = Groups::new(format);
-        let numbers = keys.number_whole(&keys_of(format, join, false, &batch)?);
+        let mut numbers = Vec::with_capacity(rows);
+        for of_batch in keys_of_each(held.batches().to_vec(), format, join, false) {
+            let of_batch = of_batch?;
+            let first = numbers.is_empty();
+            numbers.extend(keys.number_whole(&of_batch));
+            // Whether most keys differ shows in the first of them. If so, there is room for all
+            // from here on: to make more later is to put every key into its place again.
+            if first && keys.len() > numbers.len() / 2 {
+                keys.reserve(rows - numbers.len());
+            }
+        }
         let by_key = (keys.len() < rows).then(|| ByKey::new(&numbers, keys.len()));
         let flags = if join.kind == JoinKind::Full { rows } else { 0 };
         Ok(Table {
-            batch,
+            held,
             keys,
             by_key,
             matched: (0..flags).map(|_| AtomicBool::new(false)).collect(),
         })
+    }
+
+    /// The values that a column of the right rows has in some of them.
+    fn column(&self, name: &str, rows: &Places) -> Result<ArrayRef> {
+        let schema = self.held.batches()[0].schema();
+        self.held.column(schema.index_of(name)?, rows)
     }
 
     /// How many rows have the key with the number `key`.
@@ -192,14 +221,14 @@ fn pair(table: &Table, join: &Join, found: &Found, wanted: Range<usize>) -> Resu
         let valid = right_rows.iter().map(|row| *row != NONE);
         NullBuffer::from(valid.collect::<Vec<_>>())
     });
-    let right_rows = UInt32Array::new(right_rows.into(), alone);
+    let right_rows = table.held.find(UInt32Array::new(right_rows.into(), alone));
     assemble(
         join,
         |name| match once_each {
             true => column(batch, name),
             false => Ok(take(&column(batch, name)?, &left_rows, None)?),
         },
-        |name| Ok(take(&column(&table.batch, name)?, &right_rows, None)?),
+        |name| table.column(name, &right_rows),
         false,
         count,
     )
@@ -233,12 +262,11 @@ fn column(batch: &RecordBatch, name: &str) -> Result<ArrayRef> {
     column.ok_or_else(|| Error::new(format!("internal error: no column `{name}` to join")))
 }
 
-/// The right rows of a full join that matched no left row, with nulls for the left columns.
-fn unmatched(table: &Table, join: &Join) -> Result<RecordBatch> {
-    let rows = table.matched.iter().enumerate();
-    let rows = rows.filter(|(_, matched)| !matched.load(Ordering::Relaxed));
-    let rows: UInt32Array = rows.map(|(row, _)| row as u32).collect::<Vec<_>>().into();
+/// The right rows of a full join in `rows`, which matched no left row, with nulls for the left
+/// columns.
+fn unmatched(table: &Table, join: &Join, rows: Vec<u32>) -> Result<RecordBatch> {
     let count = rows.len();
+    let rows = table.held.find(UInt32Array::from(rows));
     let left_schema = join.left.schema();
     let null_left = |name: &str| {
         let field = left_schema.field(name);
@@ -249,7 +277,7 @@ fn unmatched(table: &Table, join: &Join) -> Result<RecordBatch> {
     assemble(
         join,
         null_left,
-        |name| Ok(take(&column(&table.batch, name)?, &rows, None)?),
+        |name| table.column(name, &rows),
         true,
         count,
     )
@@ -298,9 +326,7 @@ fn join_any(left: BatchIter, right: BatchIter, join: &Join, small: usize) -> Res
     let join = Arc::new(join.clone());
     let left = match few(left, small) {
         Ok(batches) if join.kind != JoinKind::Full => {
-            let batches: BatchIter = Box::new(batches.into_iter().map(Ok));
-            let batch = concat(batches, &join.left.schema())?;
-            return join_few(batch, right, join, format);
+            return join_few(batches, right, join, format);
         }
         Ok(batches) => Box::new(batches.into_iter().map(Ok)),
         Err(input) => input,
@@ -322,23 +348,29 @@ fn join_any(left: BatchIter, right: BatchIter, join: &Join, small: usize) -> Res
                 kept(&join, &batch, keep.collect())
             }))
         }
-        _ => join_table(left, concat(right, &join.right.schema())?, join, format),
+        _ => {
+            let right = Held::new(right, &join.right.schema())?;
+            join_table(left, right, join, format)
+        }
     }
 }
 
 /// Joins the few rows of `left`. The right input is read once, and only what the result needs
 /// of it is held: that some row has a key, or the rows that have a partner.
 fn join_few(
-    left: RecordBatch,
+    left: Vec<RecordBatch>,
     right: BatchIter,
     join: Arc<Join>,
     format: Arc<Format>,
 ) -> Result<BatchIter> {
-    if left.num_rows() == 0 {
+    if left.iter().all(|batch| batch.num_rows() == 0) {
         return Ok(Box::new(std::iter::empty()));
     }
     let mut wanted = Groups::new(&format);
-    let numbers = wanted.number_whole(&keys_of(&format, &join, true, &left)?);
+    let mut numbers = Vec::with_capacity(left.len());
+    for keys in keys_of_each(left.clone(), &format, &join, true) {
+        numbers.push(wanted.number_whole(&keys?));
+    }
     if !matches!(join.kind, JoinKind::Semi | JoinKind::Anti) {
         let right = {
             let (join, format) = (join.clone(), format.clone());
@@ -348,8 +380,9 @@ fn join_few(
                 Ok(filter_record_batch(&batch, &BooleanArray::from(keep))?)
             })
         };
-        let right = concat(right, &join.right.schema())?;
-        return join_table(slices(left), right, join, format);
+        let right = Held::new(right, &join.right.schema())?;
+        let left = Box::new(left.into_iter().map(Ok));
+        return join_table(left, right, join, format);
     }
     let seen: Arc<Vec<AtomicBool>> =
         Arc::new((0..wanted.len()).map(|_| AtomicBool::new(false)).collect());
@@ -367,17 +400,20 @@ fn join_few(
         marked?;
     }
     let found = |key: u32| key != NONE && seen[key as usize].load(Ordering::Relaxed);
-    let keep = numbers
-        .into_iter()
-        .map(|key| found(key) == (join.kind == JoinKind::Semi));
-    Ok(slices(kept(&join, &left, keep.collect())?))
+    let wanted = join.kind == JoinKind::Semi;
+    let left = left.iter().zip(numbers).map(|(batch, numbers)| {
+        let keep = numbers.into_iter().map(|key| found(key) == wanted);
+        kept(&join, batch, keep.collect())
+    });
+    let left = left.collect::<Result<Vec<_>>>()?;
+    Ok(Box::new(left.into_iter().flat_map(slices)))
 }
 
 /// Joins `left` with the rows of `right`, which may be many for one left row. What a left batch
 /// gives is handed on in batches of the usual size, each made when it is asked for.
 fn join_table(
     left: BatchIter,
-    right: RecordBatch,
+    right: Held,
     join: Arc<Join>,
     format: Arc<Format>,
 ) -> Result<BatchIter> {
@@ -389,35 +425,28 @@ fn join_table(
         let (table, join) = (table.clone(), join.clone());
         parallel(left, move |batch| Found::new(&table, &format, &join, batch))
     };
-    let cut: Stream<(Arc<Found>, Range<usize>)> = Box::new(found.flat_map(|found| {
-        let cut: Stream<_> = match found {
-            Err(err) => Box::new(std::iter::once(Err(err))),
-            Ok(found) => {
-                let found = Arc::new(found);
-                let starts = (0..found.rows).step_by(BATCH_ROWS);
-                Box::new(starts.map(move |start| {
-                    let end = found.rows.min(start + BATCH_ROWS);
-                    Ok((found.clone(), start..end))
-                }))
-            }
-        };
-        cut
-    }));
     let joined = {
         let (table, join) = (table.clone(), join.clone());
-        parallel(cut, move |(found, rows)| pair(&table, &join, &found, rows))
+        parallel(ranges(found, |found| found.rows), move |(found, rows)| {
+            pair(&table, &join, &found, rows)
+        })
     };
     if join.kind != JoinKind::Full {
         return Ok(joined);
     }
     // The leftover right rows are only known once every left batch has been joined, which is
     // the case when the chained iterator gets to them.
-    let rest = std::iter::once_with(move || unmatched(&table, &join));
-    let rest = rest.flat_map(|rest| match rest {
-        Ok(rest) => slices(rest),
-        Err(err) => Box::new(std::iter::once(Err(err))),
+    let rest = std::iter::once_with(move || {
+        let rows = table.matched.iter().zip(0..);
+        let rows = rows.filter(|(matched, _)| !matched.load(Ordering::Relaxed));
+        let rows: Vec<u32> = rows.map(|(_, row)| row).collect();
+        let few = rows.chunks(BATCH_ROWS).map(<[u32]>::to_vec);
+        let few: Vec<Result<Vec<u32>>> = few.map(Ok).collect();
+        parallel(Box::new(few.into_iter()), move |rows| {
+            unmatched(&table, &join, rows)
+        })
     });
-    Ok(Box::new(joined.chain(rest)))
+    Ok(Box::new(joined.chain(rest.flatten())))
 }
 
 #[cfg(test)]

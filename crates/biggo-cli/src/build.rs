@@ -72,9 +72,37 @@ fn path_from(base: &Path, path: &Path) -> PathBuf {
     up.chain(path).collect()
 }
 
-/// Writes an executable to `output` that runs the program at `path`.
-pub fn build(path: &str, output: &str) -> Result<(), String> {
+/// Where in the file of a biggo executable the block is. A file that has more than one place
+/// like it, or none, is something else.
+fn block_of(executable: &[u8]) -> Option<usize> {
+    let marker = &payload()[..MAGIC.len()];
+    let mut places = executable
+        .windows(MAGIC.len())
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == marker);
+    match (places.next(), places.next()) {
+        (Some((start, _)), None) if executable.len() - start >= CAPACITY => Some(start),
+        _ => None,
+    }
+}
+
+/// Whether the file at `path` is an executable that `build` made: one that holds a program.
+fn is_built(path: &str) -> bool {
+    std::fs::read(path).is_ok_and(|file| {
+        block_of(&file).is_some_and(|start| file[start + MAGIC.len()..start + HEADER] != [0; 8])
+    })
+}
+
+/// Writes an executable that runs the program at `path`: to `output`, or else to a file in the
+/// current directory that has the name of the program.
+pub fn build(path: &str, output: Option<&str>) -> Result<(), String> {
     let shown = shown_path(path);
+    let own_name = || match Path::new(path).file_stem() {
+        Some(stem) => stem.to_string_lossy().into_owned(),
+        None => "program".into(),
+    };
+    let named = output.is_some();
+    let output = &*output.map_or_else(own_name, String::from);
     let source =
         std::fs::read_to_string(path).map_err(|err| format!("cannot read {shown}: {err}"))?;
     // An executable that cannot run is of no use: check the program first.
@@ -101,6 +129,13 @@ pub fn build(path: &str, output: &str) -> Result<(), String> {
     if same(Path::new(path)) || session.imported().any(same) {
         return Err(format!(
             "{} is part of the program; name another file for the executable with `-o`",
+            shown_path(output)
+        ));
+    }
+    if !named && std::fs::symlink_metadata(output).is_ok() && !is_built(output) {
+        return Err(format!(
+            "{} is there already, and `biggo build` did not make it; name the file for the \
+             executable with `-o`",
             shown_path(output)
         ));
     }
@@ -134,12 +169,7 @@ pub fn build(path: &str, output: &str) -> Result<(), String> {
         .map_err(|err| format!("cannot find the biggo executable: {err}"))?;
     let mut executable =
         std::fs::read(&tool).map_err(|err| format!("cannot read {}: {err}", shown_path(&tool)))?;
-    let marker = &payload()[..MAGIC.len()];
-    let mut places = executable
-        .windows(MAGIC.len())
-        .enumerate()
-        .filter(|(_, bytes)| *bytes == marker);
-    let (Some((start, _)), None) = (places.next(), places.next()) else {
+    let Some(start) = block_of(&executable) else {
         return Err("this biggo executable has no room for a program; reinstall biggo".into());
     };
     let length = (program.len() as u64).to_le_bytes();

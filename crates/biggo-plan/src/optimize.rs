@@ -656,6 +656,17 @@ fn push_limits(plan: &Arc<Plan>) -> Arc<Plan> {
             };
             limit(Arc::new(Plan::Scan(scan)))
         }
+        // No input gives more rows than are wanted of all of them.
+        Plan::Union { .. } if needed.is_some() => {
+            let of_each = &mut |input: &Arc<Plan>| {
+                push_limits(&Arc::new(Plan::Limit {
+                    input: input.clone(),
+                    skip: 0,
+                    fetch: needed,
+                }))
+            };
+            limit(Arc::new(map_plan(input, of_each, &mut Expr::clone)))
+        }
         _ => limit(push_limits(input)),
     }
 }
@@ -730,12 +741,14 @@ fn prune(plan: &Arc<Plan>, required: &Columns) -> Arc<Plan> {
                 .filter(|field| required.contains(&field.name))
                 .cloned()
                 .collect();
-            // Even a row count needs something to read.
-            if fields.is_empty() {
+            // A table has a column, even if only its rows count.
+            let counted = fields.is_empty();
+            if counted {
                 fields.extend(scan.schema.fields.first().cloned());
             }
             Arc::new(Plan::Scan(Scan {
                 schema: Arc::new(Schema::new(fields)),
+                counted,
                 ..scan.clone()
             }))
         }
@@ -923,11 +936,25 @@ fn prune(plan: &Arc<Plan>, required: &Columns) -> Arc<Plan> {
                 separator: separator.clone(),
             })
         }
-        // The inputs of a union are matched by position, so each must keep its exact columns.
+        // The rows of the inputs follow one another, so each has to give the same columns in
+        // the same order. If only the rows count, that is the first.
         Plan::Union { inputs } => {
             let inputs = inputs.iter().map(|input| {
-                let all: Columns = input.schema().names().cloned().collect();
-                restore_schema(prune(input, &all), &input.schema())
+                let schema = input.schema();
+                let fields = schema.fields.iter();
+                let mut fields: Vec<Field> = fields
+                    .filter(|field| required.contains(&field.name))
+                    .cloned()
+                    .collect();
+                let counted = fields.is_empty();
+                if counted {
+                    fields.extend(schema.fields.first().cloned());
+                }
+                let needed: Columns = match (counted, &**input) {
+                    (true, Plan::Scan(_)) => Columns::new(),
+                    _ => fields.iter().map(|field| field.name.clone()).collect(),
+                };
+                restore_schema(prune(input, &needed), &Arc::new(Schema::new(fields)))
             });
             Arc::new(Plan::Union {
                 inputs: inputs.collect(),

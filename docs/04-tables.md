@@ -1,6 +1,7 @@
 # Working with tables
 
-The table is the main data type in biggo. This page covers every table operation.
+The table is the main data type in biggo. This page covers every table operation, and
+[Built-in functions](06-builtins.md) lists them with all of their arguments.
 All examples on this page use this `sales` table (the file [`data/sales.csv`](data/sales.csv)):
 
 ```biggo prelude
@@ -38,7 +39,8 @@ runs when the program needs an actual result, that is, when you call:
 | Function | What it does |
 | --- | --- |
 | `print(t)` | Runs the plan and prints the first 50 rows |
-| `write_csv` `write_parquet` `write_json` `write_sql` | Runs the plan and writes the whole result |
+| `write_csv` `write_parquet` `write_json` `write_excel` `write_sql` | Runs the plan and writes the whole result |
+| `write_markdown` `write_html` `to_markdown` `to_html` | Run the plan and give the whole result as a table for a document or a page |
 | `count(t)` | Runs the plan and gives the number of rows (`int`) |
 | `collect(t)` | Runs the plan and keeps the result in memory, giving a new table |
 | `to_rows(t)` | Runs the plan and gives a `list` of records |
@@ -87,6 +89,9 @@ print(count(large), large |> agg(units = sum(qty)))
 |    29 |
 +-------+
 ```
+
+`collect` keeps every column that its table has, whether or not something later reads it: of a wide
+table, `select` the columns that you need before you collect it.
 
 ## Column expressions
 
@@ -202,7 +207,10 @@ Other rules worth knowing:
 - null works the same way as it does outside tables: `price > 50` gives null for a row where `price` is null
 - A column whose name contains a space or matches a keyword is wrapped in backticks: `` `order date` ``
 - An expression that can fail at run time (such as `%` by zero) is computed only for the rows that
-  actually need it: `if n != 0 { 10 % n } else { 0 }` is always safe
+  actually need it: `if n != 0 { 10 % n } else { 0 }` is always safe, and so is
+  `where(n != 0) |> derive(rest = 10 % n)`, as no step sees a row that an earlier one has dropped.
+  What nobody sees may not be computed at all: a column that is never used, or the rows after the
+  first ten of a `take(10)`, do not stop a program
 
 ## Selecting rows
 
@@ -217,6 +225,11 @@ print(sales |> sort(desc(qty)) |> skip(1) |> take(2) |> select(product, qty))
 // distinct: removes duplicate rows, by the whole row or only by the given columns
 print(sales |> distinct(region))
 print(sales |> select(region, product) |> distinct() |> count())
+
+// tail: the last n rows; sample: some rows picked at random, the same ones every time
+print(sales |> tail(2) |> select(date, product), sales |> sample(4) |> count())
+// drop_nulls: without the rows that have no value in the given columns
+print(sales |> drop_nulls(price) |> count())
 ```
 
 ```text output
@@ -245,6 +258,14 @@ print(sales |> select(region, product) |> distinct() |> count())
 | east   |
 +--------+
 8
++------------+---------+
+| date       | product |
++------------+---------+
+| 2026-03-09 | gadget  |
+| 2026-03-15 | gizmo   |
++------------+---------+
+4
+9
 ```
 
 | Operation | Result |
@@ -252,10 +273,14 @@ print(sales |> select(region, product) |> distinct() |> count())
 | `where(cond)` | Rows where `cond` is `true`; `cond` is `bool` or `bool?` |
 | `take(n)` | The first `n` rows |
 | `skip(n)` | Every row except the first `n` |
+| `tail(n)` | The last `n` rows |
+| `sample(n)`, `sample(fraction = 0.1)` | `n` rows, or about a share of them, picked at random; `seed = 7` picks others |
 | `distinct()` | The unique rows, in order of first appearance |
 | `distinct(a, b)` | The unique values of columns `a`, `b` (the result has only the given columns) |
+| `drop_nulls()`, `drop_nulls(a, b)` | Without the rows that have a null in any column, or in columns `a`, `b`, which are no longer nullable after it |
 
-The `n` of `take`/`skip` can be a program expression (`take(limit * 2)`), but it must not be negative.
+The `n` of `take`, `skip`, `tail` and `sample` can be a program expression (`take(limit * 2)`), but it
+must not be negative.
 
 ## Selecting and creating columns
 
@@ -301,6 +326,9 @@ print(sales |> derive(qty = qty * 10, big = qty >= 5) |> take(2))
 | `drop(a, b)` | Every column except the given ones |
 | `rename(new = old)` | Renames the column; its position stays the same |
 | `derive(c = expr)` | Every existing column, plus the new columns at the end; a name that matches an existing column replaces it |
+| `fill_nulls(c = value)` | Every column, with `value` in place of the nulls of `c`, which is no longer nullable |
+
+`columns(t)` gives the names of the columns as a list, without running the query.
 
 Within a single `derive`, a later column can use a column declared before it. In the example above,
 `big = qty >= 5` sees the `qty` that has already been multiplied by 10.
@@ -334,7 +362,8 @@ print(sales |> sort(desc(price), product) |> select(product, price) |> skip(7))
 - `sort(a, b)` sorts by `a` first, then looks at `b` when the values are equal. The default is ascending.
 - `desc(x)` reverses the order to descending, and `asc(x)` lets you state ascending explicitly
 - A key can be an expression: `sort(desc(qty * price))`
-- **null always comes last**, with both `asc` and `desc`
+- **null comes last**, with both `asc` and `desc`, unless `nulls = "first"` puts it first:
+  `sort(price, nulls = "first")`
 - Rows with equal keys keep their original order (stable sort)
 - `sort` followed by `take(n)` is combined into a top-n: the whole table does not have to be sorted
 
@@ -377,15 +406,28 @@ The available aggregates:
 | `sum(x)` | Sum | Numbers, `duration` |
 | `mean(x)` | Mean (`float`) | Numbers |
 | `median(x)` | Median (`float`) | Numbers |
-| `stddev(x)` | Sample standard deviation (divides by n−1) | Numbers |
+| `quantile(x, 0.9)` | The value 90% of the way from the smallest to the largest (`float`) | Numbers |
+| `stddev(x)` `variance(x)` | Standard deviation and variance of a sample (divide by n−1) | Numbers |
+| `stddev_pop(x)` `variance_pop(x)` | The same of a whole population (divide by n) | Numbers |
+| `product(x)` | All the values multiplied (`float`) | Numbers |
+| `weighted_mean(x, weight)` | Mean in which each value counts as much as its weight (`float`) | Numbers |
 | `min(x)` `max(x)` | Smallest/largest value | Any type except `bool` |
+| `arg_min(x, by)` `arg_max(x, by)` | Value of `x` in the row where `by` is smallest/largest | Any type, by any type except `bool` |
 | `first(x)` `last(x)` | Value of the first/last row of the group | Any type |
+| `count_if(cond)` | Number of rows where the condition is true | `bool` |
+| `any(cond)` `all(cond)` | Whether the condition is true in some row, or in every row | `bool` |
+| `count_null(x)` | Number of nulls | Any type |
+| `string_agg(x, ", ")` | The values joined, in the order of the rows, with the separator between them | `string` |
 | `corr(y, x)` `cov(y, x)` | Correlation, covariance | Numbers |
 | `slope(y, x)` `intercept(y, x)` | Linear regression line | Numbers |
 
-Every aggregate skips null (except `count()`, which counts rows). When there are no values to
-aggregate at all, `count` gives `0` and the others give null, except for `sum` of a non-nullable
-column on an empty table, which gives `0`.
+Every aggregate skips null (except `count()`, which counts rows, and `count_null(x)`). When there are
+no values to aggregate at all, `count` gives `0` and the others give null, except for `sum` of a
+non-nullable column on an empty table, which gives `0`.
+
+`count_by(a)` is short for the most frequent question, how many rows there are of each value:
+`sales |> count_by(product)` has the products with their numbers of rows in a column `count`, the most
+frequent first.
 
 The argument of an aggregate can be an expression, and the result of an aggregate can be used in further computation:
 
@@ -513,6 +555,7 @@ print(customers |> join(orders, on = customer_id, how = "anti"))
 | `"full"` | Every row of both tables |
 | `"semi"` | Rows of the left table that have a match (only the left table's columns, no repeated rows) |
 | `"anti"` | Rows of the left table that have no match |
+| `"cross"` | Every row of the left table with every row of the right one; it takes no key, and is for small tables |
 
 Specifying the key:
 
@@ -564,8 +607,9 @@ Rules of `join`:
 - The keys on both sides must have the same type (for `int` and `float`, convert one side first)
 - A non-key column with the same name in both tables is a compile error: `rename` or `drop` it on one side first
 - The type of the result reflects `how`: in a left join, every right-side column becomes `T?`
-- The engine builds a hash table from the right table and then scans the left table: when you can,
-  **put the smaller table on the right**
+- The right table is held in memory, and the left one is read past it, so a table that is much larger
+  than the other is best on the left. When the left one has few rows, the engine reads the right one
+  past it instead, whatever its size
 
 ## window
 
@@ -607,11 +651,16 @@ log
 | Function | Value for each row |
 | --- | --- |
 | `row_number()` | Position of the row in its partition, starting from 1 |
-| `rank()` | Rank by `order`; equal rows get the same rank, then the next number is skipped |
+| `rank()` `dense_rank()` | Rank by `order`; equal rows get the same rank, and after them `rank` skips numbers where `dense_rank` does not |
+| `percent_rank()` `ntile(n)` | The rank as a share from 0 to 1; which of `n` parts of nearly equal size the row is in |
 | `lag(x)`, `lag(x, n)` | Value of `x` in the row `n` rows before (default 1); null if there is none |
 | `lead(x)`, `lead(x, n)` | Value of `x` in the row `n` rows after |
+| `diff(x)` `pct_change(x)` | The change from the row before, and the change as a share: 0.25 is 25% up |
+| `fill_forward(x)` `fill_backward(x)` | `x`, or where it is null the last value before it, or the next one after it |
 | `cumsum(x)` | Running total from the start of the partition up to this row |
+| `cum_count(x)` `cum_mean(x)` `cum_min(x)` `cum_max(x)` | Number, mean, smallest and largest of the values so far |
 | `moving_avg(x, n)` | Mean of this row and the `n − 1` rows before it |
+| `moving_sum(x, n)` `moving_min(x, n)` `moving_max(x, n)` | Sum, smallest and largest of the same rows |
 | `sum` `mean` `min` `max` `count` etc. | The aggregate of the whole partition, repeated on every row |
 
 - `by` and `order` take a single column or a list: `by = [site, region]`, `order = [desc(visits), day]`
@@ -645,9 +694,51 @@ sales
 +--------+-------+---------+-----+
 ```
 
-## union
+The price that was in force on a day, where a price holds until the next one: put the prices and the
+sales in one table, in the order of the days, and carry the last price forward.
 
-`union(a, b, ...)` appends the rows of tables that have the same columns (names, types, order). It does not remove duplicate rows.
+```biggo
+let prices = from_rows([
+  { day: @2026-01-01, product: "widget", list_price: 2.5 },
+  { day: @2026-02-10, product: "widget", list_price: 2.8 },
+  { day: @2026-01-15, product: "gadget", list_price: 10.0 },
+])
+let no_qty: int? = null
+let no_price: float? = null
+
+union(
+  prices |> select(day, product, sold = no_qty, list_price, is_sale = false),
+  sales |> select(day = date, product, sold = qty, list_price = no_price, is_sale = true),
+)
+  |> window(by = product, order = [day, is_sale], in_force = fill_forward(list_price))
+  |> where(is_sale and product != "gizmo")
+  |> select(day, product, sold, in_force)
+  |> sort(product, day)
+  |> print()
+```
+
+```text output
++------------+---------+------+----------+
+| day        | product | sold | in_force |
++------------+---------+------+----------+
+| 2026-01-17 | gadget  |    3 |     10.0 |
+| 2026-02-02 | gadget  |    5 |     10.0 |
+| 2026-03-09 | gadget  |    1 |     10.0 |
+| 2025-12-30 | widget  |    4 |     null |
+| 2026-01-05 | widget  |   10 |      2.5 |
+| 2026-01-20 | widget  |    0 |      2.5 |
+| 2026-02-14 | widget  |    7 |      2.8 |
+| 2026-03-01 | widget  |   12 |      2.8 |
++------------+---------+------+----------+
+```
+
+A sale from before the first price has none. `is_sale` comes second in `order`, so that a price holds
+from the day on that it is dated.
+
+## union, intersect and except
+
+`union(a, b, ...)` appends the rows of tables that have the same columns: the same names, whatever
+their order, with the same types. It does not remove duplicate rows.
 
 ```biggo
 let north = sales |> where(region == "north") |> select(product, qty)
@@ -675,6 +766,19 @@ print(union(north, east) |> distinct(product))
 | gadget  |
 | gizmo   |
 +---------+
+```
+
+`intersect(a, b)` gives the distinct rows of `a` that are also rows of `b`, and `except(a, b)` those
+that are not. They compare whole rows, and take two nulls for equal:
+
+```biggo
+let north = sales |> where(region == "north") |> select(product)
+let east = sales |> where(region == "east") |> select(product)
+print(intersect(north, east) |> count(), except(sales |> select(product), east) |> count())
+```
+
+```text output
+3 0
 ```
 
 ## Reshaping: pivot, unpivot, explode

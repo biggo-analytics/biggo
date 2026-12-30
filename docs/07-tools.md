@@ -10,19 +10,21 @@ commands:
   run <file> [<arg>...]    run a program; `args()` gives it the arguments
   run -e <code> [<arg>...] run a program given on the command line
   repl                     evaluate code interactively
-  check <file>             report the syntax and type errors of a program
+  check <path>...          report the syntax and type errors of programs
   explain <file> [<arg>...]  show the query plans of a program
   test [<path>...]         run the tests in the `*_test.bgo` files under the paths
-  fmt [--check] <file>...  format programs in place, or list those that need it
+  fmt [--check] <path>...  format programs in place, or list those that need it
   infer <file>             print the row type of a data file, to copy into a program
-  help <function>          describe a built-in function
-
-`-` in place of a file is standard input. `fmt -` writes the formatted program to standard
-output.
+  help <name>              describe a built-in function, a keyword or an operator
+  help --list [group]      list the built-in functions by group, or describe those of one
   build <file> [-o <out>]  make a standalone executable of a program
   lsp                      serve an editor over the Language Server Protocol
   parse <file>             print the syntax tree of a program
   version                  print the version
+
+A path is a file or a folder, which stands for the programs in it and in the folders below it.
+`-` in place of a file is standard input. `fmt -` writes the formatted program to standard
+output.
 ```
 
 | Exit code | Meaning |
@@ -111,6 +113,7 @@ BIGGO_NOW=2026-01-31T18:30:00 biggo run report.bgo
 
 ```sh
 biggo check bad.bgo
+biggo check reports lib/rates.bgo  # every program in `reports` and the folders below it, and one more
 ```
 
 Checks syntax and types without running the program. It does not touch data files, so it is fast
@@ -132,7 +135,9 @@ error: the table has no column `amount`; its columns are region, qty
 2 errors in bad.bgo
 ```
 
-It fits well in CI or in a pre-commit hook, together with `biggo fmt --check`.
+It fits well in CI or in a pre-commit hook, together with `biggo fmt --check`. Both take any number
+of files and folders. In a folder they look for the files named `*.bgo`, but not in the folders
+named `target` or `node_modules` and those whose name begins with a dot.
 
 ## biggo explain
 
@@ -198,10 +203,13 @@ A line that starts with `:` is a command to the REPL itself:
 | Command | What it does |
 | --- | --- |
 | `:help` | Lists these commands |
-| `:help <name>` | What a built-in function does, as [`biggo help`](#biggo-help) prints it |
+| `:help <name>` | What a built-in function, a keyword or an operator does, as [`biggo help`](#biggo-help) prints it |
 | `:type <expr>` | The type of an expression, without running it; for a table, its columns |
 | `:reset` | Forgets every variable, function and type, as in a new session |
 | `:quit` | Leaves, as Ctrl-D does |
+
+`exit`, `quit`, `help` and `?` do the same without the colon, unless the session has declared
+something of that name.
 
 ```text
 >> :type sales |> group(region) |> agg(units = sum(qty))
@@ -217,7 +225,7 @@ string:
 
 ```sh
 biggo fmt report.bgo other.bgo     # format the files and overwrite them
-biggo fmt --check *.bgo            # change no files, only print the names of files not yet formatted (exit 1 if any)
+biggo fmt --check .                # change no files, only print the names of files not yet formatted (exit 1 if any)
 biggo fmt - < draft.bgo            # format standard input and print the result, which is what editors call
 ```
 
@@ -386,8 +394,9 @@ Builds an executable that runs the program on its own, with no need for `biggo` 
 on the target machine.
 
 - The executable is a copy of `biggo` with the source of the program **and of every file it
-  `import`s** embedded inside. So its size is the same as `biggo` itself (about 22 MB), no matter
+  `import`s** embedded inside. So its size is the same as `biggo` itself (about 27 MB), no matter
   how small the program is.
+- Without `-o`, a file that has the name of the program is replaced only if `biggo build` made it.
 - The program is type-checked first. If it has errors, nothing is built.
 - At run time, the source is compiled to bytecode again every time, which takes milliseconds.
 - Paths to data files in the executable are relative to **the folder you run it from** (there is
@@ -433,25 +442,57 @@ How a column of a text file gets its type:
   the fixed offset if all of them have the same one, and `"UTC"` otherwise. Put in the place whose
   clocks count for you.
 - A number that starts with a zero, such as a postal code `01000` or a telephone number, is a
-  `string`: as a number it would lose the zero.
+  `string`: as a number it would lose the zero. So is one with a plus and seven digits or more.
 - A column with an empty field in the sample is nullable (`int?`).
+- Texts such as `N/A`, `-` and `NULL` among numbers, dates and other values that can be read are
+  taken for missing values, and the call has them in `nulls`. That option goes for every column, so
+  a comment names the columns of other texts that have them too. A country `NA` among other
+  countries does not count as a missing value.
 - A name that is not a plain word is written in backticks: `` `Order ID`: int ``.
 - What is printed is always one type and one `let`, whatever the names in the file are.
 
-What cannot be worked out is said in comments above the type: a column without a name, a second
-column of the same name, a JSON field that holds a list, and a column of dates written another
-way, with the call that reads them:
+Comments above the type say what there is to know besides: that a column has no name or the name of
+another, that a JSON field holds a list, and how the values are written that no type reads as they
+are, with the call that does:
 
 ```text
 $ biggo infer orders.csv
 // `paid on` holds dates written like 05/01/2569: parse_date(`paid on`, "%d/%m/%Y", era = "buddhist") reads them
+// `share` holds numbers written like 12.5%: parse_number(share) reads that one as 0.125
+// `sent` holds dates that can be read in two ways, such as 02/01/2026: parse_date(sent, "%d/%m/%Y") reads that one as 2026-01-02, and parse_date(sent, "%m/%d/%Y") as 2026-02-01
+// `open` holds truth values written like Yes: to_bool(open) reads them
+// `boxes` is an int but for "TBD" in line 4: try_to_int(boxes) makes null of that
+// "N/A" seems to stand for a missing value, and `nulls` names it
 type Orders = {
   `Order ID`: int,
   zip: string,
-  `paid on`: string,
+  `paid on`: string?,
+  share: string,
+  sent: string,
+  open: string,
+  boxes: string,
 }
 
-let orders = read_csv<Orders>("orders.csv", delimiter = ";")
+let orders = read_csv<Orders>("orders.csv", delimiter = ";", nulls = ["N/A"])
+```
+
+A call is named only if it reads every value in the sample. Where the day or the month may come
+first, or a comma may stand before a fraction or between thousands, both calls are named: which one
+is right is for you to say.
+
+A pattern in quotes describes the files that one call reads together:
+
+```text
+$ biggo infer "sales/*.csv"
+// 12 files match, and the types are those that fit all of them
+// `discount` is not in 3 files, such as sales/2026-01.csv, and is left out
+type Sales = {
+  date: date,
+  region: string,
+  qty: int,
+}
+
+let sales = read_csv<Sales>("sales/*.csv")
 ```
 
 | Option | Meaning |
@@ -460,6 +501,7 @@ let orders = read_csv<Orders>("orders.csv", delimiter = ";")
 | `--encoding <e>` | The encoding of a CSV file that is not UTF-8, such as `tis-620`. A UTF-16 file with a byte order mark is recognized without it |
 | `--skip <n>` | The lines before the header, or the rows of a sheet |
 | `--no-header` | The first line is a row. The columns are named `column_1`, `column_2`, and so on; rename them in the type |
+| `--nulls <texts>` | The texts that stand for a missing value in this file, with commas between them, as in `--nulls "TBD,unknown"` |
 
 The options that the file needs appear in the `read_csv` call that is printed.
 
@@ -488,6 +530,18 @@ the names close to it:
 ```text
 $ biggo help substr
 biggo help: there is no built-in function `substr`; close to it: substring
+```
+
+Keywords and operators have entries too, as in `biggo help match` and `biggo help '??'`.
+
+`biggo help --list` prints the names of all built-in functions by group, and with a part of the
+name of a group what each function of the group does:
+
+```text
+$ biggo help --list conversions
+Conversions:
+  to_int(x)
+    ...
 ```
 
 The entries are the tables of the reference, built into the executable, so they are the ones

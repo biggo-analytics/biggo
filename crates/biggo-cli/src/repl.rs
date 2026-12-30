@@ -12,7 +12,7 @@ const NAME: &str = "<repl>";
 
 const COMMANDS: &str = "\
 :help            this list
-:help <name>     what a built-in function does
+:help <name>     what a built-in function, a keyword or an operator does
 :type <expr>     the type of an expression, without running it; for a table, its columns
 :reset           forget every variable, function and type, as in a new session
 :quit            leave (also Ctrl-D)
@@ -91,6 +91,17 @@ fn new_session() -> Session<io::Stdout> {
     session
 }
 
+/// The command that a line without a `:` stands for, as people write it in other languages.
+/// A program that has given the word a meaning of its own keeps it.
+fn meant(session: &mut Session<io::Stdout>, line: &str) -> Option<&'static str> {
+    let command = match line {
+        "exit" | "quit" | "exit()" | "quit()" => ":quit",
+        "help" | "help()" | "?" => ":help",
+        _ => return None,
+    };
+    session.type_of(NAME, line).is_err().then_some(command)
+}
+
 /// Runs a line that starts with `:`, which is for the REPL itself and not biggo code.
 /// Returns whether the session goes on.
 fn command(session: &mut Session<io::Stdout>, line: &str) -> bool {
@@ -154,7 +165,10 @@ pub fn repl() -> u8 {
         };
         if let Some(line) = line.as_deref().map(str::trim)
             && entry.is_empty()
-            && line.starts_with(':')
+            && let Some(line) = match line.starts_with(':') {
+                true => Some(line),
+                false => meant(&mut session, line),
+            }
         {
             input.remember(line);
             // A mistake of biggo itself, which has been reported by now, only ends the entry.

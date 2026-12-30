@@ -33,6 +33,8 @@ print(read_excel<Plain>("data/book.xlsx", sheet = "Plain", header = false) |> wh
 type Stock = { code: string, qty: int }
 let stock = read_excel<Stock>("data/book.xlsx", sheet = "Block", range = "C3:D5")
 print(stock, stock |> agg(total = sum(qty)))
+// The same columns, as far as they go.
+print(read_excel<Stock>("data/book.xlsx", sheet = "Block", range = "C:D") |> agg(total = sum(qty)))
 explain(read_excel<Stock>("data/book.xlsx", sheet = "Block", range = "C3:D5") |> where(qty > 3))
 
 // Writing a workbook, and reading it back.

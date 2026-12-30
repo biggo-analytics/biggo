@@ -2,6 +2,7 @@
 mod out;
 
 mod build;
+mod files;
 mod help;
 mod infer;
 mod repl;
@@ -23,19 +24,21 @@ commands:
   run <file> [<arg>...]    run a program; `args()` gives it the arguments
   run -e <code> [<arg>...] run a program given on the command line
   repl                     evaluate code interactively
-  check <file>             report the syntax and type errors of a program
+  check <path>...          report the syntax and type errors of programs
   explain <file> [<arg>...]  show the query plans of a program
   test [<path>...]         run the tests in the `*_test.bgo` files under the paths
-  fmt [--check] <file>...  format programs in place, or list those that need it
+  fmt [--check] <path>...  format programs in place, or list those that need it
   infer <file>             print the row type of a data file, to copy into a program
-  help <function>          describe a built-in function
-
-`-` in place of a file is standard input. `fmt -` writes the formatted program to standard
-output.
+  help <name>              describe a built-in function, a keyword or an operator
+  help --list [group]      list the built-in functions by group, or describe those of one
   build <file> [-o <out>]  make a standalone executable of a program
   lsp                      serve an editor over the Language Server Protocol
   parse <file>             print the syntax tree of a program
   version                  print the version
+
+A path is a file or a folder, which stands for the programs in it and in the folders below it.
+`-` in place of a file is standard input. `fmt -` writes the formatted program to standard
+output.
 ";
 
 /// Stack for the thread that does the work. The parser and the type checker recurse along
@@ -91,10 +94,32 @@ fn command(args: &[&str]) -> u8 {
             print!("{USAGE}");
             0
         }
+        [command, "--help" | "-h"] if commands().any(|known| known == command) => {
+            print!("{USAGE}");
+            0
+        }
         ["infer", ref rest @ ..] => infer::command(rest),
+        ["help", "--list"] => {
+            print!("{}", help::list());
+            0
+        }
+        ["help", "--list", group] => match help::list_of(group) {
+            Ok(list) => {
+                print!("{list}");
+                0
+            }
+            Err(message) => {
+                eprintln!("biggo help: {message}");
+                1
+            }
+        },
         ["help", name] => match help::entry(name) {
             Some(entry) => {
                 print!("{entry}");
+                0
+            }
+            None if commands().any(|command| command == name) => {
+                print!("{USAGE}");
                 0
             }
             None => {
@@ -113,22 +138,17 @@ fn command(args: &[&str]) -> u8 {
         ["run", path, ref rest @ ..] => run(path, false, rest),
         ["explain", path, ref rest @ ..] => run(path, true, rest),
         ["repl"] => repl::repl(),
-        ["check", path] => check(path),
+        ["check", ref paths @ ..] if !paths.is_empty() => check(paths),
         ["test", ref paths @ ..] => test::test(paths),
         ["parse", path] => parse(path),
         ["fmt", "--check", ref paths @ ..] if !paths.is_empty() => fmt(paths, true),
         ["fmt", ref paths @ ..] if !paths.is_empty() => fmt(paths, false),
-        ["fmt", ..] => {
-            eprintln!("biggo fmt: expected at least one file\n\n{USAGE}");
+        [command @ ("check" | "fmt"), ..] => {
+            eprintln!("biggo {command}: expected at least one file\n\n{USAGE}");
             2
         }
-        ["build", path] => {
-            let name = Path::new(path)
-                .file_stem()
-                .map(|stem| stem.to_string_lossy());
-            build(path, &name.unwrap_or("program".into()))
-        }
-        ["build", path, "-o", output] | ["build", "-o", output, path] => build(path, output),
+        ["build", path] => build(path, None),
+        ["build", path, "-o", output] | ["build", "-o", output, path] => build(path, Some(output)),
         ["build", ..] => {
             eprintln!("biggo build: expected a file and optionally `-o <output>`\n\n{USAGE}");
             2
@@ -145,8 +165,8 @@ fn command(args: &[&str]) -> u8 {
             eprintln!("biggo {command}: expected a file\n\n{USAGE}");
             2
         }
-        [command @ ("check" | "parse"), ..] => {
-            eprintln!("biggo {command}: expected exactly one file\n\n{USAGE}");
+        ["parse", ..] => {
+            eprintln!("biggo parse: expected exactly one file\n\n{USAGE}");
             2
         }
         ["lsp", ..] => {
@@ -158,13 +178,33 @@ fn command(args: &[&str]) -> u8 {
             2
         }
         [command, ..] => {
-            eprintln!("biggo: unknown command `{command}`\n\n{USAGE}");
+            eprintln!("biggo: unknown command `{command}`{}", instead(command));
             2
         }
         [] => {
             eprint!("{USAGE}");
             2
         }
+    }
+}
+
+/// The names of the commands, as the usage lists them.
+fn commands() -> impl Iterator<Item = &'static str> {
+    let lines = USAGE.lines().filter_map(|line| line.strip_prefix("  "));
+    lines.filter_map(|line| line.split(' ').next())
+}
+
+/// What to say after the name of a command that there is not.
+fn instead(command: &str) -> String {
+    if Path::new(command).is_file() {
+        return format!(
+            "; a program is run with `biggo run {}`",
+            shown_path(command)
+        );
+    }
+    match biggo_plan::nearest(command, commands()) {
+        Some(near) => format!("; did you mean `{near}`?"),
+        None => format!("\n\n{USAGE}"),
     }
 }
 
@@ -208,7 +248,25 @@ fn report(errors: &StaticErrors) {
     eprintln!("{count} error{plural} in {}", errors.name);
 }
 
-fn check(path: &str) -> u8 {
+/// The programs that `paths` name for `command`, or the exit code if there are none.
+fn programs(command: &str, paths: &[&str]) -> Result<Vec<String>, u8> {
+    let files = files::named(paths, ".bgo");
+    if files.is_empty() {
+        let folders: Vec<String> = paths.iter().map(shown_path).collect();
+        eprintln!("biggo {command}: no `.bgo` file in {}", folders.join(", "));
+        return Err(0);
+    }
+    Ok(files)
+}
+
+fn check(paths: &[&str]) -> u8 {
+    match programs("check", paths) {
+        Ok(files) => files.iter().map(|file| check_file(file)).max().unwrap_or(0),
+        Err(code) => code,
+    }
+}
+
+fn check_file(path: &str) -> u8 {
     let Some(source) = read(path) else {
         return 1;
     };
@@ -242,8 +300,12 @@ fn parse(path: &str) -> u8 {
 }
 
 fn fmt(paths: &[&str], check: bool) -> u8 {
+    let files = match programs("fmt", paths) {
+        Ok(files) => files,
+        Err(code) => return code,
+    };
     let mut status = 0;
-    for path in paths {
+    for path in &files {
         let Some(source) = read(path) else {
             status = 1;
             continue;
@@ -280,7 +342,7 @@ fn fmt(paths: &[&str], check: bool) -> u8 {
     status
 }
 
-fn build(path: &str, output: &str) -> u8 {
+fn build(path: &str, output: Option<&str>) -> u8 {
     match build::build(path, output) {
         Ok(()) => 0,
         Err(message) => {

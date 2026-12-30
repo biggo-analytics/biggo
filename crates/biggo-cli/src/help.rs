@@ -2,6 +2,8 @@
 //! the REPL. The entries are the rows of the tables in `docs/06-builtins.md`, which is built
 //! into the executable, so the terminal and the documentation say the same thing.
 
+use biggo_syntax::TokenKind;
+
 const REFERENCE: &str = include_str!("../../../docs/06-builtins.md");
 
 const MORE: &str = "https://github.com/biggo-analytics/biggo/blob/main/docs/06-builtins.md";
@@ -38,8 +40,19 @@ fn names(signatures: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// The rows of the reference that describe functions: the section each is in, the headings
-/// of its table, and its cells.
+/// The section whose rows are about the words and signs of the language, not functions.
+const SYNTAX: &str = "Keywords and operators";
+
+/// Whether the first cell of a row of `SYNTAX` has the keyword or the operator `name` in it.
+fn has_symbol(forms: &str, name: &str) -> bool {
+    let symbol = TokenKind::of_word(name) != TokenKind::Ident
+        || !name.contains(|ch: char| ch.is_alphanumeric());
+    let mut code = forms.split('`').skip(1).step_by(2);
+    symbol && code.any(|code| code.split([' ', '(']).any(|word| word == name))
+}
+
+/// The rows of the reference that describe functions, or the words and signs of the language:
+/// the section each is in, the headings of its table, and its cells.
 fn rows() -> impl Iterator<Item = (&'static str, Vec<String>, Vec<String>)> {
     let mut section = "";
     let mut headings: Vec<String> = Vec::new();
@@ -55,18 +68,45 @@ fn rows() -> impl Iterator<Item = (&'static str, Vec<String>, Vec<String>)> {
             headings = row;
             return None;
         }
-        let described = names(&row[0]).next().is_some();
+        let described = section == SYNTAX || names(&row[0]).next().is_some();
         described.then(|| (section, headings.clone(), row))
     })
 }
 
-/// What the reference says about the built-in function `name`, as text for a terminal.
-/// `None` if there is no such function.
+/// A cell as it is shown on a terminal: without the marks of code, and of a link only its text.
+fn plain(cell: &str) -> String {
+    let mut text = String::new();
+    let mut rest = cell;
+    while let Some((before, link)) = rest.split_once('[') {
+        let Some((label, after)) = link.split_once("](") else {
+            break;
+        };
+        // An index such as `xs[i]` is no link.
+        let Some((_, after)) = after
+            .split_once(')')
+            .filter(|_| !label.contains(['[', '`']))
+        else {
+            break;
+        };
+        text.push_str(before);
+        text.push_str(label);
+        rest = after;
+    }
+    text.push_str(rest);
+    text.replace('`', "")
+}
+
+/// What the reference says about the built-in function `name`, or about a keyword or an
+/// operator, as text for a terminal. `None` if there is no such thing.
 pub fn entry(name: &str) -> Option<String> {
     let mut text = String::new();
     let mut last = "";
     for (section, headings, row) in rows() {
-        if !names(&row[0]).any(|found| found == name) {
+        let found = match section {
+            SYNTAX => has_symbol(&row[0], name),
+            _ => names(&row[0]).any(|found| found == name),
+        };
+        if !found {
             continue;
         }
         if section != last {
@@ -77,8 +117,9 @@ pub fn entry(name: &str) -> Option<String> {
         for (heading, cell) in headings.iter().zip(&row).skip(1) {
             match heading.as_str() {
                 "Takes" | "Returns" => {
-                    text.push_str(&format!("    {heading}: {}\n", cell.replace('`', "")));
+                    text.push_str(&format!("    {heading}: {}\n", plain(cell)));
                 }
+                _ if section == SYNTAX => text.push_str(&format!("    {}\n", plain(cell))),
                 _ => text.push_str(&format!("    {cell}\n")),
             }
         }
@@ -88,6 +129,87 @@ pub fn entry(name: &str) -> Option<String> {
     }
     text.push_str(&format!("\nThe full reference, with examples: {MORE}\n"));
     Some(text)
+}
+
+/// The sections of the reference in its order, each with its rows.
+fn groups() -> Vec<(&'static str, Vec<Vec<String>>)> {
+    let mut groups: Vec<(&str, Vec<Vec<String>>)> = Vec::new();
+    for (section, _, row) in rows() {
+        match groups.last_mut() {
+            Some((last, rows)) if *last == section => rows.push(row),
+            _ => groups.push((section, vec![row])),
+        }
+    }
+    groups
+}
+
+/// The names of all built-in functions by group.
+pub fn list() -> String {
+    const WIDTH: usize = 80;
+    let mut text = String::new();
+    for (section, rows) in groups() {
+        let mut found: Vec<&str> = Vec::new();
+        for row in &rows {
+            let code = row[0].split('`').skip(1).step_by(2);
+            let syntax = code
+                .flat_map(|code| code.split([' ', '(', ',']))
+                .filter(|word| {
+                    let known = TokenKind::of_word(word) != TokenKind::Ident;
+                    let sign = !word.is_empty() && !word.contains(|ch: char| ch.is_alphanumeric());
+                    let filler = ["=", "{", "}", "...", "=>", "->", ")", "|", "_"];
+                    known || sign && !filler.contains(word)
+                });
+            let words: Vec<&str> = match section {
+                SYNTAX => syntax.collect(),
+                _ => names(&row[0]).collect(),
+            };
+            for name in words {
+                if !found.contains(&name) {
+                    found.push(name);
+                }
+            }
+        }
+        text.push_str(&format!("{section}:\n"));
+        let mut line = String::from(" ");
+        for name in found {
+            if line.len() + 1 + name.len() > WIDTH {
+                text.push_str(&format!("{line}\n"));
+                line = String::from(" ");
+            }
+            line.push_str(&format!(" {name}"));
+        }
+        text.push_str(&format!("{line}\n"));
+    }
+    text.push_str(
+        "\n`biggo help <name>` describes one of them, `biggo help --list <group>` those of a group.\n",
+    );
+    text
+}
+
+/// What each function does of the groups that have `wanted` in their names. The error names the
+/// groups.
+pub fn list_of(wanted: &str) -> Result<String, String> {
+    let wanted = wanted.to_lowercase();
+    let groups = groups();
+    let mut text = String::new();
+    for (section, rows) in &groups {
+        if !section.to_lowercase().contains(&wanted) {
+            continue;
+        }
+        text.push_str(&format!("{section}:\n"));
+        for row in rows {
+            let meaning = row.last().expect("a row has cells");
+            text.push_str(&format!("  {}\n    {}\n", plain(&row[0]), plain(meaning)));
+        }
+    }
+    if text.is_empty() {
+        let names: Vec<&str> = groups.iter().map(|(section, _)| *section).collect();
+        return Err(format!(
+            "there is no group `{wanted}`; the groups are {}",
+            names.join(", ")
+        ));
+    }
+    Ok(text)
 }
 
 /// What to say when `name` is not a built-in function: the names that are close to it.
@@ -153,6 +275,49 @@ mod tests {
             "{text}"
         );
         assert_eq!(entry("nonesuch"), None);
+    }
+
+    #[test]
+    fn the_words_and_signs_of_the_language_have_entries() {
+        let signs = [
+            "??", "|>", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=",
+        ];
+        let words = TokenKind::KEYWORDS.iter().map(|(word, _)| *word);
+        for name in words.chain(signs) {
+            let text = entry(name).unwrap_or_else(|| panic!("`{name}` has no entry"));
+            assert!(text.starts_with(SYNTAX), "{name}: {text}");
+        }
+        assert!(
+            entry("if")
+                .unwrap()
+                .contains("    a or b, by a condition. It works on columns too\n")
+        );
+        // A name that a form only takes as an example has none.
+        assert_eq!(entry("condition"), None);
+    }
+
+    #[test]
+    fn functions_are_listed_by_group() {
+        let list = list();
+        assert!(list.contains("\nstring:\n  length lower "), "{list}");
+        assert!(list.contains("Keywords and operators:\n  let fn type import if else match"));
+        assert!(list.lines().all(|line| line.len() <= 90), "{list}");
+        let named = |name: &str| list.split_whitespace().any(|word| word == name);
+        let missing = |name: &&str| !named(name);
+        let missing: Vec<&str> = biggo_types::builtin_names()
+            .into_iter()
+            .filter(missing)
+            .collect();
+        assert!(missing.is_empty(), "{missing:?}");
+
+        let dates = list_of("dates").unwrap();
+        assert!(dates.starts_with("Dates and times:\n  "), "{dates}");
+        assert!(dates.contains("\n  start_of_week(d)"), "{dates}");
+        let wrong = list_of("colours").unwrap_err();
+        assert!(
+            wrong.contains("the groups are null, Numbers, string"),
+            "{wrong}"
+        );
     }
 
     #[test]

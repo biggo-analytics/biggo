@@ -87,7 +87,7 @@ fn traced(err: Error, expr: &Expr, batch: &RecordBatch) -> Error {
     }
     let mut err = err.at(expr.origin);
     let names = shown_columns(expr);
-    if names.is_empty() {
+    if names.is_empty() || err.of_many {
         return err;
     }
     // Between `fine` rows, for which it has a value, and `failing` rows, for which it has not.

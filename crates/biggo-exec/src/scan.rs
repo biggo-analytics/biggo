@@ -5,11 +5,13 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Read as _;
 use std::ops::{Deref, Range};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array,
     DurationMicrosecondArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    new_null_array,
 };
 use arrow::compute::{CastOptions, and_kleene, cast_with_options, filter_record_batch};
 use arrow::datatypes::{
@@ -19,11 +21,6 @@ use biggo_plan::read::{self, Read, Unread};
 use biggo_plan::{
     ColType, DataType, Expr, Field, Format, Quoted, Scalar, Scan, Schema, Zone, shown_path,
 };
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
-};
-use parquet::errors::ParquetError;
 use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch, decimals, scalars_to_array};
@@ -31,7 +28,7 @@ use crate::expr::{eval_array, to_strings};
 use crate::fields::{Bad, Fault, Notation, Nulls, Plainly, Texts, checked, column};
 use crate::guard::guarded;
 use crate::mapped::Mapped;
-use crate::{BatchIter, Error, Result, csv, json, row_groups, stop};
+use crate::{BatchIter, Error, Result, csv, json, parts, stop};
 
 /// Rows per batch. Large enough that per-batch overhead is small, small enough that a batch
 /// of a few columns stays in the cache.
@@ -67,7 +64,7 @@ fn pieces(scan: &Scan) -> Result<Pieces> {
     let shape = Arc::new(Shape::new(scan));
     let pieces = guarded(&shape.file, || match scan.format {
         Format::Csv => csv::pieces(scan, &shape),
-        Format::Parquet => parquet_pieces(scan, &shape),
+        Format::Parquet => parts::pieces(scan, &shape),
         Format::Json => json::pieces(scan, &shape),
         Format::Sqlite => sqlite_pieces(scan, &shape),
         Format::Excel => crate::excel::pieces(scan, &shape),
@@ -80,20 +77,36 @@ fn pieces(scan: &Scan) -> Result<Pieces> {
     })))
 }
 
-/// The files that a scan reads, each as a scan of its own: the file at the path, or, when
-/// there is none and the path has `*`, `?` or `[`, the files that it matches as a pattern.
-/// They come in the order of their names, so that a query reads them the same way each time.
+/// The files that a scan reads, each as a scan of its own: the file at the path, or those that
+/// match it as a pattern.
 fn files(scan: &Scan) -> Result<Vec<Scan>> {
-    let pattern = scan.path.to_string_lossy();
-    let one = matches!(
+    let database = matches!(
         scan.format,
         Format::Sqlite | Format::Postgres | Format::Mysql
-    ) || !pattern.contains(['*', '?', '['])
-        || scan.path.exists();
-    if one {
+    );
+    let found = match database {
+        true => None,
+        false => matching(&scan.path, &scan.display_path)?,
+    };
+    let Some(found) = found else {
         return Ok(vec![scan.clone()]);
+    };
+    let files = found.into_iter().map(|(path, shown)| Scan {
+        path,
+        display_path: shown.into(),
+        ..scan.clone()
+    });
+    Ok(files.collect())
+}
+
+/// The files that match `path` as a pattern, which `*`, `?` or `[` make it unless there is a
+/// file of that name, each with what messages call it. They come in the order of their names, so
+/// that a query reads them the same way each time. `None` if the path is no pattern.
+pub(crate) fn matching(path: &Path, shown: &str) -> Result<Option<Vec<(PathBuf, String)>>> {
+    let pattern = path.to_string_lossy();
+    if !pattern.contains(['*', '?', '[']) || path.exists() {
+        return Ok(None);
     }
-    let shown = &*scan.display_path;
     let matches = glob::glob(&pattern).map_err(|err| {
         Error::new(format!(
             "{} is not a pattern for files: {}",
@@ -113,19 +126,18 @@ fn files(scan: &Scan) -> Result<Vec<Scan>> {
         if path.is_dir() {
             continue;
         }
-        let display_path = match path.to_string_lossy().get(folder..) {
-            Some(name) => shown_path(name).into(),
-            None => shown_path(&path).into(),
+        let named = match path.to_string_lossy().get(folder..) {
+            Some(name) => shown_path(name),
+            None => shown_path(&path),
         };
-        found.push(Scan {
-            path,
-            display_path,
-            ..scan.clone()
-        });
+        found.push((path, named));
     }
     match found.is_empty() {
-        true => Err(Error::new(format!("no file matches {shown}"))),
-        false => Ok(found),
+        true => {
+            let place = crate::looked_in(path, shown);
+            Err(Error::new(format!("no file matches {shown}{place}")))
+        }
+        false => Ok(Some(found)),
     }
 }
 
@@ -209,9 +221,8 @@ pub(crate) struct Shape {
     /// The declared columns that are read from the file: those produced and those the
     /// filters need.
     pub(crate) read: Schema,
-    /// The columns the filters see: those of `read`, and after them the column that holds
-    /// the name of the file, if it is wanted.
-    whole: Schema,
+    /// The column that holds the name of the file, if it is wanted.
+    name: Option<Field>,
     output: Schema,
     /// The conditions that every row has to pass which is given on.
     pub(crate) filters: Vec<Expr>,
@@ -223,7 +234,7 @@ pub(crate) struct Shape {
 impl Shape {
     fn new(scan: &Scan) -> Self {
         let wanted = |name: &str| {
-            scan.schema.field(name).is_some()
+            !scan.counted && scan.schema.field(name).is_some()
                 || scan
                     .filters
                     .iter()
@@ -238,18 +249,16 @@ impl Shape {
             .filter(|f| wanted(&f.name))
             .cloned()
             .collect();
-        // The rows of a file are counted by reading something, even if only its name is
-        // wanted.
-        if read.is_empty() {
+        // A Parquet file says how many rows it has. The rows of the others are counted by
+        // reading something of them.
+        if read.is_empty() && scan.format != Format::Parquet {
             read.extend(in_file.first().copied().cloned());
         }
-        let mut whole = read.clone();
-        whole.extend(name.into_iter().filter(|f| wanted(&f.name)).cloned());
         Self {
             file: scan.display_path.to_string(),
             declared: scan.declared.clone(),
             read: Schema::new(read),
-            whole: Schema::new(whole),
+            name: name.into_iter().find(|f| wanted(&f.name)).cloned(),
             output: (*scan.schema).clone(),
             filters: scan.filters.clone(),
             zone: scan.read.zone,
@@ -265,7 +274,7 @@ impl Shape {
             file: file.to_string(),
             declared: Arc::new(schema.clone()),
             read: schema.clone(),
-            whole: schema.clone(),
+            name: None,
             output: schema,
             filters: Vec::new(),
             zone: None,
@@ -330,27 +339,77 @@ impl Shape {
         Ok(None)
     }
 
+    /// A column as the file has it, once it is clear that it has no missing values if it is
+    /// declared to have none.
+    pub(crate) fn checked(&self, field: &Field, column: ArrayRef) -> Result<ArrayRef> {
+        if column.null_count() > 0 && !field.ty.nullable {
+            return Err(Error::new(format!(
+                "column `{0}` of {1} has missing values, but is declared `{2}`; \
+                 declare it `{2}?`",
+                field.name,
+                self.file,
+                field.ty.dtype.name()
+            )));
+        }
+        // A file can hold negative zero and any "not a number"; a column holds one of each.
+        Ok(crate::expr::canonical(column))
+    }
+
     /// Turns decoded columns, which are those of `read` in order and in type, into output.
     pub(crate) fn finish(&self, decoded: Vec<ArrayRef>, rows: usize) -> Result<RecordBatch> {
-        let mut columns = Vec::with_capacity(self.whole.fields.len());
-        for (field, column) in self.read.fields.iter().zip(decoded) {
-            if column.null_count() > 0 && !field.ty.nullable {
-                return Err(Error::new(format!(
-                    "column `{0}` of {1} has missing values, but is declared `{2}`; \
-                     declare it `{2}?`",
-                    field.name,
-                    self.file,
-                    field.ty.dtype.name()
-                )));
-            }
-            // A file can hold negative zero and any "not a number"; a column holds one of each.
-            columns.push(crate::expr::canonical(column));
+        let fields: Vec<&Field> = self.read.fields.iter().collect();
+        let (batch, wanted) = self.tested(&fields, decoded, rows, false)?;
+        let columns = &batch.columns()[..fields.len()];
+        let output = self.output(&[(&fields, columns)], batch.num_rows())?;
+        Ok(match wanted {
+            Some(wanted) => filter_record_batch(&output, &wanted)?,
+            None => output,
+        })
+    }
+
+    /// The rows that pass the conditions, which read no other column of the file than
+    /// `fields`: the values of these columns, and the places the rows have in the batch.
+    pub(crate) fn passing(
+        &self,
+        fields: &[&Field],
+        decoded: Vec<ArrayRef>,
+        rows: usize,
+    ) -> Result<(Vec<ArrayRef>, Int64Array)> {
+        let (mut batch, wanted) = self.tested(fields, decoded, rows, true)?;
+        if let Some(wanted) = wanted {
+            batch = filter_record_batch(&batch, &wanted)?;
         }
-        if self.whole.fields.len() > self.read.fields.len() {
-            let name: StringArray = std::iter::repeat_n(Some(self.file.as_str()), rows).collect();
-            columns.push(Arc::new(name));
+        let places = batch.column(batch.num_columns() - 1);
+        let places = places.as_primitive::<Int64Type>().clone();
+        Ok((batch.columns()[..fields.len()].to_vec(), places))
+    }
+
+    /// Puts the decoded columns `fields` to the conditions. Returns a batch with these columns,
+    /// from which some rows may be gone, and which of its rows pass; all, if that is `None`.
+    /// Where the rows are `placed`, its last column has the place of each.
+    fn tested(
+        &self,
+        fields: &[&Field],
+        decoded: Vec<ArrayRef>,
+        rows: usize,
+        placed: bool,
+    ) -> Result<(RecordBatch, Option<BooleanArray>)> {
+        let mut schema: Vec<Field> = Vec::with_capacity(fields.len() + 2);
+        let mut columns = Vec::with_capacity(fields.len() + 2);
+        for (field, column) in fields.iter().zip(decoded) {
+            schema.push((*field).clone());
+            columns.push(self.checked(field, column)?);
         }
-        let mut batch = make_batch(&self.whole, columns, rows)?;
+        if let Some(name) = &self.name {
+            schema.push(name.clone());
+            columns.push(self.file_name(rows));
+        }
+        if placed {
+            // No column of a table has an empty name.
+            schema.push(Field::new("", ColType::required(DataType::Int)));
+            columns.push(Arc::new(Int64Array::from_iter_values(0..rows as i64)));
+        }
+        let mut batch = make_batch(&Schema::new(schema), columns, rows)?;
         // Which rows of the batch are wanted. To take them out of every column costs more than
         // a cheap condition for all rows, so it is put off for as long as it can be: at best
         // it is done once, for the columns that are still needed.
@@ -369,18 +428,39 @@ impl Shape {
                 None => keep,
             });
         }
-        let output = self.output.fields.iter().map(|field| {
-            let index = self
-                .whole
-                .index_of(&field.name)
-                .expect("output columns are read");
-            batch.column(index).clone()
+        Ok((batch, wanted))
+    }
+
+    fn file_name(&self, rows: usize) -> ArrayRef {
+        let names: StringArray = std::iter::repeat_n(Some(self.file.as_str()), rows).collect();
+        Arc::new(names)
+    }
+
+    /// A batch of the columns that are asked for, out of those in `parts`.
+    pub(crate) fn output(
+        &self,
+        parts: &[(&[&Field], &[ArrayRef])],
+        rows: usize,
+    ) -> Result<RecordBatch> {
+        let columns = self.output.fields.iter().map(|field| {
+            let mut found = parts.iter().filter_map(|(fields, columns)| {
+                let place = fields.iter().position(|other| other.name == field.name)?;
+                Some(columns[place].clone())
+            });
+            match found.next() {
+                Some(column) => column,
+                None if self
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.name == field.name) =>
+                {
+                    self.file_name(rows)
+                }
+                // Only the rows are counted.
+                None => new_null_array(&arrow_type(field.ty.dtype), rows),
+            }
         });
-        let output = make_batch(&self.output, output.collect(), batch.num_rows())?;
-        Ok(match wanted {
-            Some(wanted) => filter_record_batch(&output, &wanted)?,
-            None => output,
-        })
+        make_batch(&self.output, columns.collect(), rows)
     }
 
     /// Where each column that is read stands among those named `available`.
@@ -468,7 +548,7 @@ impl<'s> Gathered<'s> {
     }
 }
 
-fn open(scan: &Scan) -> Result<File> {
+pub(crate) fn open(scan: &Scan) -> Result<File> {
     crate::open(&scan.path, &scan.display_path)
 }
 
@@ -736,80 +816,6 @@ pub(crate) fn declared(
     }))
 }
 
-fn parquet_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
-    fn unreadable(file: &str) -> impl Fn(ParquetError) -> Error {
-        move |err| Error::new(format!("cannot read {file}: {}", Error::from(err)))
-    }
-    // The footer describes the whole file. It is read once and shared by the pieces.
-    let metadata = ArrowReaderMetadata::load(&open(scan)?, ArrowReaderOptions::new())
-        .map_err(unreadable(&shape.file))?;
-    let available: Vec<String> = metadata
-        .schema()
-        .fields()
-        .iter()
-        .map(|field| field.name().clone())
-        .collect();
-    for field in &shape.read.fields {
-        if !available.iter().any(|name| *name == *field.name) {
-            return Err(shape.missing_column(&field.name, &available));
-        }
-    }
-    let names: Arc<Vec<String>> = Arc::new(
-        shape
-            .read
-            .fields
-            .iter()
-            .map(|f| f.name.to_string())
-            .collect(),
-    );
-    let wanted = row_groups::wanted(&metadata, shape);
-    let row_groups = (0..wanted.len()).filter(move |&row_group| wanted[row_group]);
-    let path = scan.path.clone();
-    let shape = shape.clone();
-    let pieces = row_groups.map(move |row_group| {
-        let (shape, path, names, metadata) =
-            (shape.clone(), path.clone(), names.clone(), metadata.clone());
-        Box::new(move |batches: &mut Vec<RecordBatch>| {
-            let file = crate::open(&path, &shape.file)?;
-            let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata);
-            let columns = names.iter().map(String::as_str);
-            let mask = ProjectionMask::columns(builder.parquet_schema(), columns);
-            let builder = builder
-                .with_projection(mask)
-                .with_row_groups(vec![row_group])
-                .with_batch_size(BATCH_ROWS);
-            let file = &shape.file;
-            let builder = match shape.most() {
-                usize::MAX => builder,
-                most => builder.with_limit(most),
-            };
-            for batch in builder.build().map_err(unreadable(file))? {
-                let batch = batch.map_err(|err| unreadable(file)(err.into()))?;
-                // The file stores its columns in its own order.
-                let mut columns = Vec::with_capacity(names.len());
-                for (name, field) in names.iter().zip(&shape.read.fields) {
-                    let column = batch.column_by_name(name);
-                    let column = column
-                        .ok_or_else(|| Error::new(format!("{file} has no column `{name}`")))?;
-                    let values = declared(column, field, shape.zone).map_err(|fault| {
-                        Error::new(format!("{file}: {}", fault.message(field, "column")))
-                    })?;
-                    columns.push(values.ok_or_else(|| {
-                        Error::new(format!(
-                            "column `{name}` of {file} holds {}, which cannot be read as {}",
-                            column.data_type(),
-                            field.ty.dtype.with_article()
-                        ))
-                    })?);
-                }
-                batches.push(shape.finish(columns, batch.num_rows())?);
-            }
-            Ok(())
-        }) as Piece
-    });
-    Ok(Box::new(pieces))
-}
-
 /// Reads a value of a SQLite row as one of the type of its column.
 fn sql_value(
     value: rusqlite::types::ValueRef,
@@ -842,10 +848,7 @@ fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
         return Err(Error::new("internal error: a SQLite scan without a query"));
     };
     if !scan.path.exists() {
-        return Err(Error::new(format!(
-            "cannot open {}: there is no such file",
-            shape.file
-        )));
+        return Err(crate::no_such_file(&scan.path, &shape.file));
     }
     let (path, shape) = (scan.path.clone(), shape.clone());
     let piece = move |batches: &mut Vec<RecordBatch>| {

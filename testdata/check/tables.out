@@ -52,7 +52,7 @@ error: `sort` needs at least one key
 15 | sales |> sort()
    | ^^^^^^^^^^^^^^^
 
-error: `read_csv` needs the row type of the data, as in `read_csv<{id: int}>("file")`
+error: `read_csv` needs the row type of the data, as in `read_csv<{id: int}>("file")`; the command `biggo infer file` writes it
   --> check/tables.bgo:16:1
    |
 16 | read_csv("x.csv")

@@ -39,20 +39,22 @@ bytecode ── VM ──► values (int, string, list, record, closure, ...)
 
 | Crate | Role | Approximate size |
 | --- | --- | --- |
-| `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 2,800 lines |
-| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 5,200 |
-| `biggo-plan` | schema, column expressions, logical plan, optimizer | 2,100 |
-| `biggo-exec` | engine: reading/writing files, filter, aggregate, join, sort, window | 4,100 |
-| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 2,800 |
-| `biggo-fmt` | formatter | 800 |
-| `biggo-lsp` | language server | 550 |
-| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 600 |
+| `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 4,200 lines |
+| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 9,500 |
+| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 5,700 |
+| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 14,800 |
+| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 4,600 |
+| `biggo-fmt` | formatter | 850 |
+| `biggo-lsp` | language server | 700 |
+| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,400 |
 
 Dependencies go one way: `syntax` ← `plan` ← `types` ← `eval` → `exec`.
 `biggo-types` knows nothing about the engine (only the shape of a plan), and `biggo-exec` knows
-nothing about the language (it takes a plan in and returns Arrow batches). The main external
-dependencies are `arrow` / `parquet` (data format and compute kernels), `rayon` (thread pool),
-`rusqlite` (bundled SQLite), `memmap2`, `hashbrown`.
+nothing about the language (it takes a plan in and returns Arrow batches). What both need for a
+single value, such as what counts as a date or what `like` matches, is in `biggo-plan`. The main
+external dependencies are `arrow` / `parquet` (data format and compute kernels), `rayon` (thread
+pool), `rusqlite` (bundled SQLite), `postgres`, `mysql` and `rustls` (database servers), `calamine`
+and `rust_xlsxwriter` (Excel), `memmap2`, `hashbrown`.
 
 ## Front end: from text to AST
 
@@ -71,10 +73,18 @@ The **parser** (`parser.rs`) is recursive descent for statements and a Pratt par
   numbers.
 - **Error recovery**: on a syntax error, the parser skips to the start of the next statement and
   continues, so it reports several errors in one pass.
-- **Depth limit** of 256 levels, so that strange input cannot overflow the stack.
+- **Limits**: 256 levels of nesting, and 10,000 links in one chain, such as the terms of a sum or the
+  arms of a `match`, so that strange input cannot overflow the stack. The passes after the parser
+  recurse along such a chain, which is why the threads that they run on have large stacks.
+- **What other languages write**, such as `&&`, `<>`, `'text'`, `SELECT` or a block after `:`, is
+  recognized in the lexer, in `advice` in the parser and by its name in `foreign.rs`, and the message
+  says how biggo writes it.
 
-A **diagnostic** has only a span and a message. `SourceFile::render` draws it with the source line
-and `^^^`. Every pass, from the lexer to the VM, reports errors with this same structure.
+A **diagnostic** has a span, a message, and sometimes notes: `SourceFile::render` draws it with the
+source line and `^^^`, and the notes below. Every pass, from the lexer to the VM, reports errors with
+this same structure. An error of the engine carries the `Origin` of the expression that failed, so
+that it is shown at `price / qty` and not at the `print` that ran the query, and notes with the values
+of the row.
 
 ## The type checker
 
@@ -94,6 +104,9 @@ The main mechanisms (`check.rs`):
 - `coerce(expr, type)` inserts a conversion node when the conversion loses no information.
 - A lambda gets the types of its parameters from the context (`FnHint`) passed down from the place
   where it is written.
+- A statement that only gives a value is an error (`unused.rs`), because nothing would use the value.
+- For a name that means nothing where it stands, `names.rs` looks for the one that was probably meant:
+  among the columns, the variables, the built-in functions, and what other languages call them.
 
 ### Column expressions
 
@@ -109,10 +122,14 @@ This rule is why `where(qty > threshold())` calls `threshold()` once. In
 `where(since == "" or day >= to_date(since))` both `since == ""` and `to_date(since)` are such
 values, and the first one is there to keep the second from failing. So `guards.rs` makes the second
 one `if since == "" { null } else { to_date(since) }`: a value is computed only where the conditions
-before it ask for it, as far as those read no column themselves. A function you write
-yourself has no `plan::Expr` form, so a call of one with a column among its arguments is replaced,
-during `lower`, by the checked body of the function with the arguments in place of its
-parameters (`inline.rs`). What the engine receives is the body, written out.
+before it ask for it, as far as those read no column themselves.
+
+A function you write yourself has no `plan::Expr` form, so a call of one with a column among its
+arguments is replaced, during `lower`, by the checked body of the function with the arguments in place
+of its parameters (`inline.rs`). What the engine receives is the body, written out. A parameter or a
+`let` that depends on a column becomes an `ExprKind::Let`, whose value the engine computes once for
+each batch, however many places read it. A value that can stop the program is computed where it is
+read instead, and only for the rows that get there.
 
 ### What disappears before the engine (desugaring)
 
@@ -143,6 +160,9 @@ at fixed positions counted from the base of the frame.
   emits instructions such as `AddInt`, `LtInt` that need no type check at run time.
 - A **closure** is a function id plus the captured values (`captures`), which are copied when the
   closure is created.
+- **The last use of a variable** moves its value out instead of copying it (`last_use.rs`). A map or a
+  list that nobody else holds is then changed in place, so that a `fold` which puts one entry after
+  another into a map does not copy the map each time.
 - **Loops** (`map` `filter` `fold` `each`) are compiled to `LoopStart` / `LoopNext` /
   `LoopStep` / `LoopEnd` instructions in the function that calls them, not to a nested call inside
   the VM. A function called by a loop is therefore an ordinary call in the same dispatch loop:
@@ -151,11 +171,14 @@ at fixed positions counted from the base of the frame.
   values from the stack, then calls `TableOp::build`, which gives a `Value::Table(Arc<Plan>)`.
   Nothing has run yet.
 - **Built-in functions that run a query** (`print`, `write_*`, `count`, `to_rows`, ...) call into
-  `biggo-exec`.
+  `biggo-exec`. Under `biggo explain` they print the plan first, and only those run whose result the
+  program goes on with.
 - The call stack can be 100,000 frames deep.
 
-`Session` (`lib.rs`) ties everything together for one piece of source: parse → load the files
-pulled in by `import` (each file once, with circular imports detected) → type check → compile → run.
+`Session` (`lib.rs`) ties everything together for one piece of source: parse → parse and type check
+the files pulled in by `import` (each file once, with circular imports detected) → type check →
+compile → run, the imported files first. Nothing runs, in an imported file either, unless every file
+passes.
 One session can take several pieces of source in a row, and each piece sees the definitions of the
 earlier ones: the REPL is a session fed one line at a time, and `biggo test` is a session that runs
 the test file and is then fed each `test_x()` in turn.
@@ -171,19 +194,25 @@ Before a plan runs, `optimize` (`optimize.rs`) rewrites it in this order:
 1. **simplify**: evaluates expressions that contain no column down to constants (constant folding),
    and removes filters that are always `true`.
 2. **push filters**: pushes each `Filter` down as close to the data as possible. It goes through
-   `Project` (rewriting the predicate with the source expressions), through `Aggregate` when it uses
-   only group keys, through `Window` when it uses only partition columns, down both sides of a
-   `Join` as far as the join type allows, and finally **into `Scan`**, which filters rows while the
-   file is being decoded. A predicate that can fail at run time (such as `%`) is not moved past a
-   point where it would meet rows that the original program never let it see.
-3. **push limits**: a `Sort` followed by a `Limit` becomes a top-n (`fetch`), and a `Limit` above a
-   `Scan` stops reading the file once enough rows have been read.
-4. **prune columns**: walks from the top down to find which columns each node really needs, and cuts
+   `Project` where the columns it reads are copies, through `Aggregate` when it uses only group keys,
+   through `Window` when it uses only partition columns, through `Unpivot` and `Explode` when it does
+   not use what they make, down both sides of a `Join` as far as the join type allows, and finally
+   **into `Scan`**, which filters rows while the file is being decoded. A condition on the key of one
+   side of a join is applied to the other side too, whose rows would find no partner.
+3. **push limits**: a `Sort` followed by a `Limit` becomes a top-n (`fetch`), two sorts in a row
+   become one, and a `Limit` above a `Scan` stops reading the file once enough rows have been read.
+   Above a `Union` it holds for each of the inputs too.
+4. **drop sorts** whose order nobody sees, as below a `count`.
+5. **prune columns**: walks from the top down to find which columns each node really needs, and cuts
    the rest, all the way to `Scan`, which does not decode columns that nobody uses.
-5. **merge projects**: nested `Project` nodes are merged into a single layer.
+6. **merge projects**: nested `Project` nodes are merged into a single layer.
 
-Every rule keeps the result identical bit for bit, including the order of rows. `biggo explain`
-shows the plan before and after.
+Every rule keeps the result identical bit for bit, including the order of rows. What a program means
+is what it would give if every step were computed as it is written, one after the other. The
+optimizer may avoid an error that way, such as one in a column that nobody uses, but it never adds
+one: conditions keep the order in which the program has them, and one that can fail
+(`Expr::can_fail`) is not moved to where it would meet rows that an earlier step had dropped.
+`biggo explain` shows the plan before and after.
 
 ## Execution engine
 
@@ -195,21 +224,38 @@ on whole arrays with Arrow kernels, which the Rust compiler can turn into SIMD i
 stops pulling early (such as `take(5)`), the remaining work never happens. Operations that work one
 batch at a time (`Filter`, `Project`, `Unpivot`, `Explode`, the probe side of a join) use `par_map`:
 it pulls as many batches as there are cores, processes them at the same time, and emits them
-**in the original order**.
+**in the original order**. Before each such round it looks whether somebody has pressed Ctrl-C
+(`stop.rs`).
 
-**Scan** (`scan.rs`): a file is split into "chunks" that can be decoded independently. CSV and JSON
-are cut every 2 MiB at a line boundary (CSV counts `"` so that it does not cut in the middle of a
-value that contains a line break), and Parquet is split by row group. Chunks are decoded as many at
-a time as there are cores, and the scan's filter runs inside the chunk. The chunk size is fixed and
-does not depend on the number of cores, so that the batches that flow out are the same on every
-machine.
+**Scan** (`scan.rs`): a file is split into "pieces" that can be decoded independently. CSV (`csv.rs`)
+and JSON (`json.rs`) are cut every 2 MiB at the end of a row: whether a line break is inside a quoted
+value depends on all the text before it, so the text is looked at in blocks, several at once, for
+each state that a block can start in. Pieces are decoded as many at a time as there are cores, and the
+scan's filter runs inside the piece. The size of a piece is fixed and does not depend on the number of
+cores, so that the batches that flow out are the same on every machine. In a piece the fields are
+found first, and then each wanted column is read from top to bottom. Every source reads a text as
+`biggo_plan::read` says, so that a value which is written the same is read the same from a CSV file, a
+workbook or a database.
+
+Of a Parquet file (`parts.rs`), the row groups are left out whose least and greatest values show that
+no row can pass the filter (`row_groups.rs`). A piece is a part of a row group that takes about 32 MiB
+once it is decoded, and always whole batches, so that how a row group is divided does not change the
+batches. Of a part, the columns that the filter reads are decoded first. If no row passes, that is
+all; if few do, only their values are decoded in the other columns. A `count` decodes no column.
+
+A local file is mapped into memory (`mapped.rs`), which survives that another program cuts the file
+off meanwhile. The libraries for Parquet and Excel can panic at a damaged file, and `guard.rs` makes an
+error of that. A file is written under another name and gets its own once it is whole (`draft.rs`).
+
+**Keys** (`keys.rs`), by which rows are grouped or joined, have one of three forms: a number or a date
+is a word of 8 bytes, a single text is its bytes, and anything else is encoded as bytes in Arrow's row
+format. `Groups` is the hash table that numbers the different keys.
 
 **Aggregate** (`aggregate.rs`) is a two-stage hash aggregation:
 
 1. Batches are gathered into "runs" of 4 batches. Each run is aggregated on its own core into a
-   partial result: the group keys are encoded as bytes (Arrow's row format), a hash table then finds
-   the group number, and the accumulator of each aggregate updates over the whole batch in a tight
-   loop.
+   partial result: `Groups` finds the number of each row's group, and the accumulator of each
+   aggregate updates over the whole batch in a tight loop.
 2. The partial results are merged: if there are few groups, they are merged one run at a time; if
    there are more than 50,000 groups, the groups are split into partitions by the hash of the key
    and each partition is merged on its own core. Finally the groups are sorted back into the order
@@ -218,28 +264,40 @@ machine.
 For fixed-width types, `count_distinct` simply keeps the values of each group, then sorts and counts
 them at the end on every core, which is faster than maintaining a hash set per group along the way.
 
-**Join** (`join.rs`) is a hash join: it builds a hash table from the whole right table, then probes
-it with the batches of the left table in parallel.
+**Holding rows** (`held.rs`): a sort, a window and the right table of a join have to see all of their
+input. They hold it in the batches in which it came, evaluate only the columns that they need as a
+whole, and put together the rows of their result a batch at a time, when it is asked for.
 
-**Sort** (`ops.rs`): top-n uses Arrow's partial selection. A full-table sort encodes the key of each
-row as bytes that can be compared directly (in parallel, range by range), then sorts the row numbers
-on every core, carrying the first 16 bytes of the key along with each row number so that most
-comparisons finish without reading the full key. Rows with equal keys are decided by row number, so
-it is a stable sort that gives the same result however the work is divided.
+**Join** (`join.rs`) is a hash join: it numbers the keys of the right table, then looks up the batches
+of the left table there in parallel. A left table with few rows (up to 131,072) is read first. The
+right one then goes past it, and only the rows that have a partner are held. A semi or an anti join
+holds only keys. What one left batch gives is handed on in batches of the usual size, however many
+partners a row has.
+
+**Sort** (`ops.rs`): for a top-n each batch gives only its own best rows, so that no more than a few
+batches are held. A full-table sort encodes the key of each row as bytes that can be compared directly
+(in parallel, range by range), then sorts the row numbers on every core, carrying the first 16 bytes of
+the key along with each row number so that most comparisons finish without reading the full key. Rows
+with equal keys are decided by row number, so it is a stable sort that gives the same result however
+the work is divided.
 
 **Window** (`window.rs`): sorts by partition and order, finds the partition boundaries with a
 vectorized comparison of adjacent rows, computes each function in that order (one core per
-function), then puts the results back in the original row order.
+function), then puts the results back in the original row order. If the next step keeps only the first
+rows of each partition, as `where(place <= 3)` does after `place = row_number()`, each batch gives only
+its own first rows, as for a top-n.
 
 ### Reproducible results
 
 A requirement of the engine is that **results must be identical bit for bit, however many threads
 there are**. This shapes the design in several places:
 
-- `par_map` always returns batches in input order.
-- The size of file chunks and of aggregate runs is a constant that does not depend on the number of
+- `par_map` always returns batches in input order, and an error comes after the batches before it.
+- The size of file pieces and of aggregate runs is a constant that does not depend on the number of
   cores. A `float` sum (which depends on the order of addition) is therefore always added up in the
   same groupings.
+- Sums of `int` and `decimal` are exact, and so are the means made of them: 128 bits hold them, and
+  whether a sum is too large is asked once, at the end.
 - The groups of `group` come out in the order in which they were first seen, even when they are
   merged by partition.
 - Sorting breaks ties by row number.
@@ -261,7 +319,8 @@ branches are evaluated and then one is selected, which is faster.
   groups, places where a line may break), then lets the layout step choose which groups fit on a
   line. Comments are put back using their position in the source.
 - The **language server** (`biggo-lsp`) keeps the text of the open files, re-analyzes the whole file
-  on every change (the checker is fast enough: several hundred thousand lines per second), and
+  on every change (the checker is fast enough: several hundred thousand lines per second, and a
+  version that a newer one has overtaken is skipped), and
   answers hover requests from the table of types per expression. For a completion the text
   usually does not parse, so the server analyzes a copy of it: a name stands at the cursor, and
   the brackets and statements that are open there are closed. The checker runs on that copy
@@ -280,8 +339,12 @@ branches are evaluated and then one is selected, which is faster.
 | golden: syntax | `testdata/**/*.syntax` | the syntax tree or syntax errors of every example file |
 | golden: run | `testdata/run/*.out` | the output and runtime errors of the example programs |
 | golden: check | `testdata/check/*.out` | every type error message |
+| golden: errors | `testdata/errors/*.syntax` | syntax errors, and what other languages write |
 | golden: plan | `testdata/sales.plan` | the plan before and after optimization |
 | robustness | `survives_mangled_programs` | every prefix of every program, and every program with one character deleted, must not panic |
+| optimizer | `biggo-eval/tests/pipelines.rs` | pipelines made at random give what the same pipelines give with `collect` after every step, and never an error that those do not |
+| sources | `biggo-eval/tests/sources.rs` | the same text or number is read the same from CSV, JSON, Parquet, Excel and SQLite, as each type |
+| damaged files | `biggo-eval/tests/damaged.rs` | files of every format with a part of them changed, cut out or doubled give rows or an error, never a crash |
 | formatter | `biggo-fmt/tests` | formatting does not change the meaning, and formatting again gives the same result, for every example file |
 | docs | `biggo-cli/tests/docs.rs` | every program in the docs runs, and the output shown matches the real output |
 | consistency | `biggo-types/tests/in_sync.rs` | every built-in function is in the editor grammar and in the reference |
@@ -290,6 +353,8 @@ branches are evaluated and then one is selected, which is faster.
 ```sh
 cargo test                      # everything
 BIGGO_BLESS=1 cargo test        # rewrite the golden files and the output in the docs to match current behavior
+BIGGO_PIPELINES=20000 cargo test --test pipelines   # more random pipelines, after a change to the optimizer or the engine
+BIGGO_DAMAGED=20000 cargo test --test damaged       # more damaged files, after a change to a reader
 cargo clippy --all-targets      # lint
 cargo fmt                       # format the Rust code
 ```
@@ -312,8 +377,8 @@ also lists the faults that reading the present engine for that design turned up.
 3. Write the computation on Arrow arrays in `call` (`biggo-exec/src/expr.rs`). A string function
    that has no ready-made Arrow kernel is written for one value in `biggo-plan/src/text.rs` and
    applied to each row in `biggo-exec/src/text.rs`.
-4. Add the name to the editor grammar and to `docs/06-builtins.md` (the `in_sync` test warns you if
-   you forget).
+4. Run `python3 editors/vscode/sync-builtins.py`, which adds the name to the editor grammar, and
+   describe the function in `docs/06-builtins.md` (the `in_sync` test warns you if you forget).
 
 You do not need to touch the VM: scalar values are computed through the same path as columns
 (`call_scalar`), so you get the same behavior in both places automatically. If the function is
