@@ -1,0 +1,19 @@
+// Trade between two countries, in both directions.
+import "tables.bgo"
+
+fn pair(a: string, b: string) -> bool {
+  a == "FRANCE" and b == "GERMANY" or a == "GERMANY" and b == "FRANCE"
+}
+
+lineitem
+  |> where(l_shipdate >= @1995-01-01 and l_shipdate <= @1996-12-31)
+  |> join(supplier, left_on = l_suppkey, right_on = s_suppkey)
+  |> join(nation |> select(s_nationkey = n_nationkey, supp_nation = n_name), on = s_nationkey)
+  |> join(orders, left_on = l_orderkey, right_on = o_orderkey)
+  |> join(customer, left_on = o_custkey, right_on = c_custkey)
+  |> join(nation |> select(c_nationkey = n_nationkey, cust_nation = n_name), on = c_nationkey)
+  |> where(pair(supp_nation, cust_nation))
+  |> group(supp_nation, cust_nation, l_year = year(l_shipdate))
+  |> agg(revenue = sum(net(l_extendedprice, l_discount)))
+  |> sort(supp_nation, cust_nation, l_year)
+  |> print()

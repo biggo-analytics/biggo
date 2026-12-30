@@ -1,0 +1,14 @@
+// How many customers placed how many orders.
+import "tables.bgo"
+
+let counted = orders
+  |> where(not like(o_comment, "%special%requests%"))
+  |> group(o_custkey)
+  |> agg(n = count())
+
+customer
+  |> join(counted, left_on = c_custkey, right_on = o_custkey, how = "left")
+  |> group(c_count = n ?? 0)
+  |> agg(custdist = count())
+  |> sort(desc(custdist), desc(c_count))
+  |> print(rows = 200)

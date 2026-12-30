@@ -1,0 +1,31 @@
+// How many suppliers without complaints offer parts of a kind.
+import "tables.bgo"
+
+partsupp
+  |> join(
+    part
+      |> where(
+        p_brand != "Brand#45" and not starts_with(p_type, "MEDIUM POLISHED") and p_size in [
+          49,
+          14,
+          23,
+          45,
+          19,
+          3,
+          36,
+          9,
+        ],
+      ),
+    left_on = ps_partkey,
+    right_on = p_partkey,
+  )
+  |> join(
+    supplier |> where(like(s_comment, "%Customer%Complaints%")),
+    left_on = ps_suppkey,
+    right_on = s_suppkey,
+    how = "anti",
+  )
+  |> group(p_brand, p_type, p_size)
+  |> agg(supplier_cnt = count_distinct(ps_suppkey))
+  |> sort(desc(supplier_cnt), p_brand, p_type, p_size)
+  |> print(rows = 100000)

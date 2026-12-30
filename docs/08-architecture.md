@@ -346,6 +346,7 @@ branches are evaluated and then one is selected, which is faster.
 | robustness | `survives_mangled_programs` | every prefix of every program, and every program with one character deleted, must not panic |
 | optimizer | `biggo-eval/tests/pipelines.rs` | pipelines made at random give what the same pipelines give with `collect` after every step, and never an error that those do not |
 | sources | `biggo-eval/tests/sources.rs` | the same text or number is read the same from CSV, JSON, Parquet, Excel and SQLite, as each type |
+| many tables | `biggo-cli/tests/tpch.rs` | the 22 queries of `bench/tpch`, on 1 and on 7 threads, have the recorded answers; `bench/tpch/check.py` compares those with DuckDB |
 | damaged files | `biggo-eval/tests/damaged.rs` | files of every format with a part of them changed, cut out or doubled give rows or an error, never a crash |
 | formatter | `biggo-fmt/tests` | formatting does not change the meaning, and formatting again gives the same result, for every example file |
 | docs | `biggo-cli/tests/docs.rs` | every program in the docs runs, and the output shown matches the real output |

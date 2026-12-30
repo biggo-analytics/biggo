@@ -1,0 +1,15 @@
+// Customers with large orders.
+import "tables.bgo"
+
+let large = lineitem
+  |> group(l_orderkey)
+  |> agg(quantity = sum(l_quantity))
+  |> where(quantity > 270d)
+
+orders
+  |> join(large, left_on = o_orderkey, right_on = l_orderkey)
+  |> join(customer, left_on = o_custkey, right_on = c_custkey)
+  |> select(c_name, o_custkey, o_orderkey, o_orderdate, o_totalprice, quantity)
+  |> sort(desc(o_totalprice), o_orderdate, o_orderkey)
+  |> take(100)
+  |> print(rows = 100)

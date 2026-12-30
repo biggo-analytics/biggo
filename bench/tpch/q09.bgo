@@ -1,0 +1,18 @@
+// The profit from green parts, by country and year.
+import "tables.bgo"
+
+lineitem
+  |> join(
+    part |> where(contains(p_name, "green")),
+    left_on = l_partkey,
+    right_on = p_partkey,
+    how = "semi",
+  )
+  |> join(partsupp, left_on = [l_partkey, l_suppkey], right_on = [ps_partkey, ps_suppkey])
+  |> join(supplier, left_on = l_suppkey, right_on = s_suppkey)
+  |> join(nation, left_on = s_nationkey, right_on = n_nationkey)
+  |> join(orders, left_on = l_orderkey, right_on = o_orderkey)
+  |> group(n_name, o_year = year(o_orderdate))
+  |> agg(sum_profit = sum(net(l_extendedprice, l_discount) - ps_supplycost * l_quantity))
+  |> sort(n_name, desc(o_year))
+  |> print(rows = 200)

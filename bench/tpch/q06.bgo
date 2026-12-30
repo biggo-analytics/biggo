@@ -1,0 +1,9 @@
+// What small discounts cost in 1994.
+import "tables.bgo"
+
+lineitem
+  |> where(
+    l_shipdate >= @1994-01-01 and l_shipdate < @1995-01-01 and between(l_discount, 0.05d, 0.07d) and l_quantity < 24d,
+  )
+  |> agg(revenue = sum(l_extendedprice * l_discount))
+  |> print()

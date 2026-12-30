@@ -1,0 +1,24 @@
++-----------+--------------------+-------------+-----------+---------------+------------+-------------+--------------------------+
+| o_custkey | c_name             |     revenue | c_acctbal | n_name        | c_address  | c_phone     | c_comment                |
++-----------+--------------------+-------------+-----------+---------------+------------+-------------+--------------------------+
+|       758 | Customer#000000758 | 498028.3329 |   8268.32 | INDONESIA     | Street 108 | 19-295-1750 | customer of ivory parts  |
+|      1154 | Customer#000001154 | 432464.2596 |   6710.52 | INDIA         | Street 141 | 18-283-1225 | customer of tan parts    |
+|      1136 | Customer#000001136 | 385245.7844 |   4344.05 | RUSSIA        | Street 378 | 32-296-8571 | customer of green parts  |
+|       443 | Customer#000000443 | 378421.4337 |   1813.51 | BRAZIL        | Street 386 | 12-254-3282 | customer of lace parts   |
+|       359 | Customer#000000359 | 373476.5485 |    440.8  | ETHIOPIA      | Street 306 | 15-244-5787 | customer of tan parts    |
+|      1051 | Customer#000001051 | 372564.4026 |   8811.37 | MOZAMBIQUE    | Street 437 | 26-244-0948 | customer of navy parts   |
+|       170 | Customer#000000170 | 321512.0893 |    903.87 | JORDAN        | Street 839 | 23-222-0144 | customer of navy parts   |
+|      1475 | Customer#000001475 | 314966.1353 |   8199.59 | CANADA        | Street 201 | 13-277-7025 | customer of wheat parts  |
+|       596 | Customer#000000596 | 303832.6687 |   5476.16 | JAPAN         | Street 440 | 22-260-5142 | customer of peach parts  |
+|      1211 | Customer#000001211 | 300973.9056 |   7206.49 | EGYPT         | Street 97  | 14-243-4690 | customer of almond parts |
+|      1067 | Customer#000001067 | 294567.4255 |   3201.85 | CHINA         | Street 416 | 28-212-1980 | customer of wheat parts  |
+|       502 | Customer#000000502 | 293700.9    |    -65.89 | EGYPT         | Street 702 | 14-298-4282 | customer of green parts  |
+|       287 | Customer#000000287 | 292666.5616 |   1768.31 | ROMANIA       | Street 571 | 29-238-2651 | customer of green parts  |
+|       737 | Customer#000000737 | 290627.426  |   -305.78 | SAUDI ARABIA  | Street 877 | 30-248-1083 | customer of forest parts |
+|      1268 | Customer#000001268 | 290590.0414 |   5817.5  | MOZAMBIQUE    | Street 856 | 26-221-7163 | customer of ivory parts  |
+|      1103 | Customer#000001103 | 287381.146  |   8685.13 | UNITED STATES | Street 207 | 34-230-6073 | customer of peach parts  |
+|       821 | Customer#000000821 | 283770.3095 |   8044.87 | ETHIOPIA      | Street 115 | 15-271-6754 | customer of sky parts    |
+|       299 | Customer#000000299 | 277106.0715 |   1924.28 | ARGENTINA     | Street 464 | 11-264-1370 | customer of peach parts  |
+|      1321 | Customer#000001321 | 274311.4812 |   5420.55 | IRAN          | Street 798 | 20-213-3041 | customer of forest parts |
+|       646 | Customer#000000646 | 272274.8738 |   6121.13 | VIETNAM       | Street 746 | 31-279-8242 | customer of rose parts   |
++-----------+--------------------+-------------+-----------+---------------+------------+-------------+--------------------------+

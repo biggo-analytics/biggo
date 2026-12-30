@@ -1,0 +1,19 @@
+// What suppliers in Asia sold to customers of their own country in 1994.
+import "tables.bgo"
+
+let asian = nation
+  |> join(region |> where(r_name == "ASIA"), left_on = n_regionkey, right_on = r_regionkey)
+
+lineitem
+  |> join(
+    orders |> where(o_orderdate >= @1994-01-01 and o_orderdate < @1995-01-01),
+    left_on = l_orderkey,
+    right_on = o_orderkey,
+  )
+  |> join(customer, left_on = o_custkey, right_on = c_custkey)
+  |> join(supplier, left_on = [l_suppkey, c_nationkey], right_on = [s_suppkey, s_nationkey])
+  |> join(asian, left_on = s_nationkey, right_on = n_nationkey)
+  |> group(n_name)
+  |> agg(revenue = sum(net(l_extendedprice, l_discount)))
+  |> sort(desc(revenue))
+  |> print()

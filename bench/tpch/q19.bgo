@@ -1,0 +1,16 @@
+// What was sold of small, middle and large parts, each with its own conditions.
+import "tables.bgo"
+
+fn wanted(brand: string, container: string, size: int, quantity: decimal) -> bool {
+  let small = brand == "Brand#12" and starts_with(container, "SM") and between(quantity, 1d, 11d) and size <= 25
+  let middle = brand == "Brand#23" and starts_with(container, "MED") and between(quantity, 10d, 20d) and size <= 35
+  let large = brand == "Brand#34" and starts_with(container, "LG") and between(quantity, 20d, 30d) and size <= 45
+  small or middle or large
+}
+
+lineitem
+  |> where(l_shipmode in ["AIR", "REG AIR"] and l_shipinstruct == "DELIVER IN PERSON")
+  |> join(part, left_on = l_partkey, right_on = p_partkey)
+  |> where(wanted(p_brand, p_container, p_size, l_quantity))
+  |> agg(revenue = sum(net(l_extendedprice, l_discount)))
+  |> print()

@@ -1,0 +1,17 @@
+// What would be lost without small orders of some parts.
+import "tables.bgo"
+
+let lines = lineitem
+  |> join(
+    part |> where(p_brand == "Brand#23" and p_container == "MED BOX"),
+    left_on = l_partkey,
+    right_on = p_partkey,
+    how = "semi",
+  )
+
+lines
+  |> window(by = l_partkey, usual = mean(l_quantity))
+  |> where(to_float(l_quantity) < 0.2 * usual)
+  |> agg(lost = sum(l_extendedprice))
+  |> select(avg_yearly = to_float(lost) / 7.0)
+  |> print()

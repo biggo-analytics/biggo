@@ -1,0 +1,30 @@
+// Suppliers who alone kept an order of several suppliers waiting.
+import "tables.bgo"
+
+// How many suppliers an order has, and how many of them were late.
+let shared = lineitem
+  |> group(l_orderkey)
+  |> agg(sellers = count_distinct(l_suppkey))
+  |> where(sellers > 1)
+let late = lineitem |> where(l_receiptdate > l_commitdate)
+let alone = late
+  |> group(l_orderkey)
+  |> agg(sellers = count_distinct(l_suppkey))
+  |> where(sellers == 1)
+
+late
+  |> join(
+    orders |> where(o_orderstatus == "F"),
+    left_on = l_orderkey,
+    right_on = o_orderkey,
+    how = "semi",
+  )
+  |> join(shared, on = l_orderkey, how = "semi")
+  |> join(alone, on = l_orderkey, how = "semi")
+  |> join(supplier, left_on = l_suppkey, right_on = s_suppkey)
+  |> join(nation |> where(n_name == "SAUDI ARABIA"), left_on = s_nationkey, right_on = n_nationkey)
+  |> group(s_name)
+  |> agg(numwait = count())
+  |> sort(desc(numwait), s_name)
+  |> take(100)
+  |> print(rows = 100)
