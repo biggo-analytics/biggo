@@ -10,12 +10,13 @@ use std::fmt::{self, Write};
 use std::sync::Arc;
 
 use biggo_syntax::ast::{self, ExprId, Ident, Param, StmtKind, TypeExpr, TypeKind};
-use biggo_syntax::{Diagnostic, Span, Symbol};
+use biggo_syntax::{Diagnostic, Span};
 
 use crate::check::{Call, Cx, FnHint, Input, Place, Signature, Top, is_builtin_type, unify};
 use crate::hir::{Callee, Expr, ExprKind};
 use crate::modules::Namespace;
 use crate::ty::Type;
+use crate::uses::Meaning;
 
 /// How deep functions may be checked for the sake of one another: `f` with an int, for which it
 /// calls itself with a list of ints, for which it calls itself with a list of those.
@@ -103,8 +104,8 @@ struct Declaration<'d> {
 
 impl Declaration<'_> {
     /// What the parameters are called.
-    fn takes(&self) -> Vec<Symbol> {
-        self.params.iter().map(|param| param.name.name).collect()
+    fn takes(&self) -> Vec<Ident> {
+        self.params.iter().map(|param| param.name).collect()
     }
 }
 
@@ -331,7 +332,8 @@ impl Cx<'_> {
         for (index, name) in names.iter().enumerate() {
             let text = self.text(name.name);
             let twice = names[..index].iter().any(|other| other.name == name.name);
-            let known = is_builtin_type(&text) || self.checker.scope.ty(name.name).is_some();
+            let known =
+                is_builtin_type(&text) || self.checker.scope.type_entry(name.name).is_some();
             let message = match (twice, known) {
                 (true, _) => format!("`{text}` is declared twice"),
                 (false, true) => format!(
@@ -351,8 +353,10 @@ impl Cx<'_> {
         check: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let before = self.checker.scope.types.len();
-        let unknown = names.iter().map(|name| (name.name, Type::Error));
-        self.checker.scope.types.extend(unknown);
+        for name in names {
+            self.note_declared(*name, || Meaning::Type(Type::Error));
+            self.declare_type(*name, Type::Error);
+        }
         let result = check(self);
         self.checker.scope.types.truncate(before);
         result
@@ -433,14 +437,22 @@ impl Cx<'_> {
     pub(crate) fn note_generic(&mut self, id: ExprId, place: Place) {
         match self.ast.expr(id) {
             ast::Expr::Field { base, name } => {
-                self.note_reach(self.ast.span(*base), Place::Expr);
+                let at = self.ast.span(*base);
+                self.note_reach(at, Place::Expr);
+                if let ast::Expr::Name(module) = self.ast.expr(*base) {
+                    self.note_name(at, *module);
+                }
                 if let ast::Expr::Name(module) = self.ast.expr(*base)
                     && let Some(names) = self.module_named(*module)
                 {
                     self.offer_member(&names, *name);
                 }
             }
-            _ => self.note_reach(self.ast.span(id), place),
+            ast::Expr::Name(name) => {
+                self.note_reach(self.ast.span(id), place);
+                self.note_name(self.ast.span(id), *name);
+            }
+            _ => {}
         }
     }
 
@@ -797,11 +809,11 @@ impl Cx<'_> {
         let declared = declaration(&input, stmt);
         self.checker.enter();
         self.checker.join(&scope);
-        let names = declared.names.iter().map(|name| name.name);
-        let types = names.zip(types.iter().cloned());
-        self.checker.scope.types.extend(types);
         let mut cx = Cx::new(self.checker, &input, self.interner);
         cx.source = source;
+        for (name, ty) in declared.names.iter().zip(types) {
+            cx.declare_type(*name, ty.clone());
+        }
         cx.first_function = self.first_function;
         cx.functions = std::mem::take(&mut self.functions);
         cx.made = self.made;

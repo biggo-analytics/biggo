@@ -20,6 +20,9 @@ What is new in each version, and what a program that was written for the one bef
   `fn first_of<T>(xs: list<T>) -> T?` works for a list of anything, and
   `fn with_share<T>(t: table<T>)` for every table that has the columns it names, and keeps the
   others.
+- [The comment above a declaration](docs/02-language.md#comment) says what it is for: an editor
+  shows it with the declaration wherever the name is used, and `:help name` prints both at the
+  prompt. For a built-in function an editor shows what the reference says.
 - [Numbers and dates in the form a file has them](docs/05-data-sources.md#numbers-and-dates-in-another-form):
   `read_csv<Invoice>("invoices.csv", decimal = ",", date_format = "%d/%m/%Y")` reads `1.234,50 €` and
   `31/12/2026` straight into `decimal` and `date` columns. `datetime_format` does the same for times,

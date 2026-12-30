@@ -112,7 +112,7 @@ impl Cx<'_> {
         let ast = self.ast;
         let message = match ast.expr(value) {
             ast::Expr::Name(name) => {
-                self.offer_columns(span, schema);
+                self.offer_columns(value, schema);
                 let name = self.text(*name);
                 if let Some(field) = schema.field(&name) {
                     return Some(field.clone());
@@ -182,7 +182,7 @@ impl Cx<'_> {
         // A name of the left table alone may be the start of a comparison.
         let mut offered = left.fields.clone();
         offered.sort_by_key(|field| right.field(&field.name).is_none());
-        self.offer_columns(span, &Schema::new(offered));
+        self.offer_columns(value, &Schema::new(offered));
 
         let all = |schema: &Schema| schema.names().cloned().collect::<Vec<_>>();
         let (which, are, known) = match (left.field(&name), right.field(&name)) {

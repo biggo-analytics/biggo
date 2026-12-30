@@ -211,7 +211,7 @@ A line that starts with `:` is a command to the REPL itself:
 | Command | What it does |
 | --- | --- |
 | `:help` | Lists these commands |
-| `:help <name>` | What a built-in function, a keyword or an operator does, as [`biggo help`](#biggo-help) prints it |
+| `:help <name>` | What a built-in function, a keyword or an operator does, as [`biggo help`](#biggo-help) prints it. For a function, a variable or a type of the session, also `shop.total`, how it is declared and the [comment](02-language.md#comment) above it |
 | `:type <expr>` | The type of an expression, without running it; for a table, its columns |
 | `:reset` | Forgets every variable, function and type, as in a new session |
 | `:quit` | Leaves, as Ctrl-D does |
@@ -584,8 +584,8 @@ input/output. Any editor that supports LSP can use it. Features:
 | Feature | Details |
 | --- | --- |
 | diagnostics | syntax and type errors as you type, from the same checker as `biggo check` |
-| hover | the type of the expression under the cursor (for a table, the list of columns at that point in the pipeline), in a file with errors too |
-| completion | the names that can be written at the cursor: the columns of the table at that point in the pipeline, the fields of a record, the variables, functions and types in scope, the built-in functions, and the keywords |
+| hover | what stands under the cursor, in a file with errors too: how a name is declared, with its type and the [comment](02-language.md#comment) above the declaration; what the [reference](06-builtins.md) says about a built-in function; the type of any other expression. The type of a table is the list of its columns at that point in the pipeline |
+| completion | the names that can be written at the cursor: the columns of the table at that point in the pipeline, the fields of a record, the variables, functions and types in scope, the built-in functions, and the keywords. The comment above a declaration, or the entry of the reference, comes with the name |
 | formatting | formats the whole file with the same formatter as `biggo fmt` |
 
 A file that you `import` is read first from the content that is open in the editor (even if it is

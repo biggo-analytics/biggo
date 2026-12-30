@@ -1,29 +1,28 @@
 //! A language server: an editor sends it the text of open files over standard input and gets
-//! back errors as the user types, the type of the expression under the cursor, the names that
-//! can be written at the cursor, and formatting. It speaks the Language Server Protocol, JSON-RPC
-//! messages framed by a `Content-Length` header.
+//! back errors as the user types, what stands under the cursor, the names that can be written
+//! there, and formatting. It speaks the Language Server Protocol, JSON-RPC messages framed by a
+//! `Content-Length` header.
 
 use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
 
 use biggo_eval::{Session, normalize};
 use biggo_plan::Name;
+use biggo_syntax::ast::Expr;
 use biggo_syntax::{Diagnostic, Interner, Span, Token, TokenKind};
-use biggo_types::{Input, NameKind, Names, Place, Type};
+use biggo_types::{Index, NameKind, Names, Place};
 use serde_json::{Value, json};
 
 /// What is known about one open file.
 struct Document {
     text: String,
     diagnostics: Vec<Diagnostic>,
-    /// The tree and the type of each of its expressions, once they are known. In a file with
-    /// errors they are only worked out when they are asked for.
-    types: OnceCell<(Arc<Input>, Vec<Option<Type>>)>,
+    /// What there is to know about its expressions and names, once something is asked.
+    index: OnceCell<Index>,
     /// The files it imports, directly or through others, whether they are there or not.
     imports: HashSet<PathBuf>,
 }
@@ -67,14 +66,14 @@ impl Document {
         Self {
             text,
             diagnostics: Vec::new(),
-            types: OnceCell::new(),
+            index: OnceCell::new(),
             imports: HashSet::new(),
         }
     }
 
     /// Analyzes the text in `session`, which finds the files it imports.
     fn analyze(&mut self, mut session: Session<io::Sink>) {
-        self.types = OnceCell::new();
+        self.index = OnceCell::new();
         let parsed = biggo_syntax::parse(&self.text, &mut Interner::new());
         if !parsed.diagnostics.is_empty() {
             // What the text imported before its last slip is a better guess than nothing.
@@ -84,10 +83,7 @@ impl Document {
         let checked = catch_unwind(AssertUnwindSafe(|| session.check("", &self.text)));
         self.imports = session.into_asked_for();
         self.diagnostics = match checked {
-            Ok(Ok(checked)) => {
-                self.types = OnceCell::from((checked.input, checked.types));
-                Vec::new()
-            }
+            Ok(Ok(_)) => Vec::new(),
             // Errors in an imported file show where this file imports it.
             Ok(Err(errors)) => match errors.import {
                 Some(import) => {
@@ -137,19 +133,51 @@ impl Document {
         Some(self.text.len() as u32)
     }
 
-    /// The smallest expression that contains `offset`, with its type, unless an error hides it.
-    /// `session` finds the files that the text imports.
-    fn type_at(&self, offset: u32, mut session: Session<io::Sink>) -> Option<(Span, &Type)> {
-        let (input, types) = self.types.get_or_init(|| session.types_in(&self.text));
-        let ast = &input.ast;
+    /// What stands at `offset`, in Markdown, and where it begins and ends: a name with its
+    /// declaration, a built-in function, of which `reference` tells, or else the type of the
+    /// smallest expression, unless an error hides it. `session` finds the files that the text
+    /// imports.
+    fn describe(
+        &self,
+        offset: u32,
+        mut session: Session<io::Sink>,
+        reference: Reference,
+    ) -> Option<(Span, String)> {
+        let index = self.index.get_or_init(|| session.index(&self.text));
+        let holds = |span: Span| span.start <= offset && offset <= span.end;
+        if let Some(name) = index.uses.iter().find(|name| holds(name.span)) {
+            let mut text = code(&name.head()?);
+            if let Some(comment) = name.comment() {
+                text.push_str(&format!("\n\n---\n\n{comment}"));
+            }
+            return Some((name.span, text));
+        }
+        let ast = &index.input.ast;
+        let called = ast.expr_ids().find_map(|id| match ast.expr(id) {
+            Expr::Call { callee, .. } => Some(ast.span(*callee)).filter(|span| holds(*span)),
+            _ => None,
+        });
+        if let Some(span) = called
+            && let Some(text) = reference(&self.text[span.start as usize..span.end as usize])
+        {
+            return Some((span, text));
+        }
         let candidates = ast.expr_ids().filter_map(|id| {
-            let span = ast.span(id);
-            let ty = types[id.index()].as_ref()?;
-            (span.start <= offset && offset <= span.end).then_some((span, ty))
+            let ty = index.types[id.index()].as_ref()?;
+            Some((ast.span(id), ty)).filter(|(span, _)| holds(*span))
         });
         let smallest = candidates.min_by_key(|(span, _)| span.end - span.start);
-        smallest.filter(|(_, ty)| !ty.is_error())
+        let (span, ty) = smallest.filter(|(_, ty)| !ty.is_error())?;
+        Some((span, code(&ty.to_string())))
     }
+}
+
+/// What the reference says of a built-in function, in Markdown.
+pub type Reference = fn(&str) -> Option<String>;
+
+/// Text of a program as a block of Markdown.
+fn code(text: &str) -> String {
+    format!("```biggo\n{text}\n```")
 }
 
 /// The name that stands at the cursor in the text that is analyzed for a completion.
@@ -437,6 +465,9 @@ fn whole_at(text: &str, cursor: u32, in_type: bool) -> Option<(String, u32)> {
     Some((whole, name.start + 1))
 }
 
+/// Marks the built-in functions among the names that are offered.
+const BUILTIN: &str = "built-in";
+
 /// The names to offer at a place: those the checker found there, then the built-in functions,
 /// the keywords, and the built-in types where the place takes them.
 fn items(found: &Names) -> Vec<Value> {
@@ -465,12 +496,20 @@ fn items(found: &Names) -> Vec<Value> {
         if let Some(ty) = &named.ty {
             item["detail"] = json!(ty);
         }
+        if let Some(comment) = &named.comment {
+            item["documentation"] = json!({ "kind": "markdown", "value": comment });
+        }
         items.push(item);
     }
     let fixed = |kind: u8| move |name: &str| json!({ "label": name, "kind": kind });
     if matches!(found.place, Place::Expr | Place::Callee) {
         let builtins = biggo_types::builtin_names().into_iter();
-        items.extend(builtins.map(fixed(FUNCTION)));
+        // What each of them does is told when the editor shows it: see `resolve`.
+        let marked = |mut item: Value| {
+            item["data"] = json!(BUILTIN);
+            item
+        };
+        items.extend(builtins.map(fixed(FUNCTION)).map(marked));
     }
     if found.place == Place::Expr {
         items.extend(
@@ -558,6 +597,7 @@ fn write_message(output: &mut impl Write, message: &Value) -> io::Result<()> {
 
 struct Server<W> {
     output: W,
+    reference: Reference,
     documents: HashMap<String, Document>,
     /// The open files that have to be analyzed again, and whether the editor hears the result
     /// even if it is the one it knows.
@@ -662,13 +702,24 @@ impl<W: Write> Server<W> {
             let uri = params.pointer("/textDocument/uri")?.as_str()?;
             let document = self.documents.get(uri)?;
             let offset = document.offset(params.get("position")?)?;
-            let (span, ty) = document.type_at(offset, self.session(uri))?;
+            let (span, text) = document.describe(offset, self.session(uri), self.reference)?;
             Some(json!({
-                "contents": { "kind": "markdown", "value": format!("```\n{ty}\n```") },
+                "contents": { "kind": "markdown", "value": text },
                 "range": document.range(span),
             }))
         };
         found().unwrap_or(Value::Null)
+    }
+
+    /// Adds what the reference says to `item`, a name that was offered, if it is that of a
+    /// built-in function.
+    fn resolve(&self, item: &Value) -> Value {
+        let mut item = item.clone();
+        let label = item["label"].as_str().filter(|_| item["data"] == BUILTIN);
+        if let Some(text) = label.and_then(self.reference) {
+            item["documentation"] = json!({ "kind": "markdown", "value": text });
+        }
+        item
     }
 
     /// The names that can be written at the cursor; none where the text around it cannot be
@@ -740,7 +791,7 @@ impl<W: Write> Server<W> {
                     // The editor sends the whole text on every change.
                     "textDocumentSync": 1,
                     "hoverProvider": true,
-                    "completionProvider": { "triggerCharacters": ["."] },
+                    "completionProvider": { "triggerCharacters": ["."], "resolveProvider": true },
                     "documentFormattingProvider": true,
                 });
                 let info = json!({ "name": "biggo", "version": env!("CARGO_PKG_VERSION") });
@@ -775,6 +826,10 @@ impl<W: Write> Server<W> {
                 let result = self.completion(params);
                 self.respond(id, result)?;
             }
+            ("completionItem/resolve", Some(id)) => {
+                let result = self.resolve(params);
+                self.respond(id, result)?;
+            }
             ("textDocument/formatting", Some(id)) => {
                 let result = self.formatting(params);
                 self.respond(id, result)?;
@@ -807,9 +862,14 @@ fn given_up(request: &Value, later: &VecDeque<Incoming>) -> bool {
 
 /// Serves an editor until it says to exit or closes the input. When it types faster than the
 /// texts can be analyzed, only the last one is.
-pub fn serve(input: impl BufRead + Send, output: impl Write) -> io::Result<()> {
+pub fn serve(
+    input: impl BufRead + Send,
+    output: impl Write,
+    reference: Reference,
+) -> io::Result<()> {
     let mut server = Server {
         output,
+        reference,
         documents: HashMap::new(),
         stale: Vec::new(),
     };

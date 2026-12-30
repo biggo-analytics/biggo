@@ -11,6 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 biggo-syntax.workspace = true
+biggo-types.workspace = true
 biggo-eval.workspace = true
 biggo-exec.workspace = true
 biggo-plan.workspace = true
@@ -24,6 +25,3 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 ctrlc = { version = "3.5.4", features = ["termination"] }
-
-[dev-dependencies]
-biggo-types.workspace = true

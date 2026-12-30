@@ -82,6 +82,25 @@ At the prompt of the REPL a value is shown, so it is used.
 
 `//` to the end of the line is a comment. There are no multi-line comments.
 
+The lines right above a `fn`, `let` or `type` say what it is for. An editor shows them wherever the
+name is used, and `:help due` at the prompt of the REPL prints them:
+
+```biggo
+// What a customer pays, with the tax.
+//
+// `discount` is a share of the price, such as 0.1.
+fn due(price: decimal, discount: decimal = 0d) -> decimal {
+  price * (1d - discount) * 1.07d
+}
+print(due(200d, discount = 0.5d))
+```
+
+```text output
+107
+```
+
+An empty line between the comment and the declaration keeps the two apart.
+
 ## Basic values
 
 ```biggo

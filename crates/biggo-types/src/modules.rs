@@ -6,37 +6,46 @@ use std::sync::Arc;
 use biggo_syntax::ast::{self, ExprId, Ident};
 use biggo_syntax::{Name, Span, Symbol};
 
-use crate::check::{Checker, Cx, Mark, NameKind, Named, Place, Top};
+use crate::check::{Checker, Cx, Mark, Place, Top};
 use crate::hir::{Expr, ExprKind};
 use crate::names::instead;
 use crate::ty::Type;
+use crate::uses::{Meaning, Site};
 
 /// Names that are declared at the top of files, in the order of their declarations. A later one
 /// shadows an earlier one.
 #[derive(Clone, Default)]
 pub struct Namespace {
-    pub(crate) values: Vec<(Symbol, Top)>,
+    pub(crate) values: Vec<Entry<Top>>,
     /// What is declared with `type`, which can have the name of a value.
-    pub(crate) types: Vec<(Symbol, Type)>,
+    pub(crate) types: Vec<Entry<Type>>,
+}
+
+/// A name, where it is declared, and what it stands for.
+#[derive(Clone)]
+pub(crate) struct Entry<T> {
+    pub(crate) name: Symbol,
+    pub(crate) site: Site,
+    pub(crate) is: T,
 }
 
 impl Namespace {
+    pub(crate) fn value_entry(&self, name: Symbol) -> Option<&Entry<Top>> {
+        self.values.iter().rev().find(|entry| entry.name == name)
+    }
+
+    pub(crate) fn type_entry(&self, name: Symbol) -> Option<&Entry<Type>> {
+        self.types.iter().rev().find(|entry| entry.name == name)
+    }
+
     pub(crate) fn value(&self, name: Symbol) -> Option<&Top> {
-        let mut nearest = self.values.iter().rev();
-        nearest
-            .find(|(other, _)| *other == name)
-            .map(|(_, top)| top)
+        self.value_entry(name).map(|entry| &entry.is)
     }
 
-    pub(crate) fn ty(&self, name: Symbol) -> Option<&Type> {
-        let mut nearest = self.types.iter().rev();
-        nearest.find(|(other, _)| *other == name).map(|(_, ty)| ty)
-    }
-
-    /// The imported file that is called `name`.
-    fn module(&self, name: Symbol) -> Option<&Arc<Namespace>> {
-        self.values.iter().rev().find_map(|(other, top)| match top {
-            Top::Module(names) if *other == name => Some(names),
+    /// The imported file that is called `name`, and where it gets this name.
+    pub(crate) fn module(&self, name: Symbol) -> Option<(Site, &Arc<Namespace>)> {
+        self.values.iter().rev().find_map(|entry| match &entry.is {
+            Top::Module(names) if entry.name == name => Some((entry.site, names)),
             _ => None,
         })
     }
@@ -72,7 +81,7 @@ impl Checker {
         };
         names
             .values
-            .retain(|(_, top)| !matches!(top, Top::Module(_)));
+            .retain(|entry| !matches!(entry.is, Top::Module(_)));
         self.scope.values.extend(names.values.iter().cloned());
         names
     }
@@ -88,8 +97,7 @@ impl Cx<'_> {
                 continue;
             }
             declared.push(name.name);
-            let values = &mut self.checker.scope.values;
-            values.push((name.name, Top::Module(names)));
+            self.declare_value(name, Top::Module(names));
         }
     }
 
@@ -106,7 +114,7 @@ impl Cx<'_> {
         let local = self.frames.iter().any(|frame| {
             let mut locals = frame.scopes.iter().flatten();
             locals.any(|local| local.name == name)
-                || frame.this.is_some_and(|(this, _)| this == name)
+                || frame.this.is_some_and(|(this, _)| this.name == name)
         });
         self.checker.scope.value(name).filter(|_| !local)
     }
@@ -138,13 +146,16 @@ impl Cx<'_> {
     }
 
     /// Notes that `names`, those of a file, can be written in place of `name`, if that is the
-    /// place an editor asks for.
+    /// place an editor asks for, and which of them stands there.
     pub(crate) fn offer_member(&mut self, names: &Namespace, name: Ident) {
         if self.asked_at(name.span) && self.names.is_none() {
             let values = names.values.iter().rev();
-            let values = values.filter_map(|(name, top)| self.named_value(*name, top));
+            let values = values.filter_map(|entry| self.named_value(entry));
             let values = values.collect();
             self.offer(Place::Member, values);
+        }
+        if let Some(entry) = names.value_entry(name.name) {
+            self.note(name, Some(entry.site), entry.is.meaning());
         }
     }
 
@@ -172,10 +183,10 @@ impl Cx<'_> {
             Some(Top::Module(_)) | None => {}
         }
         let (file, text) = (self.text(module), self.text(name.name));
-        let message = match names.ty(name.name) {
+        let message = match names.type_entry(name.name) {
             Some(_) => format!("`{text}` is a type of `{file}`, not a value"),
             None => {
-                let known = self.member_names(names.values.iter().map(|(name, _)| *name));
+                let known = self.member_names(names.values.iter().map(|entry| entry.name));
                 let instead = instead(&text, "it has", known.iter().map(|name| &**name));
                 format!("`{file}` has no `{text}`{instead}")
             }
@@ -189,7 +200,8 @@ impl Cx<'_> {
             self.offer_types();
         }
         let file = self.text(module.name);
-        let Some(names) = self.checker.scope.module(module.name).cloned() else {
+        let found = self.checker.scope.module(module.name);
+        let Some((site, names)) = found.map(|(site, names)| (site, names.clone())) else {
             let message = format!(
                 "there is no imported file `{file}`; `import \"...\" as {file}` gives a file \
                  this name"
@@ -197,17 +209,18 @@ impl Cx<'_> {
             self.error(module.span, message);
             return Type::Error;
         };
+        self.note(module, Some(site), Meaning::Module);
         if self.asked_at(name.span) && self.names.is_none() {
             let types = names.types.iter().rev();
-            let types = types.map(|(name, ty)| Named::new(self.text(*name), NameKind::Type, ty));
-            let types = types.collect();
+            let types = types.map(|entry| self.named_type(entry)).collect();
             self.offer(Place::Member, types);
         }
-        if let Some(ty) = names.ty(name.name) {
-            return ty.clone();
+        if let Some(entry) = names.type_entry(name.name) {
+            self.note(name, Some(entry.site), Meaning::Type(entry.is.clone()));
+            return entry.is.clone();
         }
         let text = self.text(name.name);
-        let known = self.member_names(names.types.iter().map(|(name, _)| *name));
+        let known = self.member_names(names.types.iter().map(|entry| entry.name));
         let instead = instead(&text, "its types are", known.iter().map(|name| &**name));
         self.error(name.span, format!("`{file}` has no type `{text}`{instead}"));
         Type::Error
@@ -229,8 +242,8 @@ impl Cx<'_> {
     /// written there.
     pub(crate) fn in_modules(&self, name: Symbol, function: bool) -> Option<Arc<str>> {
         let mut files = self.checker.scope.values.iter().rev();
-        files.find_map(|(module, top)| {
-            let Top::Module(names) = top else {
+        files.find_map(|entry| {
+            let Top::Module(names) = &entry.is else {
                 return None;
             };
             let fits = match names.value(name)? {
@@ -238,27 +251,27 @@ impl Cx<'_> {
                 Top::Global(_, ty) => !function || matches!(ty, Type::Fn(_)),
                 Top::Module(_) => false,
             };
-            fits.then(|| self.member_text(*module, name))
+            fits.then(|| self.member_text(entry.name, name))
         })
     }
 
     /// What to add to the message that there is no type `name`.
     pub(crate) fn type_instead(&self, name: Symbol) -> String {
         let mut files = self.checker.scope.values.iter().rev();
-        let found = files.find_map(|(module, top)| match top {
-            Top::Module(names) if *module == name => {
+        let found = files.find_map(|entry| match &entry.is {
+            Top::Module(names) if entry.name == name => {
                 let example = names.types.last();
-                let example = example.map_or(String::new(), |(example, _)| {
+                let example = example.map_or(String::new(), |example| {
                     format!(
                         ", whose types are written `{}`",
-                        self.member_text(name, *example)
+                        self.member_text(name, example.name)
                     )
                 });
                 Some(format!("; this is an imported file{example}"))
             }
             Top::Module(names) => {
-                names.ty(name)?;
-                let member = self.member_text(*module, name);
+                names.type_entry(name)?;
+                let member = self.member_text(entry.name, name);
                 Some(format!("; did you mean `{member}`?"))
             }
             _ => None,
@@ -279,7 +292,7 @@ impl Cx<'_> {
     /// What to say of the name of an imported file where a value has to stand.
     pub(crate) fn module_as_value(&self, name: Symbol, names: &Namespace) -> String {
         let text = self.text(name);
-        let example = names.values.last().map(|(name, _)| self.text(*name));
+        let example = names.values.last().map(|entry| self.text(entry.name));
         let example = example.map_or(String::new(), |example| {
             format!("; what it declares is written `{text}.{}`", Name(&example))
         });

@@ -82,8 +82,8 @@ fn rows() -> impl Iterator<Item = (&'static str, Vec<String>, Vec<String>)> {
     })
 }
 
-/// A cell as it is shown on a terminal: without the marks of code, and of a link only its text.
-fn plain(cell: &str) -> String {
+/// A cell with only the text of its links.
+fn unlinked(cell: &str) -> String {
     let mut text = String::new();
     let mut rest = cell;
     while let Some((before, link)) = rest.split_once('[') {
@@ -102,7 +102,33 @@ fn plain(cell: &str) -> String {
         rest = after;
     }
     text.push_str(rest);
-    text.replace('`', "")
+    text
+}
+
+/// A cell as it is shown on a terminal: without the marks of code, and of a link only its text.
+fn plain(cell: &str) -> String {
+    unlinked(cell).replace('`', "")
+}
+
+/// What the reference says about the built-in function `name`, in Markdown for an editor.
+pub fn markdown(name: &str) -> Option<String> {
+    let rows = rows().filter(|(section, _, row)| {
+        *section != SYNTAX && names(&row[0]).any(|found| found == name)
+    });
+    let entries = rows.map(|(_, headings, row)| {
+        let forms: Vec<&str> = row[0].split('`').skip(1).step_by(2).collect();
+        let mut text = format!("```biggo\n{}\n```", forms.join("\n"));
+        for (heading, cell) in headings.iter().zip(&row).skip(1) {
+            let cell = unlinked(cell);
+            match heading.as_str() {
+                "Takes" | "Returns" => text.push_str(&format!("\n\n{heading}: {cell}")),
+                _ => text.push_str(&format!("\n\n{cell}")),
+            }
+        }
+        text
+    });
+    let entries: Vec<String> = entries.collect();
+    (!entries.is_empty()).then(|| entries.join("\n\n---\n\n"))
 }
 
 /// What the reference says about the built-in function `name`, or about a keyword or an
@@ -252,6 +278,22 @@ mod tests {
         let row = cells("| `a(x)` | `int` | one \\| two |").unwrap();
         assert_eq!(row, ["`a(x)`", "`int`", "one | two"]);
         assert_eq!(cells("not a row"), None);
+    }
+
+    #[test]
+    fn an_editor_gets_markdown() {
+        let entry = markdown("split_part").unwrap();
+        assert!(
+            entry.starts_with("```biggo\nsplit_part("),
+            "a block of code first: {entry}"
+        );
+        // No link leads anywhere from an editor.
+        for name in biggo_types::builtin_names() {
+            let entry = markdown(name).unwrap();
+            assert!(!entry.contains("](") && !entry.contains("\\|"), "{entry}");
+        }
+        assert_eq!(markdown("match"), None);
+        assert_eq!(markdown("nonesuch"), None);
     }
 
     #[test]

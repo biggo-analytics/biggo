@@ -67,8 +67,7 @@ The **parser** (`parser.rs`) is recursive descent for statements and a Pratt par
 
 - **The AST lives in an arena**: every expression is in a single `Vec`, and expressions refer to
   each other by `ExprId` (a 32-bit number). Later passes can therefore attach data to an expression
-  with a table indexed by id. The type checker uses this to store the type of every expression, so
-  that the language server can answer hover requests.
+  with a table indexed by id. The type checker uses this to store the type of every expression.
 - **Names are interned**: each name is a `Symbol` (a number), so names are compared by comparing
   numbers.
 - **Error recovery**: on a syntax error, the parser skips to the start of the next statement and
@@ -356,13 +355,15 @@ branches are evaluated and then one is selected, which is faster.
   line. Comments are put back using their position in the source.
 - The **language server** (`biggo-lsp`) keeps the text of the open files, re-analyzes the whole file
   on every change (the checker is fast enough: several hundred thousand lines per second, and a
-  version that a newer one has overtaken is skipped), and answers hover requests from the table of
-  types per expression, which `Checker::types_in` also makes for a file with errors. For a completion
-  the text usually does not parse, so the server analyzes a copy of it: a name stands at the cursor,
-  and the brackets and statements that are open there are closed. The checker runs on that copy
-  (`Checker::names_at`) and, when it comes to the name at the cursor, notes what it would resolve
-  a name against there: the columns of the table operation it is checking, the variables of the
-  enclosing blocks and functions, or the fields of the record before a `.`.
+  version that a newer one has overtaken is skipped). It answers a hover request from an `Index` of
+  the file (`uses.rs`), which `Checker::index` makes when the first one comes, also for a file with
+  errors: the type of every expression, and for every name where it is declared, in this file or in
+  another. What the reference says about the built-in functions comes from `biggo-cli`.
+- For a **completion** the text usually does not parse, so the server analyzes a copy of it: a name
+  stands at the cursor, and the brackets and statements that are open there are closed. The checker
+  runs on that copy (`Checker::names_at`) and, when it comes to the name at the cursor, notes what
+  it would resolve a name against there: the columns of the table operation it is checking, the
+  variables of the enclosing blocks and functions, or the fields of the record before a `.`.
 - **`biggo build`** copies its own executable, then writes the program's source into a 256 KiB block
   reserved in the binary (found by a marker). An executable that finds a program in this block runs
   it instead of reading the command line.

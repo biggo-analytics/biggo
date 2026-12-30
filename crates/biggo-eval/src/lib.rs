@@ -19,10 +19,10 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use biggo_syntax::ast::{Ast, Stmt, StmtKind};
-use biggo_syntax::{Diagnostic, Interner, SourceFile, Span, shown_path};
+use biggo_syntax::ast::{Stmt, StmtKind};
+use biggo_syntax::{Diagnostic, Interner, Parsed, SourceFile, Span, shown_path};
 use biggo_types::hir::{Builtin, Expr, ExprKind, Program};
-use biggo_types::{Checked, Checker, Input, Mark, Modules, Names, Namespace, Type};
+use biggo_types::{Checked, Checker, Index, Input, Mark, Modules, Names, Namespace, Type, Use};
 
 pub use value::{Closure, Decimal, Key, Map, Record, Repr, Value};
 pub use vm::{Module, RuntimeError, Vm};
@@ -166,11 +166,12 @@ impl Source<'_> {
 
 /// A source text for the checker, which can need it again when the text has been checked: for
 /// the functions with names for types that it declares.
-fn input(name: &str, text: &str, ast: Ast) -> Arc<Input> {
+fn input(name: &str, text: &str, parsed: Parsed) -> Arc<Input> {
     Arc::new(Input {
         name: name.into(),
         text: text.into(),
-        ast,
+        ast: parsed.ast,
+        comments: parsed.comments,
     })
 }
 
@@ -260,7 +261,7 @@ impl<W: Write> Session<W> {
         if !parsed.diagnostics.is_empty() {
             return Err(errors(parsed.diagnostics));
         }
-        let input = input(name, source, parsed.ast);
+        let input = input(name, source, parsed);
         let ty = self.checker.type_of(&input, &mut self.interner);
         ty.map_err(errors)
     }
@@ -275,12 +276,17 @@ impl<W: Write> Session<W> {
             .names_at(&input, &mut self.interner, modules, offset)
     }
 
-    /// The expressions of `source` with their types, as `Checker::types_in` gives them. `source`
-    /// need not pass, as for `names_at`.
-    pub fn types_in(&mut self, source: &str) -> (Arc<Input>, Vec<Option<Type>>) {
+    /// What there is to know about the expressions and the names of `source`, as
+    /// `Checker::index` gives it. `source` need not pass, as for `names_at`.
+    pub fn index(&mut self, source: &str) -> Index {
         let (input, modules) = self.parse_leniently(source);
-        let types = self.checker.types_in(&input, &mut self.interner, modules);
-        (input, types)
+        self.checker.index(&input, &mut self.interner, modules)
+    }
+
+    /// What `path` stands for in the session, as in `total` or `shop.total`: something that
+    /// one of its sources declares.
+    pub fn look_up(&mut self, path: &str) -> Option<Use> {
+        self.checker.look_up(path, &mut self.interner)
     }
 
     /// The statements of `source` that have no syntax errors, with the definitions of the files
@@ -300,7 +306,7 @@ impl<W: Write> Session<W> {
             self.import(from, stmt, &mut joined, &mut modules, &mut Vec::new())
                 .ok();
         }
-        (input("", source, parsed.ast), modules)
+        (input("", source, parsed), modules)
     }
 
     /// Checks `source` and the files it imports, then runs them, the imported files first.
@@ -372,7 +378,7 @@ impl<W: Write> Session<W> {
             return Err(source.errors(parsed.diagnostics));
         }
         let (mark, files) = (self.checker.mark(), self.files.clone());
-        let input = input(source.name, source.text, parsed.ast);
+        let input = input(source.name, source.text, parsed);
         let mut prepare = || {
             let (mut joined, mut modules) = (Vec::new(), Vec::new());
             for stmt in &input.ast.stmts {

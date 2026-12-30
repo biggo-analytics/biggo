@@ -234,10 +234,10 @@ impl Cx<'_> {
         for frame in self.frames.iter().rev() {
             let locals = frame.scopes.iter().rev().flat_map(|scope| scope.iter());
             names.extend(locals.map(|local| self.text(local.name)));
-            names.extend(frame.this.map(|(name, _)| self.text(name)));
+            names.extend(frame.this.map(|(this, _)| self.text(this.name)));
         }
         let top = self.checker.scope.values.iter().rev();
-        names.extend(top.map(|(name, _)| self.text(*name)));
+        names.extend(top.map(|entry| self.text(entry.name)));
         names
     }
 
@@ -252,15 +252,15 @@ impl Cx<'_> {
             let locals = frame.scopes.iter().flatten();
             let functions = locals.filter(|local| matches!(local.ty, Type::Fn(_)));
             names.extend(functions.map(|local| self.text(local.name)));
-            names.extend(frame.this.map(|(name, _)| self.text(name)));
+            names.extend(frame.this.map(|(this, _)| self.text(this.name)));
         }
         let top = self.checker.scope.values.iter().rev();
-        let functions = top.filter(|(_, top)| match top {
+        let functions = top.filter(|entry| match &entry.is {
             Top::Function(_) | Top::Generic(_) => true,
             Top::Global(_, ty) => matches!(ty, Type::Fn(_)),
             Top::Module(_) => false,
         });
-        names.extend(functions.map(|(name, _)| self.text(*name)));
+        names.extend(functions.map(|entry| self.text(entry.name)));
         names.extend(builtin_names().into_iter().map(Arc::from));
         names
     }

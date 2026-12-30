@@ -1,12 +1,19 @@
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use biggo_syntax::shown_path;
 
 fn biggo(args: &[&str], stdin: &str) -> (String, String, Option<i32>) {
+    let repository = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    biggo_in(repository, args, stdin)
+}
+
+/// Runs the program in the folder `dir`.
+fn biggo_in(dir: &Path, args: &[&str], stdin: &str) -> (String, String, Option<i32>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_biggo"))
         .args(args)
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -205,15 +212,15 @@ fn snapshot(path: &str) -> String {
 struct Scratch(std::path::PathBuf);
 
 impl std::ops::Deref for Scratch {
-    type Target = std::path::Path;
+    type Target = Path;
 
-    fn deref(&self) -> &std::path::Path {
+    fn deref(&self) -> &Path {
         &self.0
     }
 }
 
-impl AsRef<std::path::Path> for Scratch {
-    fn as_ref(&self) -> &std::path::Path {
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
         &self.0
     }
 }
@@ -832,7 +839,7 @@ fn the_clock_can_be_set_for_a_run() {
 }
 
 /// Runs `biggo run` on a program with the engine held to a number of threads.
-fn run_with_threads(program: &std::path::Path, threads: &str) -> (String, String, Option<i32>) {
+fn run_with_threads(program: &Path, threads: &str) -> (String, String, Option<i32>) {
     let output = Command::new(env!("CARGO_BIN_EXE_biggo"))
         .args(["run", program.to_str().unwrap()])
         .env("RAYON_NUM_THREADS", threads)
@@ -1295,6 +1302,51 @@ fn help_has_an_entry_for_every_builtin_function() {
         let (stdout, stderr, code) = biggo(&["help", name], "");
         assert!(code == Some(0) && stdout.contains(name), "{name}: {stderr}");
     }
+}
+
+/// `:help` tells how a name is declared too, with the comment above it.
+#[test]
+fn repl_describes_what_the_program_declares() {
+    let dir = scratch("repl_describes");
+    let shop = "// With tax,\n//\n// in all.\nfn total<T>(x: T,\n  qty: int = 1) {\n  x\n}\n\n\
+                // A sale.\ntype Sale = { qty: int }\nfn plain(n: int) { [n] }\n";
+    std::fs::write(dir.join("shop.bgo"), shop).unwrap();
+    let session = "\
+import \"shop.bgo\" as shop
+let rate = 0.07
+let xs = [rate]
+:help shop.total
+:help shop.Sale
+:help shop.plain
+:help rate
+:help xs
+:help shop
+:help shop.nope
+let count = 5
+:help count
+";
+    let (stdout, stderr, code) = biggo_in(&dir, &["repl"], session);
+    let shown = "\
+fn total<T>(x: T,
+  qty: int = 1)
+  With tax,
+
+  in all.
+  (shop.bgo:4)
+type Sale = { qty: int }
+  A sale.
+  (shop.bgo:10)
+fn plain(n: int) -> list<int>
+  (shop.bgo:11)
+rate: float = 0.07
+xs: list<float>
+import \"shop.bgo\" as shop
+count: int = 5
+";
+    assert!(stdout.starts_with(shown), "{stdout}");
+    assert!(stdout.contains("  count()\n"), "{stdout}");
+    let complaint = "there is no built-in function `shop.nope`\n";
+    assert_eq!((stderr.as_str(), code), (complaint, Some(0)));
 }
 
 #[test]

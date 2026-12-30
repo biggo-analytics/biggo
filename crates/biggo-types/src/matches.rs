@@ -4,16 +4,17 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use biggo_plan::{Date, Name, ScalarFn};
+use biggo_syntax::Span;
 use biggo_syntax::ast::{
-    self, Ast, BinaryOp, ExprId, FieldPattern, MatchArm, Pattern, PatternKind,
+    self, Ast, BinaryOp, ExprId, FieldPattern, Ident, MatchArm, Pattern, PatternKind,
 };
-use biggo_syntax::{Span, Symbol};
 
 use crate::check::{Cx, FnHint, NameKind, Named, Place, Variable, unify};
 use crate::cover::{Left, Numbers, Region};
 use crate::hir::{Expr, ExprKind, Held};
 use crate::names::instead;
 use crate::ty::Type;
+use crate::uses::Meaning;
 
 /// What the patterns of an arm have shown so far.
 struct Arm<'m> {
@@ -25,8 +26,7 @@ struct Arm<'m> {
 
 /// A name in a pattern.
 struct Bound {
-    name: Symbol,
-    span: Span,
+    name: Ident,
     /// The part of the value that it stands for, and where that is.
     part: Expr,
     path: Vec<u32>,
@@ -222,7 +222,7 @@ impl Cx<'_> {
             if patterns.len() > 1 && arm.names.len() > names {
                 let message = "a name cannot stand beside a `|`, as the other patterns do not \
                                say what it stands for";
-                self.error(arm.names[names].span, message);
+                self.error(arm.names[names].name.span, message);
                 failed = true;
             }
             let Some(tested) = tested else {
@@ -267,8 +267,7 @@ impl Cx<'_> {
             PatternKind::Name(name) => {
                 let everything = everything();
                 arm.names.push(Bound {
-                    name: *name,
-                    span,
+                    name: Ident { name: *name, span },
                     part: part.clone(),
                     path: arm.path.clone(),
                     field: false,
@@ -434,8 +433,7 @@ impl Cx<'_> {
             let tested = if patterns.is_empty() {
                 let takes = vec![arm.numbers.all(&field.ty)];
                 arm.names.push(Bound {
-                    name: name.name,
-                    span: name.span,
+                    name: *name,
                     part: field,
                     path: arm.path.clone(),
                     field: true,
@@ -487,12 +485,10 @@ impl Cx<'_> {
     ) -> Vec<Variable> {
         let mut scope: Vec<Variable> = Vec::with_capacity(names.len());
         for bound in names {
-            if scope.iter().any(|other| other.name == bound.name) {
-                let message = format!(
-                    "`{}` would stand for two values here",
-                    self.text(bound.name)
-                );
-                self.error(bound.span, message);
+            let Ident { name, span } = bound.name;
+            if scope.iter().any(|other| other.name == name) {
+                let message = format!("`{}` would stand for two values here", self.text(name));
+                self.error(span, message);
             }
             let ty = if bound.field {
                 bound.part.ty.clone()
@@ -505,8 +501,10 @@ impl Cx<'_> {
                 true => ty,
                 false => ty.split_null().0.clone(),
             };
+            self.note_declared(bound.name, || Meaning::Value(ty.clone()));
             scope.push(Variable {
-                name: bound.name,
+                name,
+                span,
                 read: bound.part.kind,
                 ty,
             });
@@ -517,6 +515,7 @@ impl Cx<'_> {
     /// The type of a name that stands alone in a pattern. One that has a value already looks
     /// as if the pattern compared with that value, which it does not.
     fn new_name(&mut self, bound: &Bound) -> Type {
+        let Ident { name, span } = bound.name;
         let ty = bound.part.ty.clone();
         let value = |ty: &Type| {
             !matches!(
@@ -524,9 +523,9 @@ impl Cx<'_> {
                 Type::Fn(_) | Type::Table(_) | Type::Grouped(_) | Type::Unit | Type::Never
             )
         };
-        let (known, what) = match self.column(bound.name) {
+        let (known, what) = match self.column(name) {
             Some(column) => (ExprKind::Column(column.name), "column"),
-            None => match self.resolve(bound.name, None) {
+            None => match self.resolve(name, None) {
                 Some((kind, ty)) if value(&ty) => (kind, "variable"),
                 _ => return ty,
             },
@@ -542,14 +541,14 @@ impl Cx<'_> {
         if same || ty.is_error() {
             return ty;
         }
-        let name = self.text(bound.name);
+        let name = self.text(name);
         let name = Name(&name);
         let other = if name.to_string() == "x" { "y" } else { "x" };
         let message = format!(
             "a name in a pattern stands for any value, and `{name}` is a {what} already; to \
              compare with it write `{other} if {other} == {name}`"
         );
-        self.error(bound.span, message);
+        self.error(span, message);
         Type::Error
     }
 }
