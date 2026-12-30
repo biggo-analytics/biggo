@@ -1,6 +1,8 @@
 //! Text functions on single values. The engine and the virtual machine both compute with
 //! these, so a function gives the same answer on a column as on a value.
 
+use std::sync::Arc;
+
 use regex::Regex;
 
 use crate::Quoted;
@@ -237,24 +239,75 @@ pub fn format_exact(value: i128, scale: u32, decimals: i64, separator: &str) -> 
     written(value < 0, &whole, &fraction, separator)
 }
 
-/// The regular expression that matches what a SQL `LIKE` pattern matches: `%` stands for
-/// any run of characters, `_` for any one, and a backslash makes the next character plain.
-pub fn like(pattern: &str) -> Result<Regex, String> {
-    let mut source = String::from("(?s)^");
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '%' => source.push_str(".*"),
-            '_' => source.push('.'),
-            '\\' => match chars.next() {
-                Some(plain) => source.push_str(&regex::escape(plain.encode_utf8(&mut [0; 4]))),
-                None => return Err(format!("the pattern `{pattern}` ends in a backslash")),
-            },
-            c => source.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+/// What a SQL `LIKE` pattern matches: `%` stands for any run of characters, `_` for any one,
+/// and a backslash makes the next character plain. The usual forms do not need a regular
+/// expression, which takes several times as long.
+#[derive(Clone, Debug)]
+pub enum Like {
+    /// `text%`, `%text`, `%text%`, and a pattern without a `%`.
+    Starts(Arc<str>),
+    Ends(Arc<str>),
+    Contains(Arc<str>),
+    Is(Arc<str>),
+    Other(Regex),
+}
+
+impl Like {
+    pub fn new(pattern: &str) -> Result<Like, String> {
+        // The plain texts between the runs of `%`.
+        let mut plain = vec![String::new()];
+        let mut source = String::from("(?s)^");
+        let mut any_one = false;
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            let c = match c {
+                '%' => {
+                    source.push_str(".*");
+                    plain.push(String::new());
+                    continue;
+                }
+                '_' => {
+                    source.push('.');
+                    any_one = true;
+                    continue;
+                }
+                '\\' => match chars.next() {
+                    Some(plain) => plain,
+                    None => return Err(format!("the pattern `{pattern}` ends in a backslash")),
+                },
+                c => c,
+            };
+            source.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
+            plain.last_mut().expect("never empty").push(c);
+        }
+        let whole = plain.len() == 1;
+        let (from_start, to_end) = (!plain[0].is_empty(), !plain[plain.len() - 1].is_empty());
+        let mut parts = plain.into_iter().filter(|part| !part.is_empty());
+        let part: Arc<str> = parts.next().unwrap_or_default().into();
+        if !any_one && parts.next().is_none() {
+            return Ok(match (whole, from_start, to_end) {
+                (true, ..) => Like::Is(part),
+                (_, true, _) => Like::Starts(part),
+                (_, _, true) => Like::Ends(part),
+                _ => Like::Contains(part),
+            });
+        }
+        source.push('$');
+        let regex = Regex::new(&source);
+        regex
+            .map(Like::Other)
+            .map_err(|_| format!("`{pattern}` is too long a pattern"))
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        match self {
+            Like::Starts(part) => text.starts_with(&**part),
+            Like::Ends(part) => text.ends_with(&**part),
+            Like::Contains(part) => text.contains(&**part),
+            Like::Is(whole) => text == &**whole,
+            Like::Other(regex) => regex.is_match(text),
         }
     }
-    source.push('$');
-    Regex::new(&source).map_err(|_| format!("`{pattern}` is too long a pattern"))
 }
 
 /// The SHA-256 digest of the bytes of `text`, as 64 hexadecimal digits, and the MD5 digest
@@ -270,7 +323,13 @@ pub fn md5(text: &str) -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut text = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        for digit in [byte >> 4, byte & 0xF] {
+            text.push(char::from(b"0123456789abcdef"[usize::from(digit)]));
+        }
+    }
+    text
 }
 
 /// How many letters have to be put in, taken out, changed, or swapped with the next one to
@@ -707,7 +766,7 @@ mod tests {
 
     #[test]
     fn like_patterns_match_whole_strings() {
-        let matches = |pattern: &str, text: &str| like(pattern).unwrap().is_match(text);
+        let matches = |pattern: &str, text: &str| Like::new(pattern).unwrap().matches(text);
         assert!(matches("wid%", "widget"));
         assert!(!matches("wid%", "a widget"));
         assert!(matches("%get", "widget"));
@@ -718,7 +777,41 @@ mod tests {
         assert!(matches("a.b", "a.b"));
         assert!(!matches("a.b", "axb"));
         assert!(matches("%", "two\nlines"));
-        assert!(like("oops\\").is_err());
+        assert!(Like::new("oops\\").is_err());
+
+        // The forms that need no regular expression match what one would.
+        let texts = [
+            "", "a", "ab", "ba", "aba", "xay", "a%", "%a", "x%", "\na\n", "ก", "กa", "aa",
+        ];
+        for pattern in [
+            "", "%", "%%", "a", "a%", "%a", "%a%", "a%%", "%%a", "a%a", "%a%a%", "_", "_a", "a_%",
+            "a\\%", "\\%a", "%\\%%", "ก%", "%ก",
+        ] {
+            let slow = format!("{pattern}%").replace("%%", "%");
+            let regex = |pattern: &str| {
+                let mut source = String::from("(?s)^");
+                let mut plain = false;
+                for c in pattern.chars() {
+                    match c {
+                        '%' if !plain => source.push_str(".*"),
+                        '_' if !plain => source.push('.'),
+                        '\\' if !plain => {
+                            plain = true;
+                            continue;
+                        }
+                        c => source.push_str(&regex::escape(&c.to_string())),
+                    }
+                    plain = false;
+                }
+                Regex::new(&(source + "$")).unwrap()
+            };
+            for text in texts {
+                for pattern in [pattern, &slow] {
+                    let expected = regex(pattern).is_match(text);
+                    assert_eq!(matches(pattern, text), expected, "{pattern:?} {text:?}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -14,14 +14,28 @@ use rayon::prelude::*;
 
 use crate::convert::{arrow_schema, batch as make_batch};
 use crate::expr::eval_array;
+use crate::scan::BATCH_ROWS;
 use crate::{BatchIter, Error, Result, in_order, stop};
 
+/// What an operator hands on, one thing at a time.
+pub type Stream<T> = Box<dyn Iterator<Item = Result<T>> + Send>;
+
 /// Applies `f` to every batch of `input`, several batches at a time on different cores, and
-/// yields the results in input order.
+/// yields the results in input order, without those that have no rows.
 pub fn par_map(
     input: BatchIter,
     f: impl Fn(RecordBatch) -> Result<RecordBatch> + Send + Sync + 'static,
 ) -> BatchIter {
+    let mapped = parallel(input, f);
+    Box::new(mapped.filter(|batch| batch.as_ref().map_or(true, |batch| batch.num_rows() > 0)))
+}
+
+/// Applies `f` to everything in `input`, as many things at a time as there are cores, and yields
+/// the results in input order.
+pub fn parallel<I: Send + 'static, O: Send + 'static>(
+    input: Stream<I>,
+    f: impl Fn(I) -> Result<O> + Send + Sync + 'static,
+) -> Stream<O> {
     Box::new(ParMap {
         input,
         f,
@@ -31,25 +45,27 @@ pub fn par_map(
     })
 }
 
-struct ParMap<F> {
-    input: BatchIter,
+struct ParMap<I, O, F> {
+    input: Stream<I>,
     f: F,
-    ready: VecDeque<RecordBatch>,
-    /// An error to report once the batches before it have been yielded.
+    ready: VecDeque<O>,
+    /// An error to report once the results before it have been yielded.
     error: Option<Error>,
     done: bool,
 }
 
-impl<F> Iterator for ParMap<F>
+impl<I, O, F> Iterator for ParMap<I, O, F>
 where
-    F: Fn(RecordBatch) -> Result<RecordBatch> + Send + Sync,
+    I: Send,
+    O: Send,
+    F: Fn(I) -> Result<O> + Send + Sync,
 {
-    type Item = Result<RecordBatch>;
+    type Item = Result<O>;
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(batch) = self.ready.pop_front() {
-                return Some(Ok(batch));
+            if let Some(result) = self.ready.pop_front() {
+                return Some(Ok(result));
             }
             if let Some(err) = self.error.take() {
                 self.done = true;
@@ -65,7 +81,7 @@ where
             let mut pending = Vec::new();
             for _ in 0..rayon::current_num_threads() {
                 match self.input.next() {
-                    Some(Ok(batch)) => pending.push(batch),
+                    Some(Ok(item)) => pending.push(item),
                     Some(Err(err)) => {
                         self.error = Some(err);
                         break;
@@ -76,13 +92,12 @@ where
                     }
                 }
             }
-            // The batches are worked on at once but handed on in order, and so is an error:
-            // it comes after the batches before it, and before any error further on.
-            let mapped: Vec<Result<RecordBatch>> = pending.into_par_iter().map(&self.f).collect();
-            for batch in mapped {
-                match batch {
-                    Ok(batch) if batch.num_rows() > 0 => self.ready.push_back(batch),
-                    Ok(_) => {}
+            // The items are worked on at once but handed on in order, and so is an error: it
+            // comes after the results before it, and before any error further on.
+            let mapped: Vec<Result<O>> = pending.into_par_iter().map(&self.f).collect();
+            for result in mapped {
+                match result {
+                    Ok(result) => self.ready.push_back(result),
                     Err(err) => {
                         self.error = Some(err);
                         break;
@@ -91,6 +106,15 @@ where
             }
         }
     }
+}
+
+/// The rows of `batch` in batches of no more than `BATCH_ROWS`, which share its memory. An
+/// operator that has to see all of its input gives its result in this form, so that those after
+/// it can work on several cores.
+pub(crate) fn slices(batch: RecordBatch) -> BatchIter {
+    let rows = batch.num_rows();
+    let starts = (0..rows).step_by(BATCH_ROWS);
+    Box::new(starts.map(move |start| Ok(batch.slice(start, BATCH_ROWS.min(rows - start)))))
 }
 
 pub fn filter(input: BatchIter, predicate: Expr) -> BatchIter {
@@ -203,44 +227,48 @@ fn sort_indices_from(
         let converter = RowConverter::new(fields.collect())?;
         let rows = batch.num_rows();
         let lot = 1usize << ENCODE_SHIFT;
-        let lots: Vec<usize> = (0..rows.div_ceil(lot)).collect();
-        let encoded = lots
-            .into_par_iter()
-            .map(|index| {
-                let (start, length) = (index * lot, lot.min(rows - index * lot));
+        // The first bytes of each key travel with its row number, so that most comparisons
+        // are settled without looking the keys up. A key shorter than that is padded with
+        // zeros, which never puts it after a key it comes before. The keys of a lot are only
+        // held if one of them is longer: no key is the start of another, so that those with
+        // the same first bytes are either equal or both longer.
+        const FIRST: usize = 16;
+        let mut order = vec![(0u64, 0u64, 0u32); rows];
+        let encoded = order
+            .par_chunks_mut(lot)
+            .enumerate()
+            .map(|(index, order)| {
                 let columns: Vec<ArrayRef> = keys
                     .iter()
-                    .map(|(values, _)| values.slice(start, length))
+                    .map(|(values, _)| values.slice(index * lot, order.len()))
                     .collect();
-                Ok(converter.convert_columns(&columns)?)
+                let keys = converter.convert_columns(&columns)?;
+                let mut longest = 0;
+                for (at, (key, place)) in keys.iter().zip(order).enumerate() {
+                    let bytes: &[u8] = key.as_ref();
+                    let mut first = [0u8; FIRST];
+                    let length = bytes.len().min(FIRST);
+                    first[..length].copy_from_slice(&bytes[..length]);
+                    let first = u128::from_be_bytes(first);
+                    *place = (
+                        (first >> 64) as u64,
+                        first as u64,
+                        (index * lot + at) as u32,
+                    );
+                    longest = longest.max(bytes.len());
+                }
+                Ok((longest > FIRST).then_some(keys))
             })
-            .collect::<Vec<Result<arrow::row::Rows>>>();
+            .collect::<Vec<Result<Option<arrow::row::Rows>>>>();
         let encoded = in_order(encoded)?;
         let key = |row: u32| {
             let row = row as usize;
-            encoded[row >> ENCODE_SHIFT].row(row & (lot - 1))
+            let keys = encoded[row >> ENCODE_SHIFT].as_ref();
+            keys.map(|keys| keys.row(row & (lot - 1)))
         };
-        // The first bytes of each key travel with its row number, so that most comparisons
-        // are settled without looking the keys up. A key shorter than that is padded with
-        // zeros, which never puts it after a key it comes before.
-        let start = |row: u32| {
-            let key = key(row);
-            let bytes: &[u8] = key.as_ref();
-            let mut buffer = [0u8; 16];
-            let length = bytes.len().min(buffer.len());
-            buffer[..length].copy_from_slice(&bytes[..length]);
-            u128::from_be_bytes(buffer)
-        };
-        let rows = (0..rows as u32).into_par_iter();
-        let mut order: Vec<(u64, u64, u32)> = rows
-            .map(|row| {
-                let start = start(row);
-                ((start >> 64) as u64, start as u64, row)
-            })
-            .collect();
         order.par_sort_unstable_by(|a, b| {
-            let by_start = (a.0, a.1).cmp(&(b.0, b.1));
-            by_start
+            let by_first = (a.0, a.1).cmp(&(b.0, b.1));
+            by_first
                 .then_with(|| key(a.2).cmp(&key(b.2)))
                 .then(a.2.cmp(&b.2))
         });
@@ -263,24 +291,67 @@ fn sort_indices_from(
     Ok(lexsort_to_indices(&columns, fetch)?)
 }
 
-pub fn sort(
-    input: BatchIter,
-    keys: &[SortKey],
-    fetch: Option<usize>,
-    schema: &Schema,
-) -> Result<BatchIter> {
-    let batch = concat(input, schema)?;
+/// The numbers of the rows of `batch` in the order of `keys`: of all, or of the first `fetch`.
+fn order_of(batch: &RecordBatch, keys: &[SortKey], fetch: Option<usize>) -> Result<UInt32Array> {
     let mut columns = Vec::with_capacity(keys.len());
     for key in keys {
         let options = SortOptions {
             descending: key.descending,
             nulls_first: key.nulls_first,
         };
-        columns.push((eval_array(&key.expr, &batch)?, options));
+        columns.push((eval_array(&key.expr, batch)?, options));
     }
-    let indices = sort_indices(&batch, columns, fetch)?;
-    let sorted = take_record_batch(&batch, &indices)?;
-    Ok(Box::new(std::iter::once(Ok(sorted))))
+    sort_indices(batch, columns, fetch)
+}
+
+pub fn sort(
+    input: BatchIter,
+    keys: &[SortKey],
+    fetch: Option<usize>,
+    schema: &Schema,
+) -> Result<BatchIter> {
+    let batch = match fetch {
+        Some(fetch) if fetch <= MOST_BEST => best(input, keys, fetch, schema)?,
+        _ => concat(input, schema)?,
+    };
+    let order = order_of(&batch, keys, fetch)?;
+    Ok(slices(take_record_batch(&batch, &order)?))
+}
+
+/// Of so many rows, or fewer, a batch gives only its own first ones to a sort that wants no
+/// more. For more, most of a batch would be kept.
+const MOST_BEST: usize = BATCH_ROWS / 8;
+
+/// The rows of `input` that can be among the first `fetch` in the order of `keys`, and some
+/// more, in the order in which they come. No more than a few batches of them are held.
+fn best(input: BatchIter, keys: &[SortKey], fetch: usize, schema: &Schema) -> Result<RecordBatch> {
+    /// The first `fetch` rows of a batch. That they keep their places among each other lets the
+    /// sort that follows settle ties as it would among all rows.
+    fn of_batch(batch: RecordBatch, keys: &[SortKey], fetch: usize) -> Result<RecordBatch> {
+        let mut rows = order_of(&batch, keys, Some(fetch))?.values().to_vec();
+        if rows.len() == batch.num_rows() {
+            return Ok(batch);
+        }
+        rows.sort_unstable();
+        Ok(take_record_batch(&batch, &UInt32Array::from(rows))?)
+    }
+    let of_each = {
+        let keys = keys.to_vec();
+        par_map(input, move |batch| of_batch(batch, &keys, fetch))
+    };
+    let (mut held, mut rows) = (Vec::new(), 0);
+    for batch in of_each {
+        let batch = batch?;
+        rows += batch.num_rows();
+        held.push(batch);
+        if rows >= 2 * BATCH_ROWS {
+            let all = concat_batches(&held[0].schema(), &held)?;
+            let best = of_batch(all, keys, fetch)?;
+            rows = best.num_rows();
+            held = vec![best];
+        }
+    }
+    concat(Box::new(held.into_iter().map(Ok)), schema)
 }
 
 /// Turns `columns` into rows: every input row gives one row per column.

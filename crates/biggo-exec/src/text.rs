@@ -8,6 +8,7 @@ use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, StringBuilder, new_null_array,
 };
 use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
+use biggo_plan::text::Like;
 use biggo_plan::{DataType, ScalarFn, text};
 use regex::Regex;
 
@@ -16,23 +17,37 @@ use crate::expr::{Col, to_strings};
 use crate::rows::{Ints, Strs, result, shape};
 use crate::{Error, Result};
 
+/// What has been compiled last on a thread, the latest first. A query uses its few patterns
+/// for batch after batch, and a program in a loop for value after value.
+struct Recent<T>(Vec<(String, T)>);
+
+impl<T: Clone> Recent<T> {
+    const MOST: usize = 16;
+
+    fn get(
+        &mut self,
+        pattern: &str,
+        compile: impl FnOnce(&str) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        match self.0.iter().position(|(known, _)| known == pattern) {
+            Some(place) => self.0[..=place].rotate_right(1),
+            None => {
+                let compiled = compile(pattern).map_err(Error::new)?;
+                self.0.truncate(Self::MOST - 1);
+                self.0.insert(0, (pattern.to_string(), compiled));
+            }
+        }
+        Ok(self.0[0].1.clone())
+    }
+}
+
 thread_local! {
-    /// The pattern compiled last on this thread. A query uses one pattern for batch after
-    /// batch, and a program in a loop for value after value.
-    static LAST_REGEX: RefCell<Option<(String, Regex)>> = const { RefCell::new(None) };
+    static REGEXES: RefCell<Recent<Regex>> = const { RefCell::new(Recent(Vec::new())) };
+    static LIKES: RefCell<Recent<Like>> = const { RefCell::new(Recent(Vec::new())) };
 }
 
 fn compiled(pattern: &str) -> Result<Regex> {
-    LAST_REGEX.with_borrow_mut(|last| {
-        if let Some((text, regex)) = last
-            && text == pattern
-        {
-            return Ok(regex.clone());
-        }
-        let regex = text::regex(pattern).map_err(Error::new)?;
-        *last = Some((pattern.to_string(), regex.clone()));
-        Ok(regex)
-    })
+    REGEXES.with_borrow_mut(|recent| recent.get(pattern, text::regex))
 }
 
 /// Collects one string per row, where `f` gives `None` for a null.
@@ -269,9 +284,9 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 return Ok(result(single, new_null_array(&arrow_type(dtype), rows)));
             };
             if func == ScalarFn::Like {
-                let regex = text::like(pattern).map_err(Error::new)?;
+                let like = LIKES.with_borrow_mut(|recent| recent.get(pattern, Like::new))?;
                 let fits: BooleanArray = (0..rows)
-                    .map(|row| Some(regex.is_match(text.get(row)?)))
+                    .map(|row| Some(like.matches(text.get(row)?)))
                     .collect();
                 Arc::new(fits)
             } else {

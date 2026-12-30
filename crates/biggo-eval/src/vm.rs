@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use biggo_exec::Difference;
 use biggo_plan::{BinaryOp, CsvOptions, Plan, Scalar, ScalarFn, scalar};
 use biggo_syntax::{Diagnostic, SourceFile, Span};
 use biggo_types::hir::{Builtin, Conversion, Program};
@@ -329,6 +330,11 @@ impl<W: Write> Vm<W> {
                 Op::Int(value) => self.stack.push(Value::Int(i64::from(value))),
                 Op::Local(slot) => {
                     let value = self.stack[frame.base + slot as usize].clone();
+                    self.stack.push(value);
+                }
+                Op::Take(slot) => {
+                    let variable = &mut self.stack[frame.base + slot as usize];
+                    let value = std::mem::replace(variable, Value::Unit);
                     self.stack.push(value);
                 }
                 Op::Capture(index) => {
@@ -670,6 +676,15 @@ impl<W: Write> Vm<W> {
                     }
                 }
 
+                Op::Builtin(Builtin::Put, _) => {
+                    let (value, key, map) = (self.pop(), self.pop(), self.pop());
+                    let (Value::Map(mut map), Some(key)) = (map, Key::from_value(&key)) else {
+                        unreachable!("the checker passes a map and a key here");
+                    };
+                    // This copies the map only if somebody else still holds it.
+                    Rc::make_mut(&mut map).insert(key, value);
+                    self.stack.push(Value::Map(map));
+                }
                 Op::Builtin(builtin, args) => {
                     let args = self.pop_many(args);
                     let result = self.builtin(&frame, builtin, args)?;
@@ -792,38 +807,28 @@ impl<W: Write> Vm<W> {
     /// The rows of a table as records.
     fn rows(&mut self, frame: &Frame, plan: &Arc<Plan>) -> Result<Vec<Value>> {
         self.before_query(frame, plan)?;
-        let names: Arc<[Arc<str>]> = plan.schema().names().cloned().collect();
-        let rows = match biggo_exec::to_rows(plan) {
-            Ok(rows) => rows,
-            Err(err) => return self.refuse(frame, err),
-        };
-        let records = rows.into_iter().map(|row| {
-            let record = Record {
-                names: names.clone(),
-                values: row.into_iter().map(Value::from_scalar).collect(),
-            };
-            Value::Record(Rc::new(record))
-        });
-        Ok(records.collect())
+        let names = names(plan);
+        match biggo_exec::to_rows(plan) {
+            Ok(rows) => Ok(rows.into_iter().map(|row| record(&names, row)).collect()),
+            Err(err) => self.refuse(frame, err),
+        }
     }
 
     /// Checks that two tables hold the same rows in the same order.
     fn same_tables(&mut self, frame: &Frame, left: &Arc<Plan>, right: &Arc<Plan>) -> Result<()> {
-        let (left, right) = (self.rows(frame, left)?, self.rows(frame, right)?);
-        let differing = left.iter().zip(&right).position(|(l, r)| !l.same(r));
-        let message = match differing {
-            Some(row) => format!(
+        self.before_query(frame, left)?;
+        let message = match biggo_exec::difference(left, right) {
+            Ok(None) => return Ok(()),
+            Ok(Some(Difference::Row(row, one, other))) => format!(
                 "assertion failed: row {} differs\n  left:  {}\n  right: {}",
                 row + 1,
-                left[row].repr(),
-                right[row].repr()
+                record(&names(left), one).repr(),
+                record(&names(right), other).repr()
             ),
-            None if left.len() != right.len() => format!(
-                "assertion failed: the left table has {} rows but the right one has {}",
-                left.len(),
-                right.len()
+            Ok(Some(Difference::Length(left, right))) => format!(
+                "assertion failed: the left table has {left} rows but the right one has {right}"
             ),
-            None => return Ok(()),
+            Err(err) => return self.refuse(frame, err),
         };
         self.fail(frame, message)
     }
@@ -1038,18 +1043,13 @@ impl<W: Write> Vm<W> {
                     _ => entries.map(|(_, value)| value.clone()).collect(),
                 }))
             }
-            Builtin::Put | Builtin::HasKey => {
+            Builtin::HasKey => {
                 let (Value::Map(map), Some(key)) = (&args[0], Key::from_value(&args[1])) else {
                     unreachable!("the checker passes a map and a key here");
                 };
-                if builtin == Builtin::HasKey {
-                    return Ok(Value::Bool(map.get(&key).is_some()));
-                }
-                let mut map = (**map).clone();
-                map.insert(key, args[2].clone());
-                Ok(Value::Map(Rc::new(map)))
+                Ok(Value::Bool(map.get(&key).is_some()))
             }
-            Builtin::List(op) => match crate::lists::list_op(op, &args) {
+            Builtin::List(op) => match crate::lists::list_op(op, args) {
                 Ok(value) => Ok(value),
                 Err(message) => self.fail(frame, message),
             },
@@ -1102,11 +1102,24 @@ impl<W: Write> Vm<W> {
             | Builtin::Filter
             | Builtin::Each
             | Builtin::Fold
+            | Builtin::Put
             | Builtin::FromRows => {
                 unreachable!("{builtin:?} is compiled to instructions of its own")
             }
         }
     }
+}
+
+fn names(plan: &Plan) -> Arc<[Arc<str>]> {
+    plan.schema().names().cloned().collect()
+}
+
+/// A row of a table as a record.
+fn record(names: &Arc<[Arc<str>]>, row: Vec<Scalar>) -> Value {
+    Value::Record(Rc::new(Record {
+        names: names.clone(),
+        values: row.into_iter().map(Value::from_scalar).collect(),
+    }))
 }
 
 /// Describes a query: the plan as the program built it, and the plan that would run.

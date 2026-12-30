@@ -6,20 +6,24 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Decimal128Array, Float64Array, Int64Array, RecordBatch, UInt32Array,
+    Array, ArrayRef, AsArray, BooleanArray, Decimal128Array, Float64Array, Int64Array, RecordBatch,
+    UInt32Array,
 };
 use arrow::compute::kernels::cmp::distinct;
-use arrow::compute::{SortOptions, cast, take};
-use arrow::datatypes::{DataType as ArrowType, Date32Type, Decimal128Type, Float64Type, Int64Type};
+use arrow::compute::{SortOptions, cast, filter_record_batch, take};
+use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
 use arrow::row::{RowConverter, Rows, SortField};
 use biggo_plan::dates::DAY;
-use biggo_plan::{AggCall, DataType, Expr, Schema, SortKey, WindowCall, WindowFn, scalar};
+use biggo_plan::{
+    AggCall, BinaryOp, DataType, Expr, ExprKind, Field, Scalar, Schema, SortKey, WindowCall,
+    WindowFn, scalar,
+};
 use rayon::prelude::*;
 
 use crate::aggregate::aggregate_groups;
 use crate::convert::{DECIMAL_PRECISION, arrow_type, batch as make_batch, decimals};
 use crate::expr::{canonical, eval_array};
-use crate::ops::{concat, sort_indices};
+use crate::ops::{concat, par_map, slices, sort_indices};
 use crate::{BatchIter, Error, Result, in_order};
 
 /// For each position in sorted order, whether its row differs from the previous row in the
@@ -49,43 +53,48 @@ fn changes(columns: &[ArrayRef], sorted: &UInt32Array) -> Result<Vec<bool>> {
 struct Layout {
     /// The partition of each position, numbered from 0.
     partition: Vec<u32>,
-    partitions: usize,
-    /// Where the partition of each position starts and ends.
-    start: Vec<usize>,
-    end: Vec<usize>,
+    /// Where each partition starts, and at the end the number of positions.
+    bounds: Vec<u32>,
     /// Whether each position differs from the one before it in the order columns, or starts
     /// a partition.
     new_peer: Vec<bool>,
 }
 
+impl Layout {
+    fn rows(&self) -> usize {
+        self.partition.len()
+    }
+
+    fn partitions(&self) -> usize {
+        self.bounds.len() - 1
+    }
+
+    /// Where the partition of a position starts.
+    fn start(&self, position: usize) -> usize {
+        self.bounds[self.partition[position] as usize] as usize
+    }
+
+    /// Where the partition of a position ends.
+    fn end(&self, position: usize) -> usize {
+        self.bounds[self.partition[position] as usize + 1] as usize
+    }
+}
+
 fn layout(new_partition: &[bool], order_changes: &[bool]) -> Layout {
     let rows = new_partition.len();
     let mut partition = Vec::with_capacity(rows);
-    let mut start = vec![0; rows];
-    let mut current = 0u32;
-    for position in 0..rows {
-        if position > 0 && new_partition[position] {
-            current += 1;
+    let mut bounds = Vec::new();
+    for (position, starts) in new_partition.iter().enumerate() {
+        if *starts {
+            bounds.push(position as u32);
         }
-        partition.push(current);
-        start[position] = match new_partition[position] {
-            true => position,
-            false => start[position - 1],
-        };
+        partition.push(bounds.len() as u32 - 1);
     }
-    let mut end = vec![rows; rows];
-    for position in (0..rows.saturating_sub(1)).rev() {
-        end[position] = match new_partition[position + 1] {
-            true => position + 1,
-            false => end[position + 1],
-        };
-    }
+    bounds.push(rows as u32);
     let new_peer = new_partition.iter().zip(order_changes);
     Layout {
-        partitions: if rows == 0 { 0 } else { current as usize + 1 },
         partition,
-        start,
-        end,
+        bounds,
         new_peer: new_peer
             .map(|(partition, order)| *partition || *order)
             .collect(),
@@ -110,12 +119,12 @@ fn moving_extreme(
         false => order(a, b).is_lt(),
     };
     let best = (0..values.len()).map(|position| {
-        if layout.start[position] == position {
+        if layout.start(position) == position {
             candidates.clear();
         }
         let first = (position + 1)
             .saturating_sub(size)
-            .max(layout.start[position]);
+            .max(layout.start(position));
         while candidates.front().is_some_and(|&front| front < first) {
             candidates.pop_front();
         }
@@ -167,13 +176,13 @@ fn moving_totals<T: Total>(
     layout: &Layout,
     size: usize,
 ) -> Vec<(T, u64)> {
-    let rows = layout.start.len();
+    let rows = layout.rows();
     // The place of a position in its block.
-    let place = |position: usize| (position - layout.start[position]) % size;
+    let place = |position: usize| (position - layout.start(position)) % size;
     let mut to_end = vec![(T::ZERO, 0u64); rows];
     let mut after = (T::ZERO, 0);
     for position in (0..rows).rev() {
-        if place(position) == size - 1 || position + 1 == layout.end[position] {
+        if place(position) == size - 1 || position + 1 == layout.end(position) {
             after = (T::ZERO, 0);
         }
         if let Some(value) = value(position) {
@@ -189,7 +198,7 @@ fn moving_totals<T: Total>(
         if let Some(value) = value(position) {
             before = (before.0.plus(value), before.1 + 1);
         }
-        let start = layout.start[position];
+        let start = layout.start(position);
         let first = (position + 1).saturating_sub(size).max(start);
         // The window is within one block at the start of a partition and at the end of a
         // block, and `before` has all of it.
@@ -205,40 +214,58 @@ fn moving_totals<T: Total>(
 }
 
 /// The sum and the number of the values from the start of the partition to each position.
-fn running<T: Total>(layout: &Layout, value: impl Fn(usize) -> Option<T>) -> Vec<(T, u64)> {
+fn running<T: Total>(
+    layout: &Layout,
+    value: impl Fn(usize) -> Option<T>,
+) -> impl Iterator<Item = (T, u64)> {
     let mut total = (T::ZERO, 0);
-    let totals = layout.start.iter().enumerate().map(|(position, start)| {
-        if position == *start {
+    (0..layout.rows()).map(move |position| {
+        if position == layout.start(position) {
             total = (T::ZERO, 0);
         }
         if let Some(value) = value(position) {
             total = (total.0.plus(value), total.1 + 1);
         }
         total
-    });
-    totals.collect()
+    })
 }
 
-/// The values of a column as whole numbers, whose sums are exact: ints as they are, decimals
-/// as units of their last place, and dates and times as microseconds. `None` for floats.
-fn whole_numbers(values: &ArrayRef) -> Result<Option<Vec<Option<i128>>>> {
-    Ok(Some(match values.data_type() {
-        ArrowType::Decimal128(..) => values.as_primitive::<Decimal128Type>().iter().collect(),
-        ArrowType::Date32 => {
-            let days = values.as_primitive::<Date32Type>().iter();
-            days.map(|day| day.map(|day| i128::from(day) * i128::from(DAY)))
-                .collect()
-        }
-        ArrowType::Int64 | ArrowType::Timestamp(..) | ArrowType::Duration(_) => {
-            let ints = cast(values, &ArrowType::Int64)?;
-            let ints = ints.as_primitive::<Int64Type>().iter();
-            ints.map(|value| value.map(i128::from)).collect()
-        }
-        _ => return Ok(None),
-    }))
+/// A column read as whole numbers, whose sums are exact: ints as they are, decimals as units
+/// of their last place, and dates and times as microseconds.
+enum Whole {
+    Small { numbers: Int64Array, unit: i64 },
+    Large(Decimal128Array),
 }
 
-/// Whole numbers as a column of the type `dtype`: the way back from `whole_numbers`.
+impl Whole {
+    /// `None` for floats.
+    fn of(values: &ArrayRef) -> Result<Option<Whole>> {
+        let unit = match values.data_type() {
+            ArrowType::Decimal128(..) => {
+                let numbers = values.as_primitive::<Decimal128Type>().clone();
+                return Ok(Some(Whole::Large(numbers)));
+            }
+            ArrowType::Date32 => DAY,
+            ArrowType::Int64 | ArrowType::Timestamp(..) | ArrowType::Duration(_) => 1,
+            _ => return Ok(None),
+        };
+        let numbers = cast(values, &ArrowType::Int64)?;
+        let numbers = numbers.as_primitive::<Int64Type>().clone();
+        Ok(Some(Whole::Small { numbers, unit }))
+    }
+
+    /// The number at a position, unless it is null.
+    fn at(&self, position: usize) -> Option<i128> {
+        match self {
+            Whole::Small { numbers, unit } => numbers
+                .is_valid(position)
+                .then(|| i128::from(numbers.value(position)) * i128::from(*unit)),
+            Whole::Large(numbers) => numbers.is_valid(position).then(|| numbers.value(position)),
+        }
+    }
+}
+
+/// Whole numbers as a column of the type `dtype`: the way back from `Whole`.
 fn whole_column(
     numbers: impl Iterator<Item = Option<i128>>,
     dtype: &ArrowType,
@@ -276,16 +303,17 @@ fn means<T>(totals: impl Iterator<Item = (T, u64)>, mean: impl Fn(T, u64) -> f64
 
 /// The sums and the numbers of the values that each position sees: those of a moving window,
 /// or all from the start of the partition.
-fn totals<T: Total + 'static>(
+fn totals<'a, T: Total + 'a>(
     call: &WindowCall,
-    layout: &Layout,
-    value: impl Fn(usize) -> Option<T>,
-) -> Box<dyn Iterator<Item = (T, u64)>> {
-    let totals: Vec<(T, u64)> = match call.func {
-        WindowFn::MovingSum | WindowFn::MovingAvg => moving_totals(value, layout, call.offset),
-        _ => running(layout, value),
-    };
-    Box::new(totals.into_iter())
+    layout: &'a Layout,
+    value: impl Fn(usize) -> Option<T> + 'a,
+) -> Box<dyn Iterator<Item = (T, u64)> + 'a> {
+    match call.func {
+        WindowFn::MovingSum | WindowFn::MovingAvg => {
+            Box::new(moving_totals(value, layout, call.offset).into_iter())
+        }
+        _ => Box::new(running(layout, value)),
+    }
 }
 
 /// Keys that compare as the values of a column do.
@@ -318,7 +346,7 @@ fn compute(
     };
     Ok(match call.func {
         WindowFn::RowNumber => {
-            let numbers = (0..rows).map(|position| (position - layout.start[position] + 1) as i64);
+            let numbers = (0..rows).map(|position| (position - layout.start(position) + 1) as i64);
             Arc::new(Int64Array::from_iter_values(numbers))
         }
         WindowFn::Rank => {
@@ -326,7 +354,7 @@ fn compute(
             let mut rank = 0;
             let ranks = (0..rows).map(|position| {
                 if layout.new_peer[position] {
-                    rank = (position - layout.start[position] + 1) as i64;
+                    rank = (position - layout.start(position) + 1) as i64;
                 }
                 rank
             });
@@ -340,7 +368,7 @@ fn compute(
                         _ => position.checked_add(call.offset),
                     };
                     let inside = |source: &usize| {
-                        *source >= layout.start[position] && *source < layout.end[position]
+                        *source >= layout.start(position) && *source < layout.end(position)
                     };
                     source.filter(inside).map(|source| source as u32)
                 })
@@ -349,10 +377,10 @@ fn compute(
         }
         WindowFn::CumSum | WindowFn::MovingSum => {
             let values = argument()?;
-            match whole_numbers(&values)? {
+            match Whole::of(&values)? {
                 Some(numbers) => {
                     // Only the sum of a window itself can overflow.
-                    let sums = totals(call, layout, |at| numbers[at]);
+                    let sums = totals(call, layout, |at| numbers.at(at));
                     let sums = sums.map(|(sum, count)| (count > 0).then_some(sum));
                     whole_column(sums, values.data_type())?
                 }
@@ -369,8 +397,8 @@ fn compute(
         WindowFn::CumMean | WindowFn::MovingAvg => {
             let values = argument()?;
             let decimal = matches!(values.data_type(), ArrowType::Decimal128(..));
-            Arc::new(match whole_numbers(&values)? {
-                Some(numbers) => means(totals(call, layout, |at| numbers[at]), |sum, count| {
+            Arc::new(match Whole::of(&values)? {
+                Some(numbers) => means(totals(call, layout, |at| numbers.at(at)), |sum, count| {
                     scalar::exact_mean(sum, count, decimal)
                 }),
                 None => {
@@ -383,7 +411,7 @@ fn compute(
         WindowFn::DenseRank => {
             let mut rank = 0;
             let ranks = (0..rows).map(|position| {
-                if layout.start[position] == position {
+                if layout.start(position) == position {
                     rank = 0;
                 }
                 rank += i64::from(layout.new_peer[position]);
@@ -396,9 +424,9 @@ fn compute(
             let mut before = 0;
             let shares = (0..rows).map(|position| {
                 if layout.new_peer[position] {
-                    before = position - layout.start[position];
+                    before = position - layout.start(position);
                 }
-                match layout.end[position] - layout.start[position] - 1 {
+                match layout.end(position) - layout.start(position) - 1 {
                     0 => 0.0,
                     others => before as f64 / others as f64,
                 }
@@ -408,8 +436,8 @@ fn compute(
         WindowFn::Ntile => {
             let groups = call.offset.max(1);
             let tiles = (0..rows).map(|position| {
-                let size = layout.end[position] - layout.start[position];
-                let index = position - layout.start[position];
+                let size = layout.end(position) - layout.start(position);
+                let index = position - layout.start(position);
                 // The groups differ in size by at most one row, and the larger come first.
                 let (small, larger) = (size / groups, size % groups);
                 let tile = match index < larger * (small + 1) {
@@ -423,7 +451,7 @@ fn compute(
         WindowFn::CumCount => {
             let mut count = 0;
             let counts = (0..rows).map(|position| {
-                if layout.start[position] == position {
+                if layout.start(position) == position {
                     count = 0;
                 }
                 let counted = values
@@ -443,7 +471,7 @@ fn compute(
             let mut best: Option<usize> = None;
             let chosen: UInt32Array = (0..rows)
                 .map(|position| {
-                    if layout.start[position] == position {
+                    if layout.start(position) == position {
                         best = None;
                     }
                     if values.is_valid(position) {
@@ -487,15 +515,15 @@ fn compute(
             let values = argument()?;
             let earlier = |position: usize| {
                 let earlier = position.checked_sub(call.offset);
-                earlier.filter(|earlier| *earlier >= layout.start[position])
+                earlier.filter(|earlier| *earlier >= layout.start(position))
             };
             let numbers = match call.func {
-                WindowFn::Diff => whole_numbers(&values)?,
+                WindowFn::Diff => Whole::of(&values)?,
                 _ => None,
             };
             if let Some(numbers) = numbers {
                 let changes = (0..rows).map(|position| {
-                    let (now, then) = (numbers[position]?, numbers[earlier(position)?]?);
+                    let (now, then) = (numbers.at(position)?, numbers.at(earlier(position)?)?);
                     Some(now.saturating_sub(then))
                 });
                 // The change from one moment to another is a length of time.
@@ -534,8 +562,8 @@ fn compute(
             let mut nearest = None;
             let mut fill = |position: usize, slot: &mut Option<u32>| {
                 let edge = match forward {
-                    true => layout.start[position] == position,
-                    false => layout.end[position] == position + 1,
+                    true => layout.start(position) == position,
+                    false => layout.end(position) == position + 1,
                 };
                 if edge {
                     nearest = None;
@@ -566,31 +594,154 @@ fn compute(
                 ty: call.ty,
                 origin: call.origin,
             };
-            let per_partition =
-                aggregate_groups(&agg, values.as_ref(), &layout.partition, layout.partitions)?;
+            let per_partition = aggregate_groups(
+                &agg,
+                values.as_ref(),
+                &layout.partition,
+                layout.partitions(),
+            )?;
             let partition = UInt32Array::from(layout.partition.clone());
             take(&per_partition, &partition, None)?
         }
     })
 }
 
+/// What the functions of a window see: the rows of each partition, in an order.
+#[derive(Clone)]
+pub struct Over {
+    pub partition: Vec<Expr>,
+    pub order: Vec<SortKey>,
+}
+
+type Funcs = [(Arc<str>, WindowCall)];
+
 pub fn window(
     input: BatchIter,
-    partition: &[Expr],
-    order: &[SortKey],
-    funcs: &[(Arc<str>, WindowCall)],
+    over: &Over,
+    funcs: &Funcs,
     input_schema: &Schema,
-    schema: &Schema,
+    schema: &Arc<Schema>,
 ) -> Result<BatchIter> {
+    let numbers_rows = |(_, call): &(Arc<str>, WindowCall)| call.func == WindowFn::RowNumber;
+    if over.partition.is_empty() && over.order.is_empty() && funcs.iter().all(numbers_rows) {
+        return Ok(numbered(input, funcs.len(), schema.clone()));
+    }
     let batch = concat(input, input_schema)?;
+    Ok(slices(with_functions(&batch, over, funcs, schema)?))
+}
+
+/// The rows as they come, with `count` columns that number them from 1. The table need not be
+/// held for it.
+fn numbered(input: BatchIter, count: usize, schema: Arc<Schema>) -> BatchIter {
+    let mut before = 0;
+    Box::new(input.map(move |batch| {
+        let batch = batch?;
+        let rows = batch.num_rows();
+        let numbers = before + 1..=before + rows as i64;
+        before += rows as i64;
+        let numbers: ArrayRef = Arc::new(Int64Array::from_iter_values(numbers));
+        let mut columns = batch.columns().to_vec();
+        columns.extend(std::iter::repeat_n(numbers, count));
+        make_batch(&schema, columns, rows)
+    }))
+}
+
+/// If all that `funcs` do is to number or to rank rows, and `condition` wants no row whose
+/// number is above some limit: which function that is, and the limit.
+fn wanted_first(funcs: &Funcs, condition: &Expr) -> Option<(usize, i64)> {
+    let ranks = |func| {
+        use WindowFn::{DenseRank, Rank, RowNumber};
+        matches!(func, RowNumber | Rank | DenseRank)
+    };
+    if !funcs.iter().all(|(_, call)| ranks(call.func)) {
+        return None;
+    }
+    let ExprKind::Binary(op, left, right) = &condition.kind else {
+        return None;
+    };
+    if *op == BinaryOp::And {
+        let sides = [left, right].map(|side| wanted_first(funcs, side));
+        return sides.into_iter().flatten().min_by_key(|(_, most)| *most);
+    }
+    let (number, op, most) = match (&left.kind, &right.kind) {
+        (ExprKind::Column(name), ExprKind::Literal(Scalar::Int(most))) => (name, *op, *most),
+        (ExprKind::Literal(Scalar::Int(most)), ExprKind::Column(name)) => match op {
+            BinaryOp::Ge => (name, BinaryOp::Le, *most),
+            BinaryOp::Gt => (name, BinaryOp::Lt, *most),
+            BinaryOp::Eq => (name, BinaryOp::Eq, *most),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let most = match op {
+        BinaryOp::Le | BinaryOp::Eq => most,
+        BinaryOp::Lt => most.saturating_sub(1),
+        _ => return None,
+    };
+    let func = funcs.iter().position(|(name, _)| name == number)?;
+    Some((func, most))
+}
+
+/// `input` without rows that cannot pass `condition`, a condition on the result of the window.
+/// The first rows of a partition are among the first of their batch, so that the others need
+/// not be held. Those that are left get the numbers and ranks that they have among all rows,
+/// or, where the condition drops them, numbers that it drops as well: all the rows before a row
+/// that passes are left, and of those before any other, enough.
+pub fn first_of_each(
+    mut input: BatchIter,
+    over: &Over,
+    funcs: &Funcs,
+    condition: &Expr,
+    input_schema: &Schema,
+) -> Result<BatchIter> {
+    // A row that is left may get another number than it has among all rows. The condition
+    // must not stop the program because of it.
+    let wanted = wanted_first(funcs, condition).filter(|_| !condition.can_fail());
+    let Some((func, most)) = wanted else {
+        return Ok(input);
+    };
+    let func = funcs[func].clone();
+    let mut fields = input_schema.fields.clone();
+    fields.push(Field::new(func.0.clone(), func.1.ty));
+    let schema = Schema::new(fields);
+    let over = over.clone();
+    let first = move |batch: RecordBatch| -> Result<RecordBatch> {
+        let numbered = with_functions(&batch, &over, std::slice::from_ref(&func), &schema)?;
+        let numbers = numbered.column(numbered.num_columns() - 1);
+        let numbers = numbers.as_primitive::<Int64Type>().values();
+        let keep: Vec<bool> = numbers.iter().map(|number| *number <= most).collect();
+        Ok(filter_record_batch(&batch, &BooleanArray::from(keep))?)
+    };
+    // Where most partitions have few rows, most rows are left, and to look for them does not
+    // pay. The first batch tells.
+    let Some(batch) = input.next() else {
+        return Ok(input);
+    };
+    let batch = batch?;
+    let left = first(batch.clone())?;
+    if left.num_rows() > batch.num_rows() / 2 {
+        return Ok(Box::new(std::iter::once(Ok(batch)).chain(input)));
+    }
+    Ok(Box::new(
+        std::iter::once(Ok(left)).chain(par_map(input, first)),
+    ))
+}
+
+/// The rows of `batch`, in their order, with a column for each function.
+fn with_functions(
+    batch: &RecordBatch,
+    Over { partition, order }: &Over,
+    funcs: &Funcs,
+    schema: &Schema,
+) -> Result<RecordBatch> {
     let rows = batch.num_rows();
     let mut partition_columns = Vec::with_capacity(partition.len());
     for expr in partition {
-        partition_columns.push(eval_array(expr, &batch)?);
+        partition_columns.push(eval_array(expr, batch)?);
     }
     let mut order_columns = Vec::with_capacity(order.len());
     for key in order {
-        order_columns.push(eval_array(&key.expr, &batch)?);
+        order_columns.push(eval_array(&key.expr, batch)?);
     }
     let options = |descending, nulls_first| SortOptions {
         descending,
@@ -602,7 +753,7 @@ pub fn window(
     let by_order = order_columns.iter().zip(order);
     let by_order =
         by_order.map(|(column, key)| (column.clone(), options(key.descending, key.nulls_first)));
-    let sorted = sort_indices(&batch, by_partition.chain(by_order), None)?;
+    let sorted = sort_indices(batch, by_partition.chain(by_order), None)?;
 
     let new_partition = changes(&partition_columns, &sorted)?;
     let order_changes = match order_columns.is_empty() {
@@ -621,7 +772,7 @@ pub fn window(
 
     // The functions do not depend on each other: each is computed on a core of its own.
     let computed = funcs.par_iter().map(|(_, call)| -> Result<ArrayRef> {
-        let computed = compute(call, &batch, &sorted, &layout);
+        let computed = compute(call, batch, &sorted, &layout);
         let in_sorted_order = canonical(computed.map_err(|err| err.at(call.origin))?);
         let mut column = take(&in_sorted_order, &positions, None)?;
         if call.ty.dtype == DataType::Date && column.data_type() != &ArrowType::Date32 {
@@ -631,6 +782,5 @@ pub fn window(
     });
     let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
     columns.extend(in_order(computed.collect())?);
-    let batch = make_batch(schema, columns, rows)?;
-    Ok(Box::new(std::iter::once(Ok(batch))))
+    make_batch(schema, columns, rows)
 }

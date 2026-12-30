@@ -80,6 +80,9 @@ pub enum ExprKind {
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     /// Statements and the value of the block; unit if there is none.
     Block(Vec<Stmt>, Option<Box<Expr>>),
+    /// The last expression, in which a variable stands for the first one. As that depends on a
+    /// column, the variable has a value for each row, and is read as a column of this name.
+    With(Arc<str>, Box<Expr>, Box<Expr>),
     /// Arguments are in the order they are evaluated.
     Call(Callee, Vec<Arg>),
     /// Converts an int, or a nullable int, to float.
@@ -271,6 +274,13 @@ pub enum ListOp {
     Entries,
 }
 
+/// A value that is read more than once, and the variable that it is computed into.
+pub(crate) enum Held {
+    Value(u32, Expr),
+    /// One for each row of a table, in a variable that is read as a column.
+    Column(Arc<str>, Expr),
+}
+
 impl Expr {
     pub fn new(kind: ExprKind, ty: Type, span: Span) -> Self {
         Self { kind, ty, span }
@@ -281,15 +291,44 @@ impl Expr {
     }
 
     /// The expression, computed after `held` is put in its variable: see `Cx::held`.
-    pub(crate) fn holding(self, held: Option<(u32, Expr)>) -> Expr {
-        match held {
-            Some((local, value)) => {
-                let (ty, span) = (self.ty.clone(), self.span);
-                let kind = ExprKind::Block(vec![Stmt::Let(local, value)], Some(Box::new(self)));
-                Expr::new(kind, ty, span)
+    pub(crate) fn holding(self, held: Option<Held>) -> Expr {
+        let (ty, span) = (self.ty.clone(), self.span);
+        let kind = match held {
+            Some(Held::Value(local, value)) => {
+                ExprKind::Block(vec![Stmt::Let(local, value)], Some(Box::new(self)))
             }
-            None => self,
-        }
+            Some(Held::Column(variable, values)) => {
+                ExprKind::With(variable, Box::new(values), Box::new(self))
+            }
+            None => return self,
+        };
+        Expr::new(kind, ty, span)
+    }
+
+    /// Whether the value is there to be read, so that to read it twice costs nothing.
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(
+            self.kind,
+            ExprKind::Local(_)
+                | ExprKind::Capture(_)
+                | ExprKind::Global(..)
+                | ExprKind::Column(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Str(_)
+                | ExprKind::Date(_)
+                | ExprKind::DateTime(_)
+                | ExprKind::Decimal(_)
+                | ExprKind::Null
+        )
+    }
+
+    /// How many expressions this one is made of, itself among them.
+    pub(crate) fn parts(&self) -> usize {
+        let mut parts = 1;
+        self.for_each_child(&mut |child| parts += child.parts());
+        parts
     }
 
     /// Calls `f` with each direct subexpression.
@@ -359,6 +398,10 @@ impl Expr {
                 if let Some(value) = value {
                     f(value);
                 }
+            }
+            ExprKind::With(_, value, body) => {
+                f(value);
+                f(body);
             }
             ExprKind::Call(callee, args) => {
                 if let Callee::Value(callee) = callee {
@@ -440,6 +483,10 @@ impl Expr {
                 if let Some(value) = value {
                     f(value);
                 }
+            }
+            ExprKind::With(_, value, body) => {
+                f(value);
+                f(body);
             }
             ExprKind::Call(callee, args) => {
                 if let Callee::Value(callee) = callee {

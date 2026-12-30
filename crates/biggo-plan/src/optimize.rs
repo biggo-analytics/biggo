@@ -17,6 +17,7 @@ pub fn optimize(plan: &Arc<Plan>, fold: Fold) -> Arc<Plan> {
     let plan = simplify_plan(plan, fold);
     let plan = push_filters(&plan, Vec::new());
     let plan = push_limits(&plan);
+    let plan = drop_sorts(&plan, true);
     let required: BTreeSet<Arc<str>> = plan.schema().names().cloned().collect();
     let pruned = prune(&plan, &required);
     merge_projects(&restore_schema(pruned, &plan.schema()))
@@ -179,6 +180,13 @@ fn is_literal(expr: &Expr, value: bool) -> bool {
 /// Folds constant subexpressions and removes logical operands that cannot change the result.
 fn simplify(expr: &Expr, fold: Fold) -> Expr {
     let expr = expr.map_children(&mut |child| simplify(child, fold));
+    // A variable for a value that turned out to be known, or just a column, is not needed.
+    if let ExprKind::Let(name, value, body) = &expr.kind
+        && matches!(value.kind, ExprKind::Literal(_) | ExprKind::Column(_))
+    {
+        let known = |variable: &str| (*variable == **name).then(|| (**value).clone());
+        return simplify(&body.substitute(&known), fold);
+    }
     if let ExprKind::Binary(op @ (BinaryOp::And | BinaryOp::Or), left, right) = &expr.kind {
         // `true` is the neutral operand of `and` and `false` that of `or`; the other value
         // settles the result. This holds for null operands as well.
@@ -385,14 +393,55 @@ fn push_filters(plan: &Arc<Plan>, mut predicates: Vec<Expr>) -> Arc<Plan> {
                 let safe = join.kind == JoinKind::Left || !predicate.can_fail();
                 safe.then(|| retarget(predicate, side(want_left)))?
             };
-            let (to_left, rest) = match join.kind {
+            let (mut to_left, rest) = match join.kind {
                 JoinKind::Full => (none(), predicates),
                 _ => split(predicates, |p| below(p, true)),
             };
-            let (to_right, kept) = match join.kind {
+            let (mut to_right, kept) = match join.kind {
                 JoinKind::Inner => split(rest, |p| below(p, false)),
+                // Partners have equal keys, so that a condition on the key itself drops both
+                // or none of them, and either side can be asked first.
+                JoinKind::Full => {
+                    let shared = |predicate: &Expr| {
+                        let left = retarget(predicate, |name| full_key(join, name, true))?;
+                        Some((
+                            left,
+                            retarget(predicate, |name| full_key(join, name, false))?,
+                        ))
+                    };
+                    let mut to_right = none();
+                    let mut kept = none();
+                    for predicate in rest {
+                        match shared(&predicate).filter(|_| !predicate.can_fail()) {
+                            Some((left, right)) => {
+                                to_left.push(left);
+                                to_right.push(right);
+                            }
+                            None => kept.push(predicate),
+                        }
+                    }
+                    (to_right, kept)
+                }
                 _ => (none(), rest),
             };
+            // What is known of the keys of one side holds for the partners on the other, where
+            // rows that fail it can be left out: they would find no partner. The right rows
+            // say nothing about a left row that the join keeps without one.
+            let (mut of_left, mut of_right) = (conditions_of(&join.left), none());
+            of_left.extend(to_left.iter().cloned());
+            if matches!(join.kind, JoinKind::Inner | JoinKind::Semi) {
+                of_right = conditions_of(&join.right);
+                of_right.extend(to_right.iter().cloned());
+            }
+            if join.kind != JoinKind::Full {
+                let new = |from: &[Expr], known: &[Expr], of_the_left| -> Vec<Expr> {
+                    let copies = from.iter();
+                    let copies = copies.filter_map(|p| of_partner(join, p, of_the_left));
+                    copies.filter(|copy| !known.contains(copy)).collect()
+                };
+                to_left.extend(new(&of_right, &of_left, false));
+                to_right.extend(new(&of_left, &of_right, true));
+            }
             let joined = Plan::Join(Join {
                 left: push_filters(&join.left, to_left),
                 right: push_filters(&join.right, to_right),
@@ -408,11 +457,45 @@ fn push_filters(plan: &Arc<Plan>, mut predicates: Vec<Expr>) -> Arc<Plan> {
                 inputs: inputs.collect(),
             })
         }
-        Plan::Sort { .. }
-        | Plan::Limit { .. }
-        | Plan::Group { .. }
-        | Plan::Unpivot { .. }
-        | Plan::Explode { .. } => {
+        // Every input row gives at least one row, in which the columns that are kept hold what
+        // they held before.
+        Plan::Unpivot {
+            input,
+            columns,
+            name,
+            value,
+            schema,
+        } if !columns.is_empty() => {
+            let (pushed, kept) = split(predicates, |predicate| {
+                let made = predicate.reads_any(|read| *read == **name || *read == **value);
+                (!made).then(|| predicate.clone())
+            });
+            let unpivot = Plan::Unpivot {
+                input: push_filters(input, pushed),
+                columns: columns.clone(),
+                name: name.clone(),
+                value: value.clone(),
+                schema: schema.clone(),
+            };
+            filtered(unpivot, kept)
+        }
+        Plan::Explode {
+            input,
+            column,
+            separator,
+        } => {
+            let (pushed, kept) = split(predicates, |predicate| {
+                let splits = predicate.reads_any(|name| *name == **column);
+                (!splits).then(|| predicate.clone())
+            });
+            let explode = Plan::Explode {
+                input: push_filters(input, pushed),
+                column: column.clone(),
+                separator: separator.clone(),
+            };
+            filtered(explode, kept)
+        }
+        Plan::Sort { .. } | Plan::Limit { .. } | Plan::Group { .. } | Plan::Unpivot { .. } => {
             let rebuilt = map_plan(
                 plan,
                 &mut |input| push_filters(input, none()),
@@ -421,6 +504,63 @@ fn push_filters(plan: &Arc<Plan>, mut predicates: Vec<Expr>) -> Arc<Plan> {
             filtered(rebuilt, predicates)
         }
     }
+}
+
+/// The column on one side of a full join that holds the shared key `name`.
+fn full_key(join: &Join, name: &str, on_the_left: bool) -> Option<Expr> {
+    let (_, column) = join.columns.iter().find(|(out, _)| &**out == name)?;
+    let JoinColumn::Key(left, right) = column else {
+        return None;
+    };
+    let (side, name) = match on_the_left {
+        true => (&join.left, left),
+        false => (&join.right, right),
+    };
+    let field = side.schema().field(name)?.clone();
+    Some(Expr::column(field.name, field.ty))
+}
+
+/// Conditions that all rows of `plan` meet, as far as its last steps show them.
+fn conditions_of(plan: &Plan) -> Vec<Expr> {
+    match plan {
+        Plan::Filter { input, predicate } => {
+            let mut found = conditions_of(input);
+            conjuncts(predicate.clone(), &mut found);
+            found
+        }
+        Plan::Sort { input, .. } => conditions_of(input),
+        Plan::Project { input, columns, .. } => {
+            let renamed = |name: &str| {
+                let copy = |(_, expr): &&(Arc<str>, Expr)| {
+                    expr.as_column().is_some_and(|column| &**column == name)
+                };
+                let (name, expr) = columns.iter().find(copy)?;
+                Some(Expr::column(name.clone(), expr.ty))
+            };
+            let below = conditions_of(input);
+            below.iter().filter_map(|p| retarget(p, renamed)).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// The condition that `predicate`, which is about the rows of one side of a join, sets for
+/// their partners on the other side, if it reads nothing but keys.
+fn of_partner(join: &Join, predicate: &Expr, of_the_left: bool) -> Option<Expr> {
+    if predicate.can_fail() || !predicate.reads_any(|_| true) {
+        return None;
+    }
+    retarget(predicate, |name| {
+        join.on.iter().find_map(|(left, right)| {
+            let (this, other) = match of_the_left {
+                true => (left, right),
+                false => (right, left),
+            };
+            let same = &**this.as_column()? == name && this.ty.dtype == other.ty.dtype;
+            other.as_column().filter(|_| same)?;
+            Some(other.clone())
+        })
+    })
 }
 
 fn memory_of(plan: &Plan) -> crate::plan::Memory {
@@ -520,6 +660,54 @@ fn push_limits(plan: &Arc<Plan>) -> Arc<Plan> {
     }
 }
 
+/// Leaves out each sort whose order nobody sees, as below a `count`. `seen` says whether the
+/// order of the rows of `plan` matters to what reads them.
+fn drop_sorts(plan: &Arc<Plan>, seen: bool) -> Arc<Plan> {
+    let input_seen = match &**plan {
+        Plan::Sort {
+            input, fetch: None, ..
+        } if !seen => return drop_sorts(input, false),
+        Plan::Join(join) => {
+            // All that a semi join asks of the right rows is whether they are there.
+            let right_seen = seen && !matches!(join.kind, JoinKind::Semi | JoinKind::Anti);
+            return Arc::new(Plan::Join(Join {
+                left: drop_sorts(&join.left, seen),
+                right: drop_sorts(&join.right, right_seen),
+                ..join.clone()
+            }));
+        }
+        Plan::Filter { .. }
+        | Plan::Project { .. }
+        | Plan::Unpivot { .. }
+        | Plan::Explode { .. }
+        | Plan::Union { .. } => seen,
+        // The groups come in the order of their first rows.
+        Plan::Aggregate { keys, aggs, .. } => {
+            let groups = seen && !keys.is_empty();
+            groups || !aggs.iter().all(|(_, call)| call.ignores_order())
+        }
+        // The order before a sort decides between rows with equal keys. Groups that are sorted
+        // by all that tells them apart have none.
+        Plan::Sort { input, keys, .. } => match &**input {
+            Plan::Aggregate { keys: groups, .. } => !groups.iter().all(|(name, _)| {
+                let mut columns = keys.iter().filter_map(|key| key.expr.as_column());
+                columns.any(|column| column == name)
+            }),
+            _ => true,
+        },
+        Plan::Scan(_)
+        | Plan::Memory(_)
+        | Plan::Limit { .. }
+        | Plan::Group { .. }
+        | Plan::Window { .. } => true,
+    };
+    Arc::new(map_plan(
+        plan,
+        &mut |input| drop_sorts(input, input_seen),
+        &mut Expr::clone,
+    ))
+}
+
 type Columns = BTreeSet<Arc<str>>;
 
 fn read_by(exprs: impl IntoIterator<Item = impl std::borrow::Borrow<Expr>>, into: &mut Columns) {
@@ -551,7 +739,19 @@ fn prune(plan: &Arc<Plan>, required: &Columns) -> Arc<Plan> {
                 ..scan.clone()
             }))
         }
-        Plan::Memory(_) => plan.clone(),
+        // To leave columns of a table in memory aside costs nothing, and saves the steps that
+        // copy its rows from copying them.
+        Plan::Memory(memory) => {
+            let fields = memory.schema.fields.iter();
+            let mut fields: Vec<Field> = fields
+                .filter(|field| required.contains(&field.name))
+                .cloned()
+                .collect();
+            if fields.is_empty() {
+                fields.extend(memory.schema.fields.first().cloned());
+            }
+            restore_schema(plan.clone(), &Arc::new(Schema::new(fields)))
+        }
         Plan::Filter { input, predicate } => {
             let mut needed = required.clone();
             read_by([predicate], &mut needed);

@@ -867,6 +867,30 @@ impl Cx<'_> {
             ExprKind::Block(stmts, Some(value)) if stmts.is_empty() => {
                 return self.lower(*value, params);
             }
+            ExprKind::With(variable, value, body) => {
+                let value = self.lower(*value, params)?;
+                let body = match self.lower(*body, params)? {
+                    Lowered::Col(body) => body,
+                    free => return Some(free),
+                };
+                let value = self.finish(value, params)?;
+                let Some(whole) = plan::Expr::with(variable, value, body) else {
+                    let message = match &self.inlined {
+                        Some(name) => format!(
+                            "`{name}` is too long for a query, as each of its branches gets a \
+                             copy of the values that it uses; compute some of them in a \
+                             `derive` before"
+                        ),
+                        None => "this is too long for a query, as each of its branches gets a \
+                                 copy of the values that it uses; compute some of them in a \
+                                 `derive` before"
+                            .to_string(),
+                    };
+                    self.error(span, message);
+                    return None;
+                };
+                return Some(Lowered::Col(whole));
+            }
             kind => {
                 let expr = Expr::new(kind, ty, span);
                 let Some(column_use) = expr.find_column_use() else {
@@ -994,6 +1018,10 @@ impl Cx<'_> {
             }
             ExprKind::Block(stmts, Some(value)) if stmts.is_empty() => {
                 return self.extract(*value, extract);
+            }
+            ExprKind::With(variable, value, body) => {
+                let value = recur(self, value)?;
+                ExprKind::With(variable, value, recur(self, body)?)
             }
             // The arguments of a function of the program, which is written out later.
             ExprKind::Call(Callee::Function(id), args) => {
@@ -3534,7 +3562,7 @@ impl Cx<'_> {
         );
         if func == ScalarFn::Like
             && let ExprKind::Str(pattern) = &args[1].kind
-            && let Err(message) = text::like(pattern)
+            && let Err(message) = text::Like::new(pattern)
         {
             return self.error(args[1].span, message);
         }
@@ -3832,7 +3860,9 @@ fn is_number(ty: ColType) -> bool {
 /// aggregates, which may read any column.
 fn find_free_column<'e>(expr: &'e Expr, wanted: &dyn Fn(&str) -> bool) -> Option<&'e Expr> {
     match &expr.kind {
-        ExprKind::Column(name) if wanted(name) => return Some(expr),
+        ExprKind::Column(name) if biggo_plan::variable_name(name).is_none() && wanted(name) => {
+            return Some(expr);
+        }
         ExprKind::Agg(..) => return None,
         _ => {}
     }

@@ -210,11 +210,13 @@ impl Pipeline<'_> {
             let name = self.new_name();
             let int = self.of(Type::Int);
             let source = self.any();
-            let (call, ty, nullable) = match (self.random.below(5), int) {
+            let (call, ty, nullable) = match (self.random.below(7), int) {
                 (0, Some(int)) => (format!("sum({})", int.name), Type::Int, int.nullable),
                 (1, Some(int)) => (format!("max({})", int.name), Type::Int, true),
                 (2, _) => (format!("first({})", source.name), source.ty, true),
                 (3, _) => (format!("last({})", source.name), source.ty, true),
+                (4, Some(int)) => (format!("mean({})", int.name), Type::Float, true),
+                (5, _) => (format!("count_distinct({})", source.name), Type::Int, false),
                 _ => ("count()".to_string(), Type::Int, false),
             };
             calls.push(format!("{name} = {call}"));
@@ -224,7 +226,7 @@ impl Pipeline<'_> {
     }
 
     fn step(&mut self) {
-        let step = match self.random.below(17) {
+        let step = match self.random.below(19) {
             0..=4 => format!("where({})", self.condition(2)),
             5 | 6 => {
                 let name = self.new_name();
@@ -303,6 +305,33 @@ impl Pipeline<'_> {
                 self.columns = start();
                 format!("union(a |> where({condition}))")
             }
+            16 => {
+                let ty = self.any().ty;
+                let same = self.columns.iter().filter(|c| c.ty == ty).count();
+                let chosen: Vec<Column> = self
+                    .columns
+                    .iter()
+                    .filter(|c| c.ty == ty)
+                    .cloned()
+                    .collect();
+                if same < 2 {
+                    return self.step();
+                }
+                let (name, value) = (self.new_name(), self.new_name());
+                let nullable = chosen.iter().any(|c| c.nullable);
+                self.columns.retain(|c| c.ty != ty);
+                self.columns.push(column(&name, Type::Str, false));
+                self.columns.push(column(&value, ty, nullable));
+                let names: Vec<&str> = chosen.iter().map(|c| c.name.as_str()).collect();
+                format!(
+                    "unpivot({}, names = \"{name}\", values = \"{value}\")",
+                    names.join(", ")
+                )
+            }
+            17 => match self.of(Type::Str) {
+                Some(text) => format!("explode({}, \"/\")", text.name),
+                None => return self.step(),
+            },
             _ => {
                 let taken = |name: &str| self.columns.iter().any(|c| c.name == name);
                 if !taken("id") || taken("w") || taken("m") {

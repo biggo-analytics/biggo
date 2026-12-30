@@ -22,6 +22,8 @@ pub enum Op {
     Int(i32),
     /// Pushes a copy of the local variable in the given slot.
     Local(u32),
+    /// Moves the local variable out of the given slot: nothing reads it after this.
+    Take(u32),
     Capture(u32),
     /// Pushes the closure that is running.
     This,

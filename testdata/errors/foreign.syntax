@@ -268,26 +268,32 @@ error: the fields of a record are written with a colon, as in `{ a: 1 }`, and a 
 44 | let zz = { a = 1 }
    |              ^
 
-error: expected the path of a file, in quotes, found `lib`
-  --> errors/foreign.bgo:45:8
+error: a date has an `@` in front, as in `@2026-01-31`; to subtract, write spaces around `-`
+  --> errors/foreign.bgo:45:29
    |
-45 | import lib.bgo
+45 | print(sales |> where(day >= 2026-01-31))
+   |                             ^^^^^^^^^^
+
+error: expected the path of a file, in quotes, found `lib`
+  --> errors/foreign.bgo:46:8
+   |
+46 | import lib.bgo
    |        ^^^
 
 error: a comment begins with `//`, not with `#`
-  --> errors/foreign.bgo:46:1
+  --> errors/foreign.bgo:47:1
    |
-46 | # a comment of another language, with a quote's end
+47 | # a comment of another language, with a quote's end
    | ^
 
 error: `type` is a word of the language; a column, a field or a variable of that name is written in backticks: `type`
-  --> errors/foreign.bgo:47:5
+  --> errors/foreign.bgo:48:5
    |
-47 | let type = 5
+48 | let type = 5
    |     ^^^^
 
 error: this `(` is never closed
-  --> errors/foreign.bgo:48:12
+  --> errors/foreign.bgo:49:12
    |
-48 | let last = (1 + 2
+49 | let last = (1 + 2
    |            ^

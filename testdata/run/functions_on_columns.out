@@ -52,7 +52,8 @@ plan:
 optimized plan:
   Project: code, size = if units >= 10 { "large" } else { if units >= 5 { "medium" } else { "small" } }
     Filter: (price - cost) / price > 0.5
-      Table: 3 rows
+      Project: code, units, price, cost
+        Table: 3 rows
 
 +------+-------+
 | code | price |

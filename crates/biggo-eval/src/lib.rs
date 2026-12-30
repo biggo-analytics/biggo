@@ -3,6 +3,7 @@
 
 mod bytecode;
 mod compile;
+mod last_use;
 mod lists;
 mod scalars;
 mod value;

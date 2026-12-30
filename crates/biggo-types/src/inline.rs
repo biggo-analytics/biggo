@@ -1,17 +1,30 @@
 //! A function of the program called on columns. The engine does not call functions: what the
 //! call computes is the body of the function with the arguments in place of its parameters,
-//! which joins the query as if it had been written out there.
+//! which joins the query as if it had been written out there. A parameter or a variable whose
+//! value depends on the row becomes a variable of the query, so that a value that is read in
+//! many places is worked out once.
 
 use std::collections::HashMap;
 
 use biggo_syntax::Span;
 
 use crate::check::Cx;
-use crate::hir::{Builtin, Callee, Expr, ExprKind, Stmt};
+use crate::hir::{Builtin, Callee, Expr, ExprKind, Held, Stmt};
 
 /// How many calls deep a function may reach other functions: more is a function that calls
 /// itself, which has no body to write out.
 const DEPTH: usize = 64;
+
+/// How many parts the values may have that are copied to where the body reads them.
+const MOST_COPIED: usize = 10_000;
+
+/// What the variables of a function stand for while its body is written out.
+struct Values {
+    function: u32,
+    by_local: HashMap<u32, Expr>,
+    /// How many parts the values had that have been copied so far.
+    copied: usize,
+}
 
 impl Cx<'_> {
     /// The body of the function that `call` calls, with the arguments of the call in place
@@ -37,17 +50,37 @@ impl Cx<'_> {
                        must be declared above";
             return refuse(self, why);
         };
-        let mut values: HashMap<u32, Expr> = HashMap::new();
+        let mut values = Values {
+            function: id,
+            by_local: HashMap::new(),
+            copied: 0,
+        };
+        let mut held = Vec::new();
         for arg in args {
-            values.insert(arg.param, arg.value);
+            held.extend(self.give(arg.param, arg.value, &mut values));
         }
         let mut body = (*body).clone();
         match self.substitute(&mut body, &mut values, span, depth) {
-            Ok(()) => Some(body),
+            Ok(()) => Some(within(body, held)),
             Err(Some(why)) => refuse(self, why),
             // A function that the body calls has said what is wrong with it.
             Err(None) => None,
         }
+    }
+
+    /// Notes what a variable stands for. A value that depends on the row, and takes work to
+    /// find out, goes into a variable of the query, which is the result.
+    fn give(&mut self, local: u32, value: Expr, values: &mut Values) -> Option<Held> {
+        if value.is_ready() || value.find_column_use().is_none() {
+            values.by_local.insert(local, value);
+            return None;
+        }
+        let name = self.local_name(values.function, local);
+        let variable = self.row_variable(name.as_deref());
+        let read = ExprKind::Column(variable.clone());
+        let read = Expr::new(read, value.ty.clone(), value.span);
+        values.by_local.insert(local, read);
+        Some(Held::Column(variable, value))
     }
 
     /// Puts the values of `values` in place of the variables that `expr` reads, and the
@@ -56,23 +89,32 @@ impl Cx<'_> {
     fn substitute(
         &mut self,
         expr: &mut Expr,
-        values: &mut HashMap<u32, Expr>,
+        values: &mut Values,
         span: Span,
         depth: usize,
     ) -> Result<(), Option<&'static str>> {
         expr.span = span;
         match &mut expr.kind {
-            ExprKind::Local(slot) => match values.get(slot) {
-                Some(value) => *expr = value.clone(),
+            ExprKind::Local(slot) => match values.by_local.get(slot) {
+                Some(value) => {
+                    if !value.is_ready() {
+                        values.copied += value.parts();
+                    }
+                    if values.copied > MOST_COPIED {
+                        return Err(Some("written out in the query, its body would be too long"));
+                    }
+                    *expr = value.clone();
+                }
                 None => return Err(Some("it reads a variable before giving it a value")),
             },
-            // A variable of the body is replaced by its value wherever it is read.
+            // A variable of the body is replaced by what it stands for wherever it is read.
             ExprKind::Block(stmts, value) => {
+                let mut held = Vec::new();
                 for stmt in std::mem::take(stmts) {
                     match stmt {
                         Stmt::Let(slot, mut value) => {
                             self.substitute(&mut value, values, span, depth)?;
-                            values.insert(slot, value);
+                            held.extend(self.give(slot, value, values));
                         }
                         Stmt::Global(..) | Stmt::Expr(_) => {
                             return Err(Some("its body does something besides computing a value"));
@@ -83,7 +125,7 @@ impl Cx<'_> {
                     return Err(Some("it gives no value"));
                 };
                 self.substitute(&mut value, values, span, depth)?;
-                *expr = *value;
+                *expr = within(*value, held);
             }
             ExprKind::Capture(_) | ExprKind::SelfFn | ExprKind::Closure(..) => {
                 return Err(Some("it is, or makes, a function inside a function"));
@@ -111,4 +153,10 @@ impl Cx<'_> {
         }
         Ok(())
     }
+}
+
+/// `body`, in which each of the variables `held` may read those before it.
+fn within(body: Expr, held: Vec<Held>) -> Expr {
+    let held = held.into_iter().rev();
+    held.fold(body, |body, held| body.holding(Some(held)))
 }

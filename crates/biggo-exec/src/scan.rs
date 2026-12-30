@@ -11,7 +11,7 @@ use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array,
     DurationMicrosecondArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
-use arrow::compute::{CastOptions, cast_with_options, filter_record_batch};
+use arrow::compute::{CastOptions, and_kleene, cast_with_options, filter_record_batch};
 use arrow::datatypes::{
     DataType as ArrowType, Decimal128Type, Float32Type, Float64Type, Int64Type, TimeUnit,
 };
@@ -31,7 +31,7 @@ use crate::expr::{eval_array, to_strings};
 use crate::fields::{Bad, Fault, Notation, Nulls, Plainly, Texts, checked, column};
 use crate::guard::guarded;
 use crate::mapped::Mapped;
-use crate::{BatchIter, Error, Result, csv, json, stop};
+use crate::{BatchIter, Error, Result, csv, json, row_groups, stop};
 
 /// Rows per batch. Large enough that per-batch overhead is small, small enough that a batch
 /// of a few columns stays in the cache.
@@ -213,7 +213,8 @@ pub(crate) struct Shape {
     /// the name of the file, if it is wanted.
     whole: Schema,
     output: Schema,
-    filters: Vec<Expr>,
+    /// The conditions that every row has to pass which is given on.
+    pub(crate) filters: Vec<Expr>,
     /// The zone by whose clocks to read times with an offset from UTC.
     pub(crate) zone: Option<Zone>,
     limit: Option<usize>,
@@ -350,9 +351,23 @@ impl Shape {
             columns.push(Arc::new(name));
         }
         let mut batch = make_batch(&self.whole, columns, rows)?;
+        // Which rows of the batch are wanted. To take them out of every column costs more than
+        // a cheap condition for all rows, so it is put off for as long as it can be: at best
+        // it is done once, for the columns that are still needed.
+        let mut wanted: Option<BooleanArray> = None;
         for filter in &self.filters {
-            let keep = eval_array(filter, &batch)?;
-            batch = filter_record_batch(&batch, keep.as_boolean())?;
+            // A condition that can stop the program must not meet a row that one before it
+            // drops, and one that takes long should not.
+            if (filter.can_fail() || filter.calls_a_function())
+                && let Some(wanted) = wanted.take()
+            {
+                batch = filter_record_batch(&batch, &wanted)?;
+            }
+            let keep = eval_array(filter, &batch)?.as_boolean().clone();
+            wanted = Some(match wanted {
+                Some(wanted) => and_kleene(&wanted, &keep)?,
+                None => keep,
+            });
         }
         let output = self.output.fields.iter().map(|field| {
             let index = self
@@ -361,8 +376,11 @@ impl Shape {
                 .expect("output columns are read");
             batch.column(index).clone()
         });
-        let output: Vec<ArrayRef> = output.collect();
-        make_batch(&self.output, output, batch.num_rows())
+        let output = make_batch(&self.output, output.collect(), batch.num_rows())?;
+        Ok(match wanted {
+            Some(wanted) => filter_record_batch(&output, &wanted)?,
+            None => output,
+        })
     }
 
     /// Where each column that is read stands among those named `available`.
@@ -553,7 +571,7 @@ fn each<P: ArrowPrimitiveType, V>(
 /// Turns a column as a typed file holds it into one of the type of `field`. A value has to
 /// be the same in both types: a fraction is not cut off to make an int of a float. `None` if
 /// values of the one type are not values of the other.
-fn declared(
+pub(crate) fn declared(
     column: &ArrayRef,
     field: &Field,
     zone: Option<Zone>,
@@ -744,10 +762,11 @@ fn parquet_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
             .map(|f| f.name.to_string())
             .collect(),
     );
-    let row_groups = metadata.metadata().num_row_groups();
+    let wanted = row_groups::wanted(&metadata, shape);
+    let row_groups = (0..wanted.len()).filter(move |&row_group| wanted[row_group]);
     let path = scan.path.clone();
     let shape = shape.clone();
-    let pieces = (0..row_groups).map(move |row_group| {
+    let pieces = row_groups.map(move |row_group| {
         let (shape, path, names, metadata) =
             (shape.clone(), path.clone(), names.clone(), metadata.clone());
         Box::new(move |batches: &mut Vec<RecordBatch>| {

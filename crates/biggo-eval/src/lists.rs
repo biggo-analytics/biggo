@@ -134,7 +134,7 @@ fn mean(items: &[Value]) -> Value {
 }
 
 /// Applies a function to its arguments, which the checker has typed.
-pub fn list_op(op: ListOp, args: &[Value]) -> Result<Value, String> {
+pub fn list_op(op: ListOp, mut args: Vec<Value>) -> Result<Value, String> {
     let collected = |items: Vec<Value>| Value::List(items.into());
     Ok(match op {
         ListOp::Sort => {
@@ -234,11 +234,18 @@ pub fn list_op(op: ListOp, args: &[Value]) -> Result<Value, String> {
         }
         ListOp::Merge => {
             // The entries of the second map replace those of the first with the same key.
-            let mut merged = map(&args[0]).clone();
-            for (key, value) in map(&args[1]).entries() {
-                merged.insert(key.clone(), value.clone());
+            let (second, first) = (args.pop(), args.pop());
+            let (Some(Value::Map(mut merged)), Some(Value::Map(second))) = (first, second) else {
+                unreachable!("the checker passes two maps here");
+            };
+            if !second.is_empty() {
+                // This copies the first map only if somebody else still holds it.
+                let merged = Rc::make_mut(&mut merged);
+                for (key, value) in second.entries() {
+                    merged.insert(key.clone(), value.clone());
+                }
             }
-            Value::Map(Rc::new(merged))
+            Value::Map(merged)
         }
         ListOp::Entries => {
             let names: Arc<[Arc<str>]> = Arc::new(["key".into(), "value".into()]);

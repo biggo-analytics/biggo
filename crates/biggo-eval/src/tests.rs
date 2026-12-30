@@ -821,6 +821,85 @@ fn records_and_maps() {
     );
 }
 
+/// `put` and `merge` change a map in place where nobody else can see it, and only there.
+#[test]
+fn a_changed_map_leaves_the_others_as_they_are() {
+    // Each body follows `let m = { "a": 1 }` in a function, whose variables can be moved out of.
+    let maps = [
+        (r#"let n = put(m, "a", 2)"#, r#"[{"a": 1}, {"a": 2}]"#),
+        (r#"let n = merge(m, { "a": 2 })"#, r#"[{"a": 1}, {"a": 2}]"#),
+        (
+            r#"let o = m
+            let n = put(o, "a", 2)"#,
+            r#"[{"a": 1}, {"a": 2}]"#,
+        ),
+        (r#"let n = put([m][0], "a", 2)"#, r#"[{"a": 1}, {"a": 2}]"#),
+        (
+            r#"let r = { m: m }
+            let n = put(r.m, "a", len(r.m) + 1)"#,
+            r#"[{"a": 1}, {"a": 2}]"#,
+        ),
+        // A variable that only one of two branches reads for the last time.
+        (
+            r#"let n = if len(m) == 1 { put(m, "a", 2) } else { m }"#,
+            r#"[{"a": 1}, {"a": 2}]"#,
+        ),
+        // Functions that capture it, that get it, and that give it back.
+        (
+            r#"let n = map([2, 3], fn(x) { put(m, "a", x) })[1]"#,
+            r#"[{"a": 1}, {"a": 3}]"#,
+        ),
+        (
+            r#"let same = fn(o: map<string, int>) { o }
+            let n = put(same(m), "a", 2)"#,
+            r#"[{"a": 1}, {"a": 2}]"#,
+        ),
+        (
+            r#"let n = fold([1, 2], m, fn(o, x) { put(o, "a", (o["a"] ?? 0) + x) })"#,
+            r#"[{"a": 1}, {"a": 4}]"#,
+        ),
+    ];
+    for (body, value) in maps {
+        let whole = "list<map<string, int>>";
+        let source =
+            format!("fn f() -> {whole} {{\nlet m = {{ \"a\": 1 }}\n{body}\n[m, n]\n}}\nf()");
+        assert_eq!(eval(&source), value, "{body}");
+        // The same with variables of the module.
+        let source = format!("let m = {{ \"a\": 1 }}\n{body}\n[m, n]");
+        assert_eq!(eval(&source), value, "{body}");
+    }
+    // An argument that is given twice.
+    let source = r#"
+        fn two(m: map<string, int>, n: map<string, int>) -> list<int> {
+          let o = put(m, "b", 2)
+          [len(n), len(o)]
+        }
+        fn f() -> list<int> {
+          let m = { "a": 1 }
+          two(m, m)
+        }
+        f()"#;
+    assert_eq!(eval(source), "[1, 2]");
+    // The right side of `and` may not run, and `m` is read after it.
+    let source = r#"
+        fn f(c: bool) -> int {
+          let m = { "a": 1 }
+          if c and len(put(m, "b", 2)) == 3 { 0 } else { len(m) }
+        }
+        [f(true), f(false)]"#;
+    assert_eq!(eval(source), "[1, 1]");
+}
+
+/// To copy the map for each entry would take minutes.
+#[test]
+fn a_map_grows_in_time_that_grows_with_it() {
+    let source = "len(fold(range(0, 300000), { 0: 0 }, fn(m, x) { put(m, x, x) }))";
+    assert_eq!(eval(source), "300000");
+    let source =
+        "len(fold(range(0, 100000), { 0: 0 }, fn(m, x) { merge(m, put({ 0: 0 }, x, x)) }))";
+    assert_eq!(eval(source), "100000");
+}
+
 #[test]
 fn decimals_are_exact() {
     assert_eq!(eval("0.1d + 0.2d"), "0.3d");
@@ -1270,4 +1349,227 @@ fn scalar_functions_agree_with_the_engine() {
         };
         assert_eq!(run(true), run(false), "{call}");
     }
+}
+
+/// The plan that the engine runs for the one query of `program`, a line for each step.
+fn optimized(program: &str) -> Vec<String> {
+    let mut output = Vec::new();
+    let mut session = Session::new(&mut output);
+    session.vm().set_explain(true);
+    let tables = r#"
+        type Order = { id: int, product: int, qty: int, price: float }
+        type Product = { product: int, name: string, tags: string }
+        let orders: table<Order> = from_rows([{ id: 1, product: 1, qty: 3, price: 0.5 }])
+        let products: table<Product> = from_rows([{ product: 1, name: "pen", tags: "a,b" }])
+    "#;
+    let program = format!("{tables}\nprint({program})");
+    if let Err(failure) = session.run("test.bgo", &program, Outcome::Returned) {
+        panic!("{program}\n{}", failure.render());
+    }
+    drop(session);
+    let output = String::from_utf8(output).unwrap();
+    let (_, plan) = output.split_once("optimized plan:\n").expect(&output);
+    plan.lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+#[test]
+fn what_is_asked_of_a_join_key_is_asked_on_both_sides() {
+    let both = |query: &str, condition: &str| {
+        let plan = optimized(query);
+        let filter = format!("Filter: {condition}");
+        let found = plan.iter().filter(|line| **line == filter).count();
+        assert_eq!(found, 2, "{query}\n{plan:#?}");
+        assert!(plan[0].starts_with("Join"), "{query}\n{plan:#?}");
+    };
+    both(
+        "orders |> join(products, on = product) |> where(product == 1)",
+        "product == 1",
+    );
+    both(
+        "orders |> join(products, on = product, how = \"left\") |> where(product > 1)",
+        "product > 1",
+    );
+    both(
+        "orders |> join(products, on = product, how = \"full\") |> where(product > 1)",
+        "product > 1",
+    );
+    both(
+        "orders |> where(product != 2) |> join(products, on = product, how = \"anti\")",
+        "product != 2",
+    );
+    both(
+        "orders |> join(products |> where(product < 9) |> sort(name), on = product)",
+        "product < 9",
+    );
+    both(
+        "orders |> join(products |> where(product < 9), on = product, how = \"semi\")",
+        "product < 9",
+    );
+    // One that is written on both sides is not asked twice.
+    both(
+        "orders |> where(product > 1) |> join(products |> where(product > 1), on = product)",
+        "product > 1",
+    );
+
+    let one = |query: &str| {
+        let plan = optimized(query);
+        let found = plan
+            .iter()
+            .filter(|line| line.starts_with("Filter"))
+            .count();
+        assert_eq!(found, 1, "{query}\n{plan:#?}");
+    };
+    // The left rows without a partner stay.
+    one("orders |> join(products |> where(product < 9), on = product, how = \"left\")");
+    one("orders |> join(products |> where(product < 9), on = product, how = \"anti\")");
+    // It says nothing about the key, or can stop the program.
+    one("orders |> where(qty > 1) |> join(products, on = product)");
+    one("orders |> where(10 % product == 1) |> join(products, on = product)");
+}
+
+#[test]
+fn conditions_go_below_steps_that_make_more_rows() {
+    let last_but_one = |query: &str, step: &str| {
+        let plan = optimized(query);
+        assert!(plan[plan.len() - 2].starts_with(step), "{query}\n{plan:#?}");
+    };
+    last_but_one("products |> explode(tags) |> where(product == 1)", "Filter");
+    last_but_one(
+        "products |> explode(tags) |> where(tags == \"a\")",
+        "Explode",
+    );
+    last_but_one(
+        "orders |> unpivot(product, qty) |> where(id == 1)",
+        "Filter",
+    );
+    last_but_one(
+        "orders |> unpivot(product, qty) |> where(value == 1)",
+        "Unpivot",
+    );
+}
+
+#[test]
+fn a_sort_that_nobody_sees_is_left_out() {
+    let sorts = |query: &str| {
+        let plan = optimized(query);
+        plan.iter().filter(|line| line.starts_with("Sort")).count()
+    };
+    assert_eq!(
+        sorts("orders |> sort(qty) |> agg(n = count(), units = sum(qty), most = max(price))"),
+        0
+    );
+    assert_eq!(
+        sorts("orders |> sort(qty) |> group(product) |> agg(n = count()) |> sort(product)"),
+        1
+    );
+    assert_eq!(
+        sorts("orders |> join(products |> sort(name), on = product, how = \"semi\")"),
+        0
+    );
+    // The order shows: in the last digits of a sum of floats, in the order of the groups, and
+    // in which rows are taken.
+    assert_eq!(sorts("orders |> sort(qty) |> agg(total = sum(price))"), 1);
+    assert_eq!(sorts("orders |> sort(qty) |> agg(last = last(price))"), 1);
+    assert_eq!(
+        sorts("orders |> sort(qty) |> group(product) |> agg(n = count())"),
+        1
+    );
+    assert_eq!(
+        sorts("orders |> sort(qty) |> group(product) |> agg(n = count()) |> sort(n)"),
+        2
+    );
+    assert_eq!(
+        sorts("orders |> sort(qty) |> take(1) |> agg(n = count())"),
+        1
+    );
+    assert_eq!(
+        sorts("orders |> join(products |> sort(name), on = product)"),
+        1
+    );
+}
+
+/// A function whose variables each read the one before in several places. Written out in all
+/// of them, the last would be made of more parts than fit in memory.
+fn long_chain(steps: usize, step: impl Fn(usize) -> String) -> String {
+    let steps: Vec<String> = (1..=steps)
+        .map(|n| format!("let s{n} = {}", step(n)))
+        .collect();
+    steps.join("\n")
+}
+
+#[test]
+fn a_variable_of_a_function_is_computed_once_for_each_row() {
+    let rules = long_chain(60, |n| {
+        let before = n - 1;
+        format!("if starts_with(s{before}, \"{n}\") {{ s{before} + \"!\" }} else {{ s{before} }}")
+    });
+    let program = format!(
+        r#"
+        fn tidy(name: string) -> string {{
+            let s0 = trim(name)
+            {rules}
+            s60
+        }}
+        let names = ["7 a", " 12", "x"]
+        let t: table<{{ name: string }}> = from_rows(map(names, fn(name) {{ {{ name: name }} }}))
+        let of_columns = map(to_rows(t |> select(tidy = tidy(name))), fn(row) {{ row.tidy }})
+        [of_columns, map(names, tidy)]
+        "#
+    );
+    let tidied = r#"["7 a!", "12!!", "x"]"#;
+    assert_eq!(eval(&program), format!("[{tidied}, {tidied}]"));
+
+    let plan =
+        optimized("orders |> select(size = match qty * 2 { 2 => \"a\", 4 => \"b\", _ => \"c\" })");
+    assert_eq!(plan[0].matches("qty * 2").count(), 1, "{plan:#?}");
+    assert_eq!(plan[0].matches("let value =").count(), 1, "{plan:#?}");
+    // What is read once, or is there already, needs no variable.
+    let plan =
+        optimized("orders |> select(size = match qty { 2 => \"a\", 4 => \"b\", _ => \"c\" })");
+    assert!(!plan[0].contains("let"), "{plan:#?}");
+}
+
+#[test]
+fn a_variable_that_can_stop_the_program_is_computed_where_it_is_read() {
+    let table = "let t: table<{ n: int }> = from_rows([{ n: 0 }, { n: 1 }, { n: 3 }])";
+    let rows = |function: &str| {
+        eval(&format!(
+            "{function}\n{table}\nto_rows(t |> select(f = f(n)))"
+        ))
+    };
+    // No row asks for the rest of a division by zero.
+    assert_eq!(
+        rows("fn f(n: int) -> int { let r = 10 % n\n if n != 0 { r + r } else { -1 } }"),
+        "[{f: -1}, {f: 0}, {f: 2}]"
+    );
+    assert_eq!(
+        rows(
+            "fn f(n: int) -> int { let r = 10 % n\n \
+             if n == 1 { r + 1 } else if n > 1 { r + r } else { -1 } }"
+        ),
+        "[{f: -1}, {f: 1}, {f: 2}]"
+    );
+    let error = fails(&format!(
+        "fn f(n: int) -> int {{ let r = 10 % n\n if r > 5 {{ r + r }} else {{ -1 }} }}\n\
+         {table}\nto_rows(t |> select(f = f(n)))"
+    ));
+    assert!(error.contains("division by zero"), "{error}");
+}
+
+#[test]
+fn a_function_that_grows_out_of_hand_is_refused() {
+    // Each step may stop the program, and is asked for in two branches that not every row
+    // takes, so that each of the two has its own copy of the steps before.
+    let rules = long_chain(40, |n| {
+        let before = n - 1;
+        format!("if n == {n} {{ s{before} }} else if n == 50 {{ s{before} + 1 }} else {{ 0 }}")
+    });
+    let error = fails(&format!(
+        "fn f(n: int) -> int {{\nlet s0 = 10 % n\n{rules}\ns40\n}}\n\
+         let t: table<{{ n: int }}> = from_rows([{{ n: 1 }}])\nto_rows(t |> select(f = f(n)))"
+    ));
+    assert!(error.contains("`f` is too long for a query"), "{error}");
 }

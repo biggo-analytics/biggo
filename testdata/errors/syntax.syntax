@@ -52,7 +52,7 @@ error: `in` is a word of the language; a column, a field or a variable of that n
 10 | let in = 5
    |     ^^
 
-error: expected end of line, found `not`; write `not`, in small letters
+error: expected end of line, found `not`
   --> errors/syntax.bgo:11:13
    |
 11 | let odd = 1 not 2

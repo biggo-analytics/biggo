@@ -16,6 +16,7 @@ pub use biggo_syntax::{Name, Quoted, scalar, shown_path, visible};
 pub use csv::{CsvOptions, ReadOptions};
 pub use expr::{
     AggCall, AggFn, Expr, ExprKind, Extra, Origin, ScalarFn, SortKey, WindowCall, WindowFn,
+    variable, variable_name,
 };
 pub use optimize::{Fold, optimize};
 pub use plan::{Format, Join, JoinColumn, JoinKind, Memory, Plan, Scan, TableOp, schema_of};

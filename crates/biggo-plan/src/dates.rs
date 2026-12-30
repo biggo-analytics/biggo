@@ -264,6 +264,8 @@ pub struct Pattern {
     items: Vec<Item<'static>>,
     era: Era,
     text: String,
+    /// Whether it writes the same for all the moments of a day.
+    whole_days: bool,
 }
 
 impl Pattern {
@@ -273,18 +275,24 @@ impl Pattern {
         let items = StrftimeItems::new(text)
             .parse_to_owned()
             .map_err(|_| wrong())?;
-        let pattern = Pattern {
+        let mut pattern = Pattern {
             items,
             era,
             text: text.to_string(),
+            whole_days: false,
         };
         // A part that a datetime cannot supply, such as a time zone, shows when one is
         // written, so one is written now.
         let sample = NaiveDate::from_ymd_opt(2000, 1, 1)
             .expect("a real date")
             .and_time(NaiveTime::MIN);
+        // Whatever part of a time of day a pattern shows is another one at this moment.
+        let later = sample + chrono::Duration::microseconds(47_655_678_901);
         match pattern.write(sample) {
-            Some(_) => Ok(pattern),
+            Some(written) => {
+                pattern.whole_days = pattern.write(later) == Some(written);
+                Ok(pattern)
+            }
             None => Err(format!(
                 "`{text}` asks for a part that a date does not have, such as a time zone"
             )),
@@ -293,6 +301,11 @@ impl Pattern {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether the pattern shows no part of the time of day.
+    pub fn is_of_whole_days(&self) -> bool {
+        self.whole_days
     }
 
     fn write(&self, moment: NaiveDateTime) -> Option<String> {
@@ -393,6 +406,27 @@ mod tests {
 
     fn at(text: &str) -> i64 {
         biggo_syntax::scalar::parse_datetime(text).unwrap()
+    }
+
+    #[test]
+    fn patterns_know_whether_they_show_the_time() {
+        let whole_days = |text: &str| Pattern::new(text, Era::Common).unwrap().is_of_whole_days();
+        for days in ["%d/%m/%Y", "%Y-%m", "%A %-d %B", "%j", "week %V", ""] {
+            assert!(whole_days(days), "{days}");
+        }
+        for times in [
+            "%H",
+            "%I",
+            "%p",
+            "%M",
+            "%S",
+            "%.3f",
+            "%s",
+            "%T",
+            "%Y-%m-%dT%H:%M",
+        ] {
+            assert!(!whole_days(times), "{times}");
+        }
     }
 
     #[test]

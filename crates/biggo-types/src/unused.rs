@@ -34,6 +34,7 @@ pub(crate) fn lost(expr: &Expr) -> Option<&Expr> {
         ExprKind::Unit | ExprKind::Error | ExprKind::Call(..) => None,
         ExprKind::Builtin(builtin, _) if builtin.acts() => None,
         ExprKind::Block(_, value) => lost(value.as_deref()?),
+        ExprKind::With(_, _, body) => lost(body),
         // The value of an `if` without `else` is always lost, which `if_expr` looks at.
         ExprKind::If(_, _, None) => None,
         ExprKind::If(_, then, Some(otherwise)) => lost(then).or_else(|| lost(otherwise)),

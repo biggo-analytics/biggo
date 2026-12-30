@@ -2,6 +2,7 @@
 //! operators of the plan.
 
 mod aggregate;
+mod compare;
 mod connect;
 mod convert;
 mod csv;
@@ -12,23 +13,28 @@ mod excel;
 mod expr;
 mod fields;
 mod guard;
+mod histogram;
 pub mod infer;
 mod join;
 mod json;
+mod keys;
 mod mapped;
 mod math;
 mod ops;
 mod print;
 mod report;
+mod row_groups;
 mod rows;
 mod scan;
 mod stop;
 mod text;
 mod window;
 
+pub use compare::{Difference, difference};
 pub use database::write_server;
 pub use draft::{Target, remove_unfinished, write_file};
 pub use excel::write_excel;
+pub use histogram::histogram;
 pub use print::format_table;
 pub use report::{to_html, to_markdown, write_html, write_markdown};
 pub use stop::{go_on, stop, stopped};
@@ -41,13 +47,12 @@ use std::sync::Arc;
 
 use arrow::array::{AsArray, Float64Array, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{
-    DataType as ArrowType, DurationMicrosecondType, Field as ArrowField, Float64Type,
-    Schema as ArrowSchema,
+    DataType as ArrowType, DurationMicrosecondType, Field as ArrowField, Schema as ArrowSchema,
 };
 use arrow::error::ArrowError;
 use biggo_plan::{
     AggCall, AggFn, ColType, CsvOptions, DataType, Expr, ExprKind, Field, Memory, Origin, Plan,
-    Scalar, ScalarFn, Schema, describe_schema, histogram_schema,
+    Scalar, ScalarFn, Schema, describe_schema,
 };
 use encoding_rs::{EncoderResult, Encoding};
 use parquet::arrow::ArrowWriter;
@@ -158,9 +163,15 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
             let batches = memory.data.downcast_ref::<Vec<RecordBatch>>();
             let batches =
                 batches.ok_or_else(|| Error::new("internal error: foreign table data"))?;
-            Box::new(batches.clone().into_iter().map(Ok))
+            Box::new(batches.clone().into_iter().flat_map(ops::slices))
         }
-        Plan::Filter { input, predicate } => ops::filter(execute(input)?, predicate.clone()),
+        Plan::Filter { input, predicate } => {
+            let rows = match &**input {
+                Plan::Window { .. } => run_window(input, Some(predicate))?,
+                _ => execute(input)?,
+            };
+            ops::filter(rows, predicate.clone())
+        }
         Plan::Project {
             input,
             columns,
@@ -182,16 +193,7 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
             schema,
         } => aggregate::aggregate(execute(input)?, keys, aggs, schema)?,
         Plan::Join(join) => join::join(execute(&join.left)?, execute(&join.right)?, join)?,
-        Plan::Window {
-            input,
-            partition,
-            order,
-            funcs,
-            schema,
-        } => {
-            let rows = execute(input)?;
-            window::window(rows, partition, order, funcs, &input.schema(), schema)?
-        }
+        Plan::Window { .. } => run_window(plan, None)?,
         // Each input is run when the rows of those before it are used up, so that only one
         // of them is in memory at a time.
         Plan::Union { inputs } => {
@@ -212,6 +214,30 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
             separator,
         } => ops::explode(execute(input)?, column.clone(), separator.clone()),
     })
+}
+
+/// Runs a window operation, of whose rows only those that pass `condition` are wanted.
+fn run_window(plan: &Plan, condition: Option<&Expr>) -> Result<BatchIter> {
+    let Plan::Window {
+        input,
+        partition,
+        order,
+        funcs,
+        schema,
+    } = plan
+    else {
+        return Err(Error::new("internal error: not a window"));
+    };
+    let over = window::Over {
+        partition: partition.clone(),
+        order: order.clone(),
+    };
+    let input_schema = input.schema();
+    let mut rows = execute(input)?;
+    if let Some(condition) = condition {
+        rows = window::first_of_each(rows, &over, funcs, condition, &input_schema)?;
+    }
+    window::window(rows, &over, funcs, &input_schema, schema)
 }
 
 /// Rewrites `plan` into a cheaper equivalent.
@@ -580,59 +606,6 @@ pub fn describe(plan: &Arc<Plan>) -> Result<Plan> {
         rows.push(row);
     }
     from_rows(&Arc::new(describe_schema()), &rows)
-}
-
-/// Counts the values of a numeric column in `bins` ranges of equal width between its
-/// smallest and largest value. Nulls are left out.
-pub fn histogram(plan: &Arc<Plan>, column: &str, bins: usize) -> Result<Plan> {
-    let schema = plan.schema();
-    let field = schema.field(column);
-    let field = field.ok_or_else(|| Error::new(format!("internal error: no column `{column}`")))?;
-    let value = float_of(Expr::column(field.name.clone(), field.ty));
-    let float = ColType::nullable(DataType::Float);
-    let range = aggregate_all(
-        plan,
-        vec![
-            ("min".into(), agg(AggFn::Min, Some(value.clone()), float)),
-            ("max".into(), agg(AggFn::Max, Some(value.clone()), float)),
-        ],
-    )?;
-    let output = Arc::new(histogram_schema());
-    let (Scalar::Float(min), Scalar::Float(max)) = (&range[0], &range[1]) else {
-        return from_rows(&output, &[]);
-    };
-    let (min, max) = (*min, *max);
-    // When every value is the same there is nothing to divide: one bin holds them all.
-    let bins = if min == max { 1 } else { bins.max(1) };
-    let width = (max - min) / bins as f64;
-
-    let values = Arc::new(Plan::Project {
-        input: plan.clone(),
-        columns: vec![("value".into(), value.clone())],
-        schema: Arc::new(Schema::new(vec![Field::new("value", value.ty)])),
-    });
-    let mut counts = vec![0i64; bins];
-    for batch in execute(&optimize(&values))? {
-        let batch = batch?;
-        let floats = batch.column(0).as_primitive::<Float64Type>();
-        for value in floats.iter().flatten() {
-            // The largest value belongs to the last bin, not to one past it.
-            let bin = match width > 0.0 {
-                true => ((value - min) / width) as usize,
-                false => 0,
-            };
-            counts[bin.min(bins - 1)] += 1;
-        }
-    }
-    let rows = counts.into_iter().enumerate().map(|(bin, count)| {
-        let start = min + width * bin as f64;
-        let end = match bin + 1 == bins {
-            true => max,
-            false => min + width * (bin + 1) as f64,
-        };
-        vec![Scalar::Float(start), Scalar::Float(end), Scalar::Int(count)]
-    });
-    from_rows(&output, &rows.collect::<Vec<_>>())
 }
 
 /// A batch of one row and no columns, to evaluate expressions that read no column.

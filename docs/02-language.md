@@ -107,7 +107,7 @@ true false null
 | `decimal` | `19.99d`, `5d` | Exact decimal with 6 decimal places. Ends with `d` |
 | `string` | `"text"`, `r"\d+"` | UTF-8. Supported escapes: `\n` `\t` `\r` `\0` `\\` `\"` `` \` ``, and `\u{e3f}` for the character with that number in Unicode, here `฿`. In a raw string, written with `r` in front, a backslash is only a backslash, and the string ends at the first `"` |
 | `bool` | `true`, `false` | |
-| `date` | `@2026-01-31` | A calendar date. It must be a date that exists |
+| `date` | `@2026-01-31` | A calendar date. It must be a date that exists. The `@` tells it from a subtraction |
 | `datetime` | `@2026-01-31T18:30:00` | Seconds are optional. Up to 6 digits of fractional seconds. No time zone |
 | null | `null` | "No value". Allowed only with a type that ends in `?` |
 

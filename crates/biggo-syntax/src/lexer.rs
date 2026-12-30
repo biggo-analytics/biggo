@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::diag::Diagnostic;
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -169,6 +171,15 @@ impl Lexer<'_> {
             'r' if self.byte(1) == Some(b'"') => self.raw_string(),
             '`' => self.quoted_name(),
             '@' => self.date(),
+            '0'..='9' if self.at_bare_date() => {
+                self.date();
+                let text = &self.src[start..self.pos];
+                let message = format!(
+                    "a date has an `@` in front, as in `@{text}`; to subtract, write spaces around `-`"
+                );
+                self.error(start, message);
+                Error
+            }
             '0'..='9' => self.number(),
             _ if c == '_' || unicode_ident::is_xid_start(c) => self.word(),
             '\'' | '\u{2018}' | '\u{201c}' => self.other_quotes(c),
@@ -350,6 +361,19 @@ impl Lexer<'_> {
     }
 
     /// Takes everything that could belong to a date literal; the parser validates it.
+    /// Whether `2026-01-31` comes next, which would be a subtraction: the year 1994.
+    fn at_bare_date(&self) -> bool {
+        let next = &self.src.as_bytes()[self.pos..];
+        let digits = |range: Range<usize>| {
+            let digits = next.get(range);
+            digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+        };
+        let dash = |place: usize| next.get(place) == Some(&b'-');
+        let fits = digits(0..4) && dash(4) && digits(5..7) && dash(7) && digits(8..10);
+        let ends = |b: &u8| !b.is_ascii_digit() && !matches!(b, b'_' | b'.');
+        fits && next.get(10).is_none_or(ends)
+    }
+
     fn date(&mut self) -> TokenKind {
         self.pos += 1;
         let mut in_time = false;
@@ -429,6 +453,15 @@ mod tests {
         );
         assert_eq!(errors("1e3d"), ["invalid number literal"]);
         assert_eq!(errors("5days"), ["invalid number literal"]);
+        for date in ["2026-01-31", "2026-01-31T18:30:00.5"] {
+            let message = format!(
+                "a date has an `@` in front, as in `@{date}`; to subtract, write spaces around `-`"
+            );
+            assert_eq!(errors(date), [&*message]);
+            assert_eq!(errors(&format!("f({date})")), [message]);
+        }
+        assert_eq!(kinds("2026-1-31"), [Int, Minus, Int, Minus, Int, Eof]);
+        assert_eq!(kinds("2026-01-311"), [Int, Minus, Int, Minus, Int, Eof]);
     }
 
     #[test]

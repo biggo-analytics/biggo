@@ -11,13 +11,13 @@ use arrow::compute::kernels::concat_elements::concat_elements_utf8;
 use arrow::compute::kernels::{boolean, cmp, comparison, numeric, temporal, zip};
 use arrow::compute::{CastOptions, cast_with_options, filter_record_batch, take};
 use arrow::datatypes::{
-    DataType as ArrowType, Decimal128Type, DurationMicrosecondType, Float64Type, Int64Type,
-    TimestampMicrosecondType,
+    DataType as ArrowType, Decimal128Type, DurationMicrosecondType, Field as ArrowField,
+    Float64Type, Int64Type, Schema as ArrowSchema, TimestampMicrosecondType,
 };
 use arrow::error::ArrowError;
 use biggo_plan::read::Unread;
 use biggo_plan::{
-    BinaryOp, DataType, Expr, ExprKind, Name, Quoted, Scalar, ScalarFn, Zone, scalar,
+    BinaryOp, DataType, Expr, ExprKind, Name, Quoted, Scalar, ScalarFn, Zone, scalar, variable_name,
 };
 
 use crate::convert::{arrow_type, decimals, scalar_array, scalar_at};
@@ -116,9 +116,11 @@ fn shown_columns(expr: &Expr) -> Vec<Arc<str>> {
     fn read_by(expr: &Expr) -> Vec<Arc<str>> {
         let mut names: Vec<Arc<str>> = Vec::new();
         expr.for_each_column(&mut |name| {
-            // One that holds the aggregate of a larger expression has no name in the program.
+            // One that holds the aggregate of a larger expression has no name in the program,
+            // nor have some variables.
             let number = name.strip_prefix('_');
-            let own = number.is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit()));
+            let own = number.is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit()))
+                || variable_name(name) == Some("");
             if !own && !names.contains(name) {
                 names.push(name.clone());
             }
@@ -152,6 +154,7 @@ fn shown_row(names: &[Arc<str>], row: &RecordBatch) -> Option<String> {
             }
             value => value.to_string(),
         };
+        let name = variable_name(name).unwrap_or(name);
         values.push(format!("{} = {value}", Name(name)));
     }
     Some(format!("in the row with {}", values.join(", ")))
@@ -204,7 +207,34 @@ fn evaluate(expr: &Expr, batch: &RecordBatch) -> Result<Col> {
             }
             call(*func, values, expr.ty.dtype, batch.num_rows())
         }
+        ExprKind::Let(name, value, body) => {
+            let value = eval(value, batch)?.into_array(batch.num_rows())?;
+            eval(body, &with_variable(batch, name, value)?)
+        }
     }
+}
+
+/// The rows of `batch` with a column more, which holds the values of a variable.
+fn with_variable(batch: &RecordBatch, name: &str, values: ArrayRef) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let mut fields = schema.fields().to_vec();
+    let mut columns = batch.columns().to_vec();
+    let field = Arc::new(ArrowField::new(name, values.data_type().clone(), true));
+    // Within the value of a variable that has the same name, the inner one counts.
+    match schema.index_of(name) {
+        Ok(index) => {
+            fields[index] = field;
+            columns[index] = values;
+        }
+        Err(_) => {
+            fields.push(field);
+            columns.push(values);
+        }
+    }
+    Ok(RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(fields)),
+        columns,
+    )?)
 }
 
 /// Evaluates `expr` to one value per row.
@@ -430,32 +460,55 @@ fn decimal_overflow() -> ArrowError {
 
 /// Multiplies or divides decimals, rounding the result to the digits a decimal holds.
 fn decimal_binary(op: BinaryOp, left: &Col, right: &Col, rows: usize) -> Result<Col> {
-    let rows = if left.is_scalar() && right.is_scalar() {
-        1
-    } else {
-        rows
-    };
-    let (l, r) = (
-        left.clone().into_array(rows)?,
-        right.clone().into_array(rows)?,
-    );
-    let (l, r) = (
-        l.as_primitive::<Decimal128Type>(),
-        r.as_primitive::<Decimal128Type>(),
-    );
-    let result: Decimal128Array = arrow::compute::try_binary(l, r, |a, b| match op {
+    let compute = |a: i128, b: i128| match op {
         BinaryOp::Mul => scalar::decimal_mul(a, b).ok_or_else(decimal_overflow),
         _ if b == 0 => Err(ArrowError::DivideByZero),
         BinaryOp::Div => scalar::decimal_div(a, b).ok_or_else(decimal_overflow),
         _ => Ok(a % b),
-    })?;
+    };
+    let (l, r) = (
+        left.values().as_primitive::<Decimal128Type>(),
+        right.values().as_primitive::<Decimal128Type>(),
+    );
+    let single = |value: &Col, numbers: &Decimal128Array| {
+        (value.is_scalar() && numbers.is_valid(0)).then(|| numbers.value(0))
+    };
+    let result: Decimal128Array = match (single(left, l), single(right, r)) {
+        (_, Some(b)) => l.try_unary(|a| compute(a, b))?,
+        (Some(a), _) => r.try_unary(|b| compute(a, b))?,
+        _ => {
+            let rows = if left.is_scalar() && right.is_scalar() {
+                1
+            } else {
+                rows
+            };
+            let (l, r) = (
+                left.clone().into_array(rows)?,
+                right.clone().into_array(rows)?,
+            );
+            let (l, r) = (
+                l.as_primitive::<Decimal128Type>(),
+                r.as_primitive::<Decimal128Type>(),
+            );
+            arrow::compute::try_binary(l, r, compute)?
+        }
+    };
     Ok(result_of(left, right, decimals(result)?))
 }
 
 /// Evaluates `expr` only for the rows where `needed` is true; the other rows get null. This
 /// is how an operand that can fail is kept away from rows that must not evaluate it.
 fn eval_where(expr: &Expr, batch: &RecordBatch, needed: &BooleanArray) -> Result<ArrayRef> {
-    let subset = filter_record_batch(batch, needed)?;
+    // The columns that the expression does not read need not be filtered. One is left to tell
+    // the number of rows.
+    let mut read = Vec::new();
+    expr.for_each_column(&mut |name| read.extend(batch.schema().index_of(name).ok()));
+    read.sort_unstable();
+    read.dedup();
+    if read.is_empty() && batch.num_columns() > 0 {
+        read.push(0);
+    }
+    let subset = filter_record_batch(&batch.project(&read)?, needed)?;
     let values = eval_array(expr, &subset)?;
     // Row i of the batch is row `position` of the subset if it is needed at all.
     let mut position = 0u32;

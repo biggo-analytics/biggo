@@ -650,6 +650,8 @@ need, up to 60 letters.
   and an `int` beyond 9,007,199,254,740,992 as text, so that no digit of it changes.
 - A sheet is read on one core. For a table of millions of rows, a CSV or a Parquet file is read many
   times faster.
+- While a workbook is written, its rows wait in a temporary file, in the folder that the system has
+  for such files, so that a long table does not have to fit in memory.
 
 ## SQLite
 

@@ -42,6 +42,7 @@ print(where(type == "a", in > 5))
 type Stock = { item: string, in: int, out: int, type: string }
 let z = { type: "a", id: 1 }
 let zz = { a = 1 }
+print(sales |> where(day >= 2026-01-31))
 import lib.bgo
 # a comment of another language, with a quote's end
 let type = 5

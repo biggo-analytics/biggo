@@ -166,7 +166,8 @@ print(revenue(3, 2.5), size(3))
 
 Such a call costs nothing at run time. The engine does not call the function once per row:
 before the query runs, the call is replaced by the body of the function, with the columns in
-place of its parameters, and the result is computed a whole column at a time. `biggo explain`
+place of its parameters, and the result is computed a whole column at a time. A variable of the
+function is worked out once for each row, in however many places the body reads it. `biggo explain`
 shows the query with the body written out. The same function still works on single values,
 as in the last line.
 
@@ -896,7 +897,8 @@ print(histogram(sales, qty, bins = 4))
   and for numeric columns the mean, standard deviation, minimum, median, and maximum
 - `histogram(t, column)` divides the range between the minimum and the maximum into 10 bins of equal
   width (`bins = n` changes the number), then counts the values in each bin. The maximum falls in
-  the last bin. null is not counted.
+  the last bin. null is not counted. "Not a number" and infinity have no place in any bin: they stop
+  the program, and `where(is_finite(x))` leaves them out before.
 - Both return an ordinary table, which you can pass on to `where` or `sort`, or write to a file
 
 ## Tables and lists of records

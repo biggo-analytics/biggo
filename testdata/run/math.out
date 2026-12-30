@@ -54,7 +54,8 @@ plan:
 optimized plan:
   Project: code
     Filter: code in ["TH", "JP", "VN"] and not x in [0]
-      Table: 3 rows
+      Project: code, x
+        Table: 3 rows
 
 error: cannot convert 'maybe' to a bool
   --> run/math.bgo:68:7

@@ -10,7 +10,7 @@ type Sale = {
 
 read_csv<Sale>("data/sales.csv")
   |> group(year = year(date), month = month(date))
-  |> pivot(region, ["north", "south", "east", "west"], sum(qty))
+  |> pivot(region, ["north", "south", "east", "west"], sum(qty), others = null)
   |> sort(year, month)
   |> take(5)
   |> print()

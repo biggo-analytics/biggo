@@ -1,6 +1,8 @@
 //! Scalar functions on dates, datetimes and durations, computed a row at a time with the
 //! calendar functions that the virtual machine also uses.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -197,10 +199,21 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
             let when = Moments::new(first);
             let pattern = pattern(args)?;
             let mut texts = StringBuilder::new();
+            // To write a date takes far longer than to look it up, and a column has few
+            // different days.
+            let mut known: HashMap<i64, String> = HashMap::new();
             for row in 0..rows {
                 match (when.micros(row), &pattern) {
                     (Some(micros), Some(pattern)) => {
-                        texts.append_value(pattern.format(micros).ok_or_else(out_of_range)?);
+                        let write = || pattern.format(micros).ok_or_else(out_of_range);
+                        if !pattern.is_of_whole_days() {
+                            texts.append_value(write()?);
+                            continue;
+                        }
+                        match known.entry(micros.div_euclid(dates::DAY)) {
+                            Entry::Occupied(known) => texts.append_value(known.get()),
+                            Entry::Vacant(place) => texts.append_value(place.insert(write()?)),
+                        }
                     }
                     _ => texts.append_null(),
                 }

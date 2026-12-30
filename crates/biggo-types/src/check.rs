@@ -7,7 +7,9 @@ use biggo_syntax::ast::{
 };
 use biggo_syntax::{Diagnostic, Interner, Span, Symbol};
 
-use crate::hir::{Arg, Callee, Conversion, Expr, ExprKind, Function, Program, Stmt, TableExpr};
+use crate::hir::{
+    Arg, Callee, Conversion, Expr, ExprKind, Function, Held, Program, Stmt, TableExpr,
+};
 use crate::names::instead;
 use crate::ty::{FnType, Param, Type};
 use crate::unused::{Unused, lost};
@@ -25,6 +27,8 @@ pub struct Checker {
     functions: Vec<Signature>,
     aliases: Vec<(Symbol, Type)>,
     globals: u32,
+    /// How many variables queries have been given so far.
+    row_variables: u32,
 }
 
 /// How much a session held at some moment.
@@ -52,6 +56,8 @@ struct Signature {
     /// The body of a function declared with `fn` at the top of a file, once it has been
     /// checked: what a call of the function on columns is replaced by.
     body: Option<Arc<Expr>>,
+    /// What the variables of that body are called.
+    variables: Vec<(u32, Symbol)>,
     /// For each parameter, the value it has in a call that does not give it one.
     defaults: Vec<Option<Expr>>,
 }
@@ -215,6 +221,8 @@ pub(crate) struct Frame {
     /// The variables of each enclosing block, innermost last.
     pub(crate) scopes: Vec<Vec<(Symbol, u32, Type)>>,
     locals: u32,
+    /// What the variables are called, those of blocks that have ended too.
+    names: Vec<(u32, Symbol)>,
     /// Variables of enclosing functions that the body uses, each with the expression that
     /// reads it where this function is created.
     captures: Vec<(Symbol, Expr)>,
@@ -411,7 +419,7 @@ pub(crate) fn unify(a: &Type, b: &Type) -> Option<Type> {
 fn retype(expr: &mut Expr, ty: &Type) {
     expr.ty = ty.clone();
     match &mut expr.kind {
-        ExprKind::Block(_, Some(value)) => retype(value, ty),
+        ExprKind::Block(_, Some(value)) | ExprKind::With(_, _, value) => retype(value, ty),
         ExprKind::If(_, then, Some(otherwise)) => {
             retype(then, ty);
             retype(otherwise, ty);
@@ -564,6 +572,9 @@ fn coerce_parts(expr: Expr, to: &Type) -> Result<Expr, Expr> {
         (ExprKind::Block(stmts, Some(value)), _) => {
             ExprKind::Block(stmts, Some(Box::new(part(*value, to))))
         }
+        (ExprKind::With(variable, value, body), _) => {
+            ExprKind::With(variable, value, Box::new(part(*body, to)))
+        }
         (ExprKind::If(cond, then, Some(otherwise)), _) => {
             let then = Box::new(part(*then, to));
             ExprKind::If(cond, then, Some(Box::new(part(*otherwise, to))))
@@ -602,6 +613,20 @@ impl<'a> Cx<'a> {
     pub(crate) fn function_signature(&self, id: u32) -> (Arc<str>, Option<Arc<Expr>>) {
         let signature = &self.checker.functions[id as usize];
         (signature.name.clone(), signature.body.clone())
+    }
+
+    /// What the program calls a variable of a declared function.
+    pub(crate) fn local_name(&self, function: u32, local: u32) -> Option<Arc<str>> {
+        let variables = &self.checker.functions[function as usize].variables;
+        let (_, name) = variables.iter().find(|(number, _)| *number == local)?;
+        Some(self.text(*name))
+    }
+
+    /// The name under which a new variable, whose value differs from row to row, is read in a
+    /// query. The program calls it `name`, if it does call it something.
+    pub(crate) fn row_variable(&mut self, name: Option<&str>) -> Arc<str> {
+        self.checker.row_variables += 1;
+        biggo_plan::variable(self.checker.row_variables, name)
     }
 
     /// Whether `span` is the place whose names are asked for.
@@ -756,6 +781,7 @@ impl<'a> Cx<'a> {
         let frame = self.frame();
         let local = frame.locals;
         frame.locals += 1;
+        frame.names.push((local, name));
         let scope = frame
             .scopes
             .last_mut()
@@ -766,30 +792,24 @@ impl<'a> Cx<'a> {
 
     /// For a value that is read more than once: an expression that reads it, and the variable
     /// that it is computed into, once, which goes to `Expr::holding`. There is no variable
-    /// when reading the value again costs nothing, or when it reads a column, which a variable
-    /// cannot hold.
-    pub(crate) fn held(&mut self, value: Expr) -> (Option<(u32, Expr)>, Expr) {
-        let cheap = matches!(
-            value.kind,
-            ExprKind::Local(_)
-                | ExprKind::Capture(_)
-                | ExprKind::Global(..)
-                | ExprKind::Column(_)
-                | ExprKind::Bool(_)
-                | ExprKind::Int(_)
-                | ExprKind::Float(_)
-                | ExprKind::Str(_)
-                | ExprKind::Date(_)
-                | ExprKind::DateTime(_)
-                | ExprKind::Decimal(_)
-                | ExprKind::Null
-        );
-        if cheap || value.find_column_use().is_some() {
+    /// when reading the value again costs nothing.
+    pub(crate) fn held(&mut self, value: Expr) -> (Option<Held>, Expr) {
+        if value.is_ready() {
             return (None, value);
         }
-        let local = self.fresh_local();
-        let read = Expr::new(ExprKind::Local(local), value.ty.clone(), value.span);
-        (Some((local, value)), read)
+        let (ty, span) = (value.ty.clone(), value.span);
+        let (held, read) = match value.find_column_use().is_some() {
+            true => {
+                let variable = self.row_variable(None);
+                let read = ExprKind::Column(variable.clone());
+                (Held::Column(variable, value), read)
+            }
+            false => {
+                let local = self.fresh_local();
+                (Held::Value(local, value), ExprKind::Local(local))
+            }
+        };
+        (Some(held), Expr::new(read, ty, span))
     }
 
     /// A variable of the function being checked that no name refers to.
@@ -1017,6 +1037,7 @@ impl<'a> Cx<'a> {
             ret: ret.map(|ret| self.resolve_type(ret)),
             lambda: false,
             body: None,
+            variables: Vec::new(),
             defaults: Vec::new(),
         };
         for param in params {
@@ -1122,6 +1143,7 @@ impl<'a> Cx<'a> {
         self.frames.push(Frame {
             scopes: vec![locals.collect()],
             locals: params.len() as u32,
+            names: (0..).zip(params.iter().copied()).collect(),
             captures: Vec::new(),
             this: this.map(|this| (this, id)),
         });
@@ -1156,7 +1178,9 @@ impl<'a> Cx<'a> {
             None => self.checker.functions[id as usize].ret = Some(body.ty.clone()),
         }
         if !lambda && this.is_none() {
-            self.checker.functions[id as usize].body = Some(Arc::new(body.clone()));
+            let signature = &mut self.checker.functions[id as usize];
+            signature.body = Some(Arc::new(body.clone()));
+            signature.variables = frame.names;
         }
         let function = Function {
             name,
@@ -1234,6 +1258,7 @@ impl<'a> Cx<'a> {
             ret,
             lambda: true,
             body: None,
+            variables: Vec::new(),
             defaults: Vec::new(),
         });
         let id = self.checker.functions.len() as u32 - 1;

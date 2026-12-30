@@ -36,7 +36,7 @@ plan:
         Table: 3 rows
 optimized plan:
   Aggregate: total = sum(qty)
-    Project: qty
-      Filter: qty > 3
+    Filter: qty > 3
+      Project: qty
         Table: 3 rows
 

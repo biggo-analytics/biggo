@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -57,6 +58,34 @@ pub enum ExprKind {
     /// Converts its operand to this expression's type.
     Cast(Box<Expr>),
     Call(ScalarFn, Vec<Expr>),
+    /// The last expression, in which a variable stands for the first one, whose value is
+    /// worked out once for each row. The variable is read as a column, under its name, which
+    /// `variable` has made.
+    Let(Arc<str>, Box<Expr>, Box<Expr>),
+}
+
+/// The name under which a variable that the program calls `name`, or that has no name in it,
+/// is read. No column has a name like it, and `number` tells it from every other variable.
+pub fn variable(number: u32, name: Option<&str>) -> Arc<str> {
+    format!("\0{number}\0{}", name.unwrap_or_default()).into()
+}
+
+/// What the program calls the variable that is read as the column `name`, if it is one: an
+/// empty text if it has no name.
+pub fn variable_name(name: &str) -> Option<&str> {
+    let (_, name) = name.strip_prefix('\0')?.split_once('\0')?;
+    Some(name)
+}
+
+/// How many parts an expression may grow to when copies of a value are put into it.
+const MOST_PARTS: usize = 10_000;
+
+/// Which part of an expression reads a variable: how often, and whether it does so for every
+/// row that the part is worked out for.
+#[derive(Clone, Copy, Default)]
+struct Reads {
+    count: usize,
+    always: bool,
 }
 
 impl Expr {
@@ -96,6 +125,9 @@ impl Expr {
             }
             ExprKind::Cast(operand) => ExprKind::Cast(boxed(operand)),
             ExprKind::Call(func, args) => ExprKind::Call(*func, args.iter().map(f).collect()),
+            ExprKind::Let(name, value, body) => {
+                ExprKind::Let(name.clone(), boxed(value), boxed(body))
+            }
         };
         Expr {
             kind,
@@ -118,13 +150,26 @@ impl Expr {
                 f(otherwise);
             }
             ExprKind::Call(_, args) => args.iter().for_each(f),
+            ExprKind::Let(_, value, body) => {
+                f(value);
+                f(body);
+            }
         }
     }
 
-    /// Calls `f` with the name of every column the expression reads.
-    pub fn for_each_column(&self, f: &mut impl FnMut(&Arc<str>)) {
+    /// Calls `f` with the name of every column the expression reads. A variable that stands
+    /// for a value within the expression is not one of them.
+    pub fn for_each_column(&self, f: &mut dyn FnMut(&Arc<str>)) {
         match &self.kind {
             ExprKind::Column(name) => f(name),
+            ExprKind::Let(variable, value, body) => {
+                value.for_each_column(f);
+                body.for_each_column(&mut |name| {
+                    if name != variable {
+                        f(name);
+                    }
+                });
+            }
             _ => self.for_each_child(&mut |child| child.for_each_column(f)),
         }
     }
@@ -139,8 +184,42 @@ impl Expr {
     pub fn substitute(&self, replacement: &impl Fn(&str) -> Option<Expr>) -> Expr {
         match &self.kind {
             ExprKind::Column(name) => replacement(name).unwrap_or_else(|| self.clone()),
+            // The body has a variable of its own for this name.
+            ExprKind::Let(name, value, body) if replacement(name).is_some() => {
+                let value = Box::new(value.substitute(replacement));
+                Expr {
+                    kind: ExprKind::Let(name.clone(), value, body.clone()),
+                    ..*self
+                }
+            }
             _ => self.map_children(&mut |child| child.substitute(replacement)),
         }
+    }
+
+    /// How many expressions this one is made of, itself among them.
+    fn parts(&self) -> usize {
+        let mut parts = 1;
+        self.for_each_child(&mut |child| parts += child.parts());
+        parts
+    }
+
+    /// `body`, in which `variable` stands for `value`. The value is worked out once for the
+    /// parts of `body` that read it. But one that can stop the program must not be for a row
+    /// that does not ask for it, so that each of several branches may get its own copy. If
+    /// that makes the expression grow out of hand, the result is `None`.
+    pub fn with(variable: Arc<str>, value: Expr, body: Expr) -> Option<Expr> {
+        let mut place = Placing {
+            fails: value.can_fail(),
+            variable,
+            value,
+            reads: HashMap::new(),
+        };
+        if place.note(&body).count == 0 {
+            return Some(body);
+        }
+        let copies = place.copies(&body);
+        let grown = copies.saturating_mul(place.value.parts());
+        (copies == 1 || grown <= MOST_PARTS).then(|| place.put(&body))
     }
 
     /// Replaces every parameter with its value. The expression is written in the text that has
@@ -152,6 +231,14 @@ impl Expr {
         };
         bound.origin = self.origin.within(source);
         bound
+    }
+
+    /// Whether the expression calls a function, which costs more for each row than to compare
+    /// two numbers or to add them.
+    pub fn calls_a_function(&self) -> bool {
+        let mut calls = matches!(self.kind, ExprKind::Call(..));
+        self.for_each_child(&mut |child| calls |= child.calls_a_function());
+        calls
     }
 
     /// Whether evaluating the expression can stop the program with an error, as integer
@@ -189,6 +276,95 @@ impl Expr {
         let mut fails = fails_here;
         self.for_each_child(&mut |child| fails |= child.can_fail());
         fails
+    }
+}
+
+/// Puts the value of a variable into an expression: see `Expr::with`.
+struct Placing {
+    variable: Arc<str>,
+    value: Expr,
+    /// Whether the value can stop the program.
+    fails: bool,
+    /// What is known of each part of the expression, by its address.
+    reads: HashMap<*const Expr, Reads>,
+}
+
+impl Placing {
+    /// Finds out which parts of `expr` read the variable.
+    fn note(&mut self, expr: &Expr) -> Reads {
+        let mut parts = Vec::new();
+        expr.for_each_child(&mut |child| parts.push(self.note(child)));
+        let always = match (&expr.kind, &parts[..]) {
+            (ExprKind::Column(name), _) => *name == self.variable,
+            (ExprKind::If(..), [cond, then, otherwise]) => {
+                cond.always || (then.always && otherwise.always)
+            }
+            (
+                ExprKind::Binary(BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce, ..),
+                [left, _],
+            ) => left.always,
+            _ => parts.iter().any(|part| part.always),
+        };
+        let own = usize::from(matches!(expr.kind, ExprKind::Column(_)) && always);
+        let reads = Reads {
+            count: own + parts.iter().map(|part| part.count).sum::<usize>(),
+            always,
+        };
+        self.reads.insert(expr, reads);
+        reads
+    }
+
+    /// Whether the value is worked out for all of `expr`, which reads the variable, and not
+    /// for some of its operands on their own.
+    fn is_place(&self, expr: &Expr) -> bool {
+        let mut readers = 0;
+        expr.for_each_child(&mut |child| {
+            readers += usize::from(self.reads[&(child as *const Expr)].count > 0);
+        });
+        let always = self.reads[&(expr as *const Expr)].always;
+        readers == 0 || (readers > 1 && (always || !self.fails))
+    }
+
+    /// In how many places the value goes.
+    fn copies(&self, expr: &Expr) -> usize {
+        if self.reads[&(expr as *const Expr)].count == 0 {
+            return 0;
+        }
+        if self.is_place(expr) {
+            return 1;
+        }
+        let mut copies = 0;
+        expr.for_each_child(&mut |child| copies += self.copies(child));
+        copies
+    }
+
+    fn put(&self, expr: &Expr) -> Expr {
+        if self.reads[&(expr as *const Expr)].count == 0 {
+            return expr.clone();
+        }
+        if !self.is_place(expr) {
+            return expr.map_children(&mut |child| self.put(child));
+        }
+        let value = self.value.clone();
+        // A value that is there already need not be given a name.
+        let ready = matches!(
+            value.kind,
+            ExprKind::Column(_) | ExprKind::Literal(_) | ExprKind::Param(_)
+        );
+        match &expr.kind {
+            ExprKind::Column(_) => value,
+            _ if ready => {
+                let replacement = |name: &str| (*name == *self.variable).then(|| value.clone());
+                expr.substitute(&replacement)
+            }
+            _ => {
+                let body = Box::new(expr.clone());
+                Expr {
+                    kind: ExprKind::Let(self.variable.clone(), Box::new(value), body),
+                    ..*expr
+                }
+            }
+        }
     }
 }
 
@@ -561,6 +737,23 @@ pub struct AggCall {
 }
 
 impl AggCall {
+    /// Whether the result is the same, to the last bit, in whatever order the rows come. A sum
+    /// of floats is not, as every addition rounds.
+    pub fn ignores_order(&self) -> bool {
+        use crate::DataType::{Decimal, Duration, Int};
+        let exact = |types: &[crate::DataType]| {
+            let arg = self.arg.as_ref();
+            arg.is_some_and(|arg| types.contains(&arg.ty.dtype))
+        };
+        match self.func {
+            AggFn::Count | AggFn::CountDistinct | AggFn::Min | AggFn::Max => true,
+            AggFn::Median | AggFn::Quantile => true,
+            AggFn::Sum => exact(&[Int, Decimal, Duration]),
+            AggFn::Mean => exact(&[Int, Decimal]),
+            _ => false,
+        }
+    }
+
     /// As `Expr::bind`.
     pub fn bind(&self, params: &[Scalar], source: u32) -> Self {
         let bind = |arg: &Option<Expr>| arg.as_ref().map(|arg| arg.bind(params, source));
@@ -741,7 +934,7 @@ impl Expr {
                 let own = precedence(*op);
                 own < parent || (own == parent && right != (*op == BinaryOp::Coalesce))
             }
-            ExprKind::If(..) => true,
+            ExprKind::If(..) | ExprKind::Let(..) => true,
             _ => false,
         };
         if needs_parens {
@@ -756,7 +949,7 @@ impl Expr {
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            ExprKind::Column(name) => write!(f, "{}", Name(name)),
+            ExprKind::Column(name) => write!(f, "{}", Name(shown(name))),
             ExprKind::Literal(value) => write!(f, "{value}"),
             ExprKind::Param(index) => write!(f, "${index}"),
             ExprKind::Neg(operand) => {
@@ -787,7 +980,19 @@ impl fmt::Display for Expr {
                 }
                 f.write_str(")")
             }
+            ExprKind::Let(name, value, body) => {
+                write!(f, "let {} = {value} in {body}", Name(shown(name)))
+            }
         }
+    }
+}
+
+/// The name under which a column or a variable is shown.
+fn shown(name: &str) -> &str {
+    match variable_name(name) {
+        Some("") => "value",
+        Some(variable) => variable,
+        None => name,
     }
 }
 

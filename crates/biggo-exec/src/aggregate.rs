@@ -1,7 +1,6 @@
 //! Hash aggregation. Batches are aggregated on all cores into partial results, which are then
 //! merged; groups come out in the order their first row appears in the input.
 
-use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -14,54 +13,14 @@ use arrow::row::{RowConverter, SortField};
 use biggo_plan::{
     AggCall, AggFn, ColType, DataType, Expr, ExprKind, Extra, Origin, Scalar, Schema, scalar,
 };
-use hashbrown::{DefaultHashBuilder, HashSet, HashTable};
+use hashbrown::{DefaultHashBuilder, HashSet};
 use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch, decimals, scalar_at, scalars_to_array};
 use crate::expr::{canonical, eval_array};
+use crate::keys::{Format, Groups};
+use crate::ops::slices;
 use crate::{BatchIter, Error, Result, in_order};
-
-/// The distinct keys seen so far, each with a dense id in order of first appearance.
-#[derive(Default)]
-struct Groups {
-    table: HashTable<u32>,
-    hasher: DefaultHashBuilder,
-    /// The keys, end to end, in the row format of `arrow::row`.
-    data: Vec<u8>,
-    ends: Vec<usize>,
-}
-
-fn key_of<'a>(data: &'a [u8], ends: &[usize], id: u32) -> &'a [u8] {
-    let id = id as usize;
-    let start = if id == 0 { 0 } else { ends[id - 1] };
-    &data[start..ends[id]]
-}
-
-impl Groups {
-    fn len(&self) -> usize {
-        self.ends.len()
-    }
-
-    fn key(&self, id: u32) -> &[u8] {
-        key_of(&self.data, &self.ends, id)
-    }
-
-    /// The id of `key`, which is added if it is new.
-    fn intern(&mut self, key: &[u8]) -> u32 {
-        let hash = self.hasher.hash_one(key);
-        let (data, ends) = (&self.data, &self.ends);
-        if let Some(&id) = self.table.find(hash, |&id| key_of(data, ends, id) == key) {
-            return id;
-        }
-        let id = self.ends.len() as u32;
-        self.data.extend_from_slice(key);
-        self.ends.push(self.data.len());
-        let (data, ends, hasher) = (&self.data, &self.ends, &self.hasher);
-        self.table
-            .insert_unique(hash, id, |&id| hasher.hash_one(key_of(data, ends, id)));
-        id
-    }
-}
 
 /// The running state of one aggregate function, one slot per group.
 pub enum Acc {
@@ -1313,20 +1272,24 @@ type Named<T> = [(Arc<str>, T)];
 
 /// The groups and aggregate states of some of the input.
 struct State {
-    converter: Option<Arc<RowConverter>>,
+    /// What the keys look like. Without keys the whole input is one group.
+    format: Option<Arc<Format>>,
     groups: Groups,
     /// Each aggregate, and where the program asks for it.
     accs: Vec<(Acc, Origin)>,
 }
 
 impl State {
-    fn new(converter: &Option<Arc<RowConverter>>, aggs: &Named<AggCall>) -> Result<State> {
+    fn new(format: &Option<Arc<Format>>, aggs: &Named<AggCall>) -> Result<State> {
         let accs = aggs
             .iter()
             .map(|(_, call)| Ok((Acc::new(call)?, call.origin)));
         Ok(State {
-            converter: converter.clone(),
-            groups: Groups::default(),
+            format: format.clone(),
+            groups: match format {
+                Some(format) => Groups::new(format),
+                None => Groups::default(),
+            },
             accs: accs.collect::<Result<_>>()?,
         })
     }
@@ -1338,17 +1301,14 @@ impl State {
         aggs: &Named<AggCall>,
     ) -> Result<()> {
         let rows = batch.num_rows();
-        let groups: Vec<u32> = match &self.converter {
-            Some(converter) => {
+        let groups: Vec<u32> = match &self.format {
+            Some(format) => {
                 let mut columns = Vec::with_capacity(keys.len());
                 for (_, key) in keys {
                     columns.push(eval_array(key, batch)?);
                 }
-                let key_rows = converter.convert_columns(&columns)?;
-                let ids = (0..rows).map(|row| self.groups.intern(key_rows.row(row).as_ref()));
-                ids.collect()
+                self.groups.number(&format.keys(&columns)?)
             }
-            // Without keys the whole input is one group.
             None => vec![0; rows],
         };
         let count = self.count();
@@ -1369,7 +1329,7 @@ impl State {
     }
 
     fn count(&self) -> usize {
-        match self.converter {
+        match self.format {
             Some(_) => self.groups.len(),
             None => 1,
         }
@@ -1379,14 +1339,14 @@ impl State {
     /// after this state's rows. Returns the ids, in `other`, of the groups that are new here.
     fn merge(&mut self, other: &State, wanted: impl Fn(u32) -> bool) -> Result<Vec<u32>> {
         let mut added = Vec::new();
-        let mapping: Vec<u32> = match self.converter {
+        let mapping: Vec<u32> = match self.format {
             Some(_) => (0..other.groups.len() as u32)
                 .map(|id| {
                     if !wanted(id) {
                         return SKIP;
                     }
                     let known = self.groups.len();
-                    let group = self.groups.intern(other.groups.key(id));
+                    let group = self.groups.number_of(&other.groups, id);
                     if group as usize == known {
                         added.push(id);
                     }
@@ -1405,12 +1365,8 @@ impl State {
     /// The result: one row per group, in group order.
     fn finish(self, aggs: &Named<AggCall>, schema: &Schema) -> Result<RecordBatch> {
         let count = self.count();
-        let mut columns: Vec<ArrayRef> = match &self.converter {
-            Some(converter) => {
-                let parser = converter.parser();
-                let keys = (0..count as u32).map(|id| parser.parse(self.groups.key(id)));
-                converter.convert_rows(keys)?
-            }
+        let mut columns: Vec<ArrayRef> = match &self.format {
+            Some(format) => self.groups.into_columns(format)?,
             None => Vec::new(),
         };
         for ((acc, origin), (_, call)) in self.accs.into_iter().zip(aggs) {
@@ -1422,9 +1378,6 @@ impl State {
 
 /// Marks a group that a merge leaves out.
 const SKIP: u32 = u32::MAX;
-
-/// How many batches are read before they are aggregated.
-const WINDOW: usize = 64;
 
 /// How many consecutive batches one core aggregates into a partial result.
 const RUN: usize = 4;
@@ -1439,23 +1392,22 @@ pub fn aggregate(
     aggs: &Named<AggCall>,
     schema: &Schema,
 ) -> Result<BatchIter> {
-    let converter = match keys {
+    let format = match keys {
         [] => None,
         _ => {
-            let fields = keys
-                .iter()
-                .map(|(_, key)| SortField::new(arrow_type(key.ty.dtype)));
-            Some(Arc::new(RowConverter::new(fields.collect())?))
+            let types = keys.iter().map(|(_, key)| key.ty.dtype);
+            Some(Arc::new(Format::new(types)?))
         }
     };
-    let new_state = || State::new(&converter, aggs);
+    let new_state = || State::new(&format, aggs);
     // The input is taken a window at a time, so that it is never all in memory at once. Its
     // batches are aggregated in runs, each on its own core. Runs have a fixed size: how the
     // rows are grouped into partial results, and with it the rounding of a floating-point
     // sum, must not depend on the machine.
     let mut runs: Vec<State> = Vec::new();
+    let window = RUN * rayon::current_num_threads();
     loop {
-        let batches: Vec<RecordBatch> = input.by_ref().take(WINDOW).collect::<Result<_>>()?;
+        let batches: Vec<RecordBatch> = input.by_ref().take(window).collect::<Result<_>>()?;
         if batches.is_empty() {
             break;
         }
@@ -1480,7 +1432,7 @@ pub fn aggregate(
     } else {
         merge_partitioned(&runs, partitions, &new_state, aggs, schema)?
     };
-    Ok(Box::new(std::iter::once(Ok(batch))))
+    Ok(slices(batch))
 }
 
 /// Merges runs that hold many groups. The groups are divided by a hash of their key, and
@@ -1499,7 +1451,7 @@ fn merge_partitioned(
         .par_iter()
         .map(|run| {
             let ids = 0..run.groups.len() as u32;
-            let part = |id| (hasher.hash_one(run.groups.key(id)) >> 32) as usize % partitions;
+            let part = |id| (run.groups.hash(&hasher, id) >> 32) as usize % partitions;
             ids.map(|id| part(id) as u32).collect()
         })
         .collect();

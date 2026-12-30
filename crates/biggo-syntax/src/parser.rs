@@ -196,7 +196,12 @@ impl<'a> Parser<'a> {
             return self.interner.intern(text);
         };
         let name = self.unescape(body, span.start as usize + 1);
-        self.interner.intern(&name.unwrap_or(body.into()))
+        let name = name.unwrap_or(body.into());
+        // The compiler gives such names to what it adds to a query itself.
+        if name.contains('\0') {
+            self.error(span, "a name cannot hold the character `\\0`");
+        }
+        self.interner.intern(&name)
     }
 
     /// The text that `body`, which starts at `start`, stands for with its escapes.
@@ -284,7 +289,11 @@ impl<'a> Parser<'a> {
             _ if before.kind == Ident && foreign::first(self.text(before.span)).is_some() => {
                 foreign::first(self.text(before.span))?
             }
-            Ident | If | In | Not | And | Or if after_value => foreign::after_value(text)?,
+            // `match qty { 1 or 2 => ... }`
+            Or | Comma if what == "`=>`" => {
+                "the values of one arm stand between `|`, as in `1 | 2`"
+            }
+            Ident | If if after_value => foreign::after_value(text)?,
             // `rename("New name" = old)`
             Eq if before.kind == Str => {
                 let name = self.text(before.span).trim_matches('"');

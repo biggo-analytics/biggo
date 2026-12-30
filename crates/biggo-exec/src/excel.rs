@@ -6,20 +6,21 @@ use std::io::BufReader;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringArray};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use arrow::datatypes::{
     DataType as ArrowType, Date32Type, Decimal128Type, DurationMicrosecondType, Float64Type,
     Int64Type, TimestampMicrosecondType,
 };
 use biggo_plan::read::{self, Read, Unread};
-use biggo_plan::{DataType, Plan, Quoted, ReadOptions, Scalar, Scan, scalar};
+use biggo_plan::{DataType, Plan, Quoted, ReadOptions, Scalar, Scan, Schema, scalar, shown_path};
 use calamine::{Cell, Data, DataRef, ExcelDateTime, Reader, Sheets, Xlsx, open_workbook_auto};
-use rust_xlsxwriter::{Format, Workbook};
+use rust_xlsxwriter::{Format, Workbook, Worksheet, XlsxError};
 use unicode_width::UnicodeWidthStr;
 
 use crate::draft::{Draft, Target};
 use crate::expr::to_strings;
 use crate::fields::checked;
+use crate::guard::guarded_write;
 use crate::scan::{Gathered, Piece, Pieces, Shape};
 use crate::{Error, Result, execute, optimize};
 
@@ -522,107 +523,163 @@ fn check_replaced(target: &Target, sheet: &str) -> Result<()> {
 }
 
 /// Writes a table as a workbook with one sheet, with the names of the columns in its
-/// first row.
+/// first row. The rows wait in a temporary file until the workbook is put together, and only
+/// the texts, each of them once, in memory.
 pub fn write_excel(plan: &Arc<Plan>, target: &Target, sheet: &str) -> Result<()> {
-    let refuse = |err: rust_xlsxwriter::XlsxError| target.refuse(err);
     check_replaced(target, sheet)?;
-    let schema = plan.schema();
-    let mut workbook = Workbook::new();
-    let page = workbook.add_worksheet();
-    page.set_name(sheet).map_err(|_| {
-        Error::new(format!(
-            "a sheet cannot be named {}: a name has 1 to 31 characters, \
-             none of them [ ] : * ? / \\, and no ' at either end",
-            Quoted(sheet)
-        ))
-    })?;
-    let bold = Format::new().set_bold();
-    let day = Format::new().set_num_format("yyyy-mm-dd");
-    let moment = Format::new().set_num_format("yyyy-mm-dd hh:mm:ss");
-    let mut widths = Vec::with_capacity(schema.fields.len());
-    for (place, field) in schema.fields.iter().enumerate() {
-        page.write_string_with_format(0, place as u16, &*field.name, &bold)
-            .map_err(refuse)?;
-        widths.push(field.name.width());
-    }
-    // The names stay in sight however far down the reader goes.
-    page.set_freeze_panes(1, 0).map_err(refuse)?;
-
-    let mut row = 1usize;
-    for batch in execute(&optimize(plan))? {
+    let batches = execute(&optimize(plan))?;
+    let mut book = guarded_write(target, || Book::new(&plan.schema(), target, sheet))?;
+    for batch in batches {
         let batch = batch?;
-        if row + batch.num_rows() > SHEET_ROWS {
+        guarded_write(target, || book.add(&batch))?;
+    }
+    let (file, draft) = Draft::create(target)?;
+    guarded_write(target, || book.save(file))?;
+    draft.keep()
+}
+
+/// A workbook that is being written.
+struct Book<'t> {
+    workbook: Workbook,
+    target: &'t Target,
+    day: Format,
+    moment: Format,
+    /// How many letters the widest value of each column takes.
+    widths: Vec<usize>,
+    /// The rows that have been written, with the header.
+    rows: usize,
+}
+
+impl Book<'_> {
+    fn new<'t>(schema: &Schema, target: &'t Target, sheet: &str) -> Result<Book<'t>> {
+        let refuse = |err: XlsxError| target.refuse(err);
+        let mut workbook = Workbook::new();
+        let folder = std::env::temp_dir();
+        workbook.set_tempdir(&folder).map_err(|err| {
+            let folder = shown_path(&folder);
+            target.refuse(format!("no temporary file can be made in {folder}: {err}"))
+        })?;
+        let page = workbook.add_worksheet_with_low_memory();
+        page.set_name(sheet).map_err(|_| {
+            Error::new(format!(
+                "a sheet cannot be named {}: a name has 1 to 31 characters, \
+                 none of them [ ] : * ? / \\, and no ' at either end",
+                Quoted(sheet)
+            ))
+        })?;
+        let bold = Format::new().set_bold();
+        for (place, name) in schema.names().enumerate() {
+            page.write_string_with_format(0, place as u16, &**name, &bold)
+                .map_err(refuse)?;
+        }
+        // The names stay in sight however far down the reader goes.
+        page.set_freeze_panes(1, 0).map_err(refuse)?;
+        Ok(Book {
+            workbook,
+            target,
+            day: Format::new().set_num_format("yyyy-mm-dd"),
+            moment: Format::new().set_num_format("yyyy-mm-dd hh:mm:ss"),
+            widths: schema.names().map(|name| name.width()).collect(),
+            rows: 1,
+        })
+    }
+
+    fn page(&mut self) -> Result<&mut Worksheet> {
+        let page = self.workbook.worksheet_from_index(0);
+        page.map_err(|err| self.target.refuse(err))
+    }
+
+    /// Writes the rows of a batch one after the other: those before the last one written are
+    /// not in memory any more.
+    fn add(&mut self, batch: &RecordBatch) -> Result<()> {
+        if self.rows + batch.num_rows() > SHEET_ROWS {
             return Err(Error::new(format!(
                 "a sheet holds {} rows under its header, and the table has more",
                 SHEET_ROWS - 1
             )));
         }
-        for (place, column) in batch.columns().iter().enumerate() {
-            widths[place] = widths[place].max(widest(column)?);
-            let place = place as u16;
-            for index in (0..column.len()).filter(|&index| column.is_valid(index)) {
-                let at = (row + index) as u32;
-                match column.data_type() {
-                    ArrowType::Int64 => {
-                        let value = column.as_primitive::<Int64Type>().value(index);
-                        // A number too large to be kept exactly is written as text.
-                        match value.unsigned_abs() <= EXACT as u64 {
-                            true => page.write_number(at, place, value as f64),
-                            false => page.write_string(at, place, value.to_string()),
-                        }
-                    }
-                    ArrowType::Float64 => {
-                        let value = column.as_primitive::<Float64Type>().value(index);
-                        // A sheet has no cell for a number that is not finite.
-                        match value.is_finite() {
-                            true => page.write_number(at, place, value),
-                            false => page.write_string(at, place, value.to_string()),
-                        }
-                    }
-                    ArrowType::Boolean => {
-                        page.write_boolean(at, place, column.as_boolean().value(index))
-                    }
-                    ArrowType::Date32 => {
-                        let days = column.as_primitive::<Date32Type>().value(index);
-                        let serial = f64::from(days) + EPOCH_DAYS;
-                        page.write_number_with_format(at, place, serial, &day)
-                    }
-                    ArrowType::Timestamp(..) => {
-                        let micros = column
-                            .as_primitive::<TimestampMicrosecondType>()
-                            .value(index);
-                        let serial = micros as f64 / (DAY_SECONDS * 1e6) + EPOCH_DAYS;
-                        page.write_number_with_format(at, place, serial, &moment)
-                    }
-                    ArrowType::Duration(_) => {
-                        let micros = column
-                            .as_primitive::<DurationMicrosecondType>()
-                            .value(index);
-                        page.write_number(at, place, micros as f64 / 1e6)
-                    }
-                    ArrowType::Decimal128(..) => {
-                        let value = column.as_primitive::<Decimal128Type>().value(index);
-                        let scale = 10f64.powi(scalar::DECIMAL_SCALE as i32);
-                        page.write_number(at, place, value as f64 / scale)
-                    }
-                    _ => {
-                        let strings: &StringArray = column.as_string();
-                        page.write_string(at, place, strings.value(index))
-                    }
+        for (width, column) in self.widths.iter_mut().zip(batch.columns()) {
+            *width = (*width).max(widest(column)?);
+        }
+        let (day, moment) = (self.day.clone(), self.moment.clone());
+        let (first, target) = (self.rows, self.target);
+        let page = self.page()?;
+        for row in 0..batch.num_rows() {
+            for (place, column) in batch.columns().iter().enumerate() {
+                if column.is_valid(row) {
+                    let at = ((first + row) as u32, place as u16);
+                    let written = write_cell(page, at, column, row, &day, &moment);
+                    written.map_err(|err| target.refuse(err))?;
                 }
-                .map_err(refuse)?;
             }
         }
-        row += batch.num_rows();
+        self.rows += batch.num_rows();
+        Ok(())
     }
-    for (place, width) in widths.into_iter().enumerate() {
-        // A little more than the text takes, as Excel itself leaves.
-        let width = width.clamp(NARROWEST, WIDEST) as f64 + 1.5;
-        page.set_column_width(place as u16, width).map_err(refuse)?;
+
+    fn save(mut self, file: File) -> Result<()> {
+        let (widths, target) = (std::mem::take(&mut self.widths), self.target);
+        let page = self.page()?;
+        for (place, width) in widths.into_iter().enumerate() {
+            // A little more than the text takes, as Excel itself leaves.
+            let width = width.clamp(NARROWEST, WIDEST) as f64 + 1.5;
+            let set = page.set_column_width(place as u16, width);
+            set.map_err(|err| target.refuse(err))?;
+        }
+        let saved = self.workbook.save_to_writer(file);
+        saved.map_err(|err| target.refuse(err))
     }
-    let (file, draft) = Draft::create(target)?;
-    workbook.save_to_writer(file).map_err(refuse)?;
-    draft.keep()
+}
+
+/// Writes the value of a column in one of its rows, which is not null, to a cell.
+fn write_cell(
+    page: &mut Worksheet,
+    (row, place): (u32, u16),
+    column: &ArrayRef,
+    index: usize,
+    day: &Format,
+    moment: &Format,
+) -> std::result::Result<(), XlsxError> {
+    match column.data_type() {
+        ArrowType::Int64 => {
+            let value = column.as_primitive::<Int64Type>().value(index);
+            // A number too large to be kept exactly is written as text.
+            match value.unsigned_abs() <= EXACT as u64 {
+                true => page.write_number(row, place, value as f64),
+                false => page.write_string(row, place, value.to_string()),
+            }
+        }
+        ArrowType::Float64 => {
+            let value = column.as_primitive::<Float64Type>().value(index);
+            // A sheet has no cell for a number that is not finite.
+            match value.is_finite() {
+                true => page.write_number(row, place, value),
+                false => page.write_string(row, place, value.to_string()),
+            }
+        }
+        ArrowType::Boolean => page.write_boolean(row, place, column.as_boolean().value(index)),
+        ArrowType::Date32 => {
+            let days = column.as_primitive::<Date32Type>().value(index);
+            let serial = f64::from(days) + EPOCH_DAYS;
+            page.write_number_with_format(row, place, serial, day)
+        }
+        ArrowType::Timestamp(..) => {
+            let micros = column.as_primitive::<TimestampMicrosecondType>();
+            let serial = micros.value(index) as f64 / (DAY_SECONDS * 1e6) + EPOCH_DAYS;
+            page.write_number_with_format(row, place, serial, moment)
+        }
+        ArrowType::Duration(_) => {
+            let micros = column.as_primitive::<DurationMicrosecondType>();
+            page.write_number(row, place, micros.value(index) as f64 / 1e6)
+        }
+        ArrowType::Decimal128(..) => {
+            let value = column.as_primitive::<Decimal128Type>().value(index);
+            let scale = 10f64.powi(scalar::DECIMAL_SCALE as i32);
+            page.write_number(row, place, value as f64 / scale)
+        }
+        _ => page.write_string(row, place, column.as_string::<i32>().value(index)),
+    }
+    .map(|_| ())
 }
 
 /// How many letters wide a column of a sheet is at least and at most.
