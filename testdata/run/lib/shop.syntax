@@ -1,0 +1,16 @@
+(import "units.bgo")
+(type Sale {region: string, price: float, qty: int})
+(let rate 0.07)
+(let regions (list "north" "south"))
+(fn area(sale: Sale) -> string (block (text "" (. sale region) " (" unit ")")))
+(fn total(price: float, qty: int, discount: float) -> float
+  (default discount 0.0)
+  (block (* (* price qty) (- 1 discount))))
+(fn sales() -> table<Sale>
+  (block
+    (call from_rows
+      (list
+        (record (region: "north") (price: 2.0) (qty: 3))
+        (record (region: "south") (price: 4.0) (qty: 5))))))
+(let taxed (lambda (value: float) (block (* value (+ 1 rate)))))
+(call print "shop loaded")

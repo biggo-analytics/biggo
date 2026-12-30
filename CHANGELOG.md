@@ -14,6 +14,8 @@ What is new in each version, and what a program that was written for the one bef
   names (`n => n * 2`) and records (`{ region: "north", qty }`), and an arm can have a condition
   (`n if n % 2 == 0 => ...`). They work on columns too. The checker knows which values are left: a
   `_` is only needed for those, and the message names one of them.
+- [`import "lib/shop.bgo" as shop`](docs/02-language.md#a-name-for-the-file) keeps the names of a
+  file apart from those of the program, which writes `shop.total(x)`, `shop.rate` and `shop.Sale`.
 - [Numbers and dates in the form a file has them](docs/05-data-sources.md#numbers-and-dates-in-another-form):
   `read_csv<Invoice>("invoices.csv", decimal = ",", date_format = "%d/%m/%Y")` reads `1.234,50 €` and
   `31/12/2026` straight into `decimal` and `date` columns. `datetime_format` does the same for times,

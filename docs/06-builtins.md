@@ -1068,6 +1068,7 @@ that `biggo help match` and `biggo help '??'` find them.
 | `type Name = { column: type, ... }` | Names a [record type](03-types.md), such as that of the rows of a file |
 | `{ ...record, field: value }` | A [record](02-language.md#record) made from another one, with the fields that are written out new or replaced |
 | `import "file.bgo"` | Brings in the functions, variables and types of [another file](02-language.md#import) |
+| `import "file.bgo" as name` | Brings them in under a [name for the file](02-language.md#a-name-for-the-file), as in `name.total(x)` and `name.Sale` |
 | `if condition { a } else { b }` | `a` or `b`, by a [condition](02-language.md#if). It works on columns too |
 | `match value { 1 \| 2 => a, 3 to 9 => b, > 99 => c, n if n % 2 == 0 => d, _ => e }` | The arm of the first [pattern](02-language.md#match) that the value fits: a value, a range, a comparison, a name with or without a condition, or the fields of a [record](02-language.md#records-in-patterns). It works on columns too |
 | `true`, `false`, `null` | The truth values, and a [value that is missing](02-language.md#null) |

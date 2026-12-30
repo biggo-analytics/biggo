@@ -1,0 +1,267 @@
+//! The names of a file, in the scope that it shares with the files that import it without a
+//! name for it, or under the name that `import "lib/geo.bgo" as geo` gives to the file.
+
+use std::sync::Arc;
+
+use biggo_syntax::ast::{self, ExprId, Ident};
+use biggo_syntax::{Name, Span, Symbol};
+
+use crate::check::{Checker, Cx, Mark, NameKind, Named, Place, Top};
+use crate::hir::{Expr, ExprKind};
+use crate::names::instead;
+use crate::ty::Type;
+
+/// Names that are declared at the top of files, in the order of their declarations. A later one
+/// shadows an earlier one.
+#[derive(Clone, Default)]
+pub struct Namespace {
+    pub(crate) values: Vec<(Symbol, Top)>,
+    /// What is declared with `type`, which can have the name of a value.
+    pub(crate) types: Vec<(Symbol, Type)>,
+}
+
+impl Namespace {
+    pub(crate) fn value(&self, name: Symbol) -> Option<&Top> {
+        let mut nearest = self.values.iter().rev();
+        nearest
+            .find(|(other, _)| *other == name)
+            .map(|(_, top)| top)
+    }
+
+    pub(crate) fn ty(&self, name: Symbol) -> Option<&Type> {
+        let mut nearest = self.types.iter().rev();
+        nearest.find(|(other, _)| *other == name).map(|(_, ty)| ty)
+    }
+
+    /// The imported file that is called `name`.
+    fn module(&self, name: Symbol) -> Option<&Arc<Namespace>> {
+        self.values.iter().rev().find_map(|(other, top)| match top {
+            Top::Module(names) if *other == name => Some(names),
+            _ => None,
+        })
+    }
+}
+
+/// The files that a file imports with a name of its own for each.
+pub type Modules = Vec<(Ident, Arc<Namespace>)>;
+
+impl Checker {
+    /// Opens an empty scope, for a file that does not see the names of the one that imports it.
+    pub fn enter(&mut self) {
+        self.enclosing.push(std::mem::take(&mut self.scope));
+    }
+
+    /// Goes back to the scope from before `enter`. Returns the names in the one that ends.
+    pub fn leave(&mut self) -> Namespace {
+        let before = self.enclosing.pop().expect("the scope before `enter`");
+        std::mem::replace(&mut self.scope, before)
+    }
+
+    /// Puts names that another scope has into the one at hand.
+    pub fn join(&mut self, names: &Namespace) {
+        self.scope.values.extend(names.values.iter().cloned());
+        self.scope.types.extend(names.types.iter().cloned());
+    }
+
+    /// The names that the file checked since `mark` declares. Those that it has for other
+    /// files are its own business, and leave the scope.
+    pub fn declared(&mut self, mark: Mark) -> Namespace {
+        let mut names = Namespace {
+            values: self.scope.values.split_off(mark.values),
+            types: self.scope.types[mark.types..].to_vec(),
+        };
+        names
+            .values
+            .retain(|(_, top)| !matches!(top, Top::Module(_)));
+        self.scope.values.extend(names.values.iter().cloned());
+        names
+    }
+}
+
+impl Cx<'_> {
+    /// Puts the names that the file has for others into its scope.
+    pub(crate) fn declare_modules(&mut self) {
+        let mut declared = Vec::new();
+        for (name, names) in std::mem::take(&mut self.modules) {
+            if declared.contains(&name.name) {
+                self.taken_by_module(name);
+                continue;
+            }
+            declared.push(name.name);
+            let values = &mut self.checker.scope.values;
+            values.push((name.name, Top::Module(names)));
+        }
+    }
+
+    /// Reports that a name at the top of the file is that of an imported file.
+    pub(crate) fn taken_by_module(&mut self, name: Ident) {
+        let text = self.text(name.name);
+        let message = format!("`{text}` is already the name of an imported file");
+        self.error(name.span, message);
+    }
+
+    /// The names of the imported file that `name` stands for where a value can stand. A
+    /// variable of a function comes first.
+    pub(crate) fn module_named(&self, name: Symbol) -> Option<Arc<Namespace>> {
+        let local = self.frames.iter().any(|frame| {
+            let mut locals = frame.scopes.iter().flatten();
+            locals.any(|local| local.name == name)
+                || frame.this.is_some_and(|(this, _)| this == name)
+        });
+        match self.checker.scope.value(name) {
+            Some(Top::Module(names)) if !local => Some(names.clone()),
+            _ => None,
+        }
+    }
+
+    /// The name of the function that `id` calls, if it is one of an imported file.
+    pub(crate) fn called_member(&self, id: ExprId) -> Option<Arc<str>> {
+        let ast::Expr::Field { base, name } = self.ast.expr(id) else {
+            return None;
+        };
+        let ast::Expr::Name(module) = self.ast.expr(*base) else {
+            return None;
+        };
+        self.module_named(*module)?;
+        Some(self.member_text(*module, name.name))
+    }
+
+    /// `geo.area`
+    fn member_text(&self, module: Symbol, name: Symbol) -> Arc<str> {
+        let (module, name) = (self.text(module), self.text(name));
+        format!("{}.{}", Name(&module), Name(&name)).into()
+    }
+
+    /// Checks `module.name`, where `names` are those of the file.
+    pub(crate) fn member(
+        &mut self,
+        span: Span,
+        module: Symbol,
+        names: &Namespace,
+        name: Ident,
+    ) -> Expr {
+        if self.asked_at(name.span) && self.names.is_none() {
+            let values = names.values.iter().rev();
+            let values = values.filter_map(|(name, top)| self.named_value(*name, top));
+            let values = values.collect();
+            self.offer(Place::Member, values);
+        }
+        match names.value(name.name) {
+            Some(Top::Global(id, ty)) => {
+                let text = self.member_text(module, name.name);
+                return Expr::new(ExprKind::Global(*id, text), ty.clone(), span);
+            }
+            Some(Top::Function(id)) => {
+                let ty = self.signature_type(*id, Some(name.span));
+                return Expr::new(ExprKind::Function(*id), ty, span);
+            }
+            Some(Top::Module(_)) | None => {}
+        }
+        let (file, text) = (self.text(module), self.text(name.name));
+        let message = match names.ty(name.name) {
+            Some(_) => format!("`{text}` is a type of `{file}`, not a value"),
+            None => {
+                let known = self.member_names(names.values.iter().map(|(name, _)| *name));
+                let instead = instead(&text, "it has", known.iter().map(|name| &**name));
+                format!("`{file}` has no `{text}`{instead}")
+            }
+        };
+        self.error(name.span, message)
+    }
+
+    /// The type that `module.name` stands for.
+    pub(crate) fn member_type(&mut self, module: Ident, name: Ident) -> Type {
+        if self.asked_at(module.span) && self.names.is_none() {
+            self.offer_types();
+        }
+        let file = self.text(module.name);
+        let Some(names) = self.checker.scope.module(module.name).cloned() else {
+            let message = format!(
+                "there is no imported file `{file}`; `import \"...\" as {file}` gives a file \
+                 this name"
+            );
+            self.error(module.span, message);
+            return Type::Error;
+        };
+        if self.asked_at(name.span) && self.names.is_none() {
+            let types = names.types.iter().rev().map(|(name, ty)| Named {
+                name: self.text(*name),
+                kind: NameKind::Type,
+                ty: ty.clone(),
+            });
+            let types = types.collect();
+            self.offer(Place::Member, types);
+        }
+        if let Some(ty) = names.ty(name.name) {
+            return ty.clone();
+        }
+        let text = self.text(name.name);
+        let known = self.member_names(names.types.iter().map(|(name, _)| *name));
+        let instead = instead(&text, "its types are", known.iter().map(|name| &**name));
+        self.error(name.span, format!("`{file}` has no type `{text}`{instead}"));
+        Type::Error
+    }
+
+    /// Names of a file, each once and in their order.
+    fn member_names(&self, names: impl Iterator<Item = Symbol>) -> Vec<Arc<str>> {
+        let mut seen = Vec::new();
+        for name in names {
+            let name = self.text(name);
+            if !seen.contains(&name) {
+                seen.push(name);
+            }
+        }
+        seen
+    }
+
+    /// Where a name that means nothing by itself is found among the imported files, as it is
+    /// written there.
+    pub(crate) fn in_modules(&self, name: Symbol, function: bool) -> Option<Arc<str>> {
+        let mut files = self.checker.scope.values.iter().rev();
+        files.find_map(|(module, top)| {
+            let Top::Module(names) = top else {
+                return None;
+            };
+            let fits = match names.value(name)? {
+                Top::Function(_) => true,
+                Top::Global(_, ty) => !function || matches!(ty, Type::Fn(_)),
+                Top::Module(_) => false,
+            };
+            fits.then(|| self.member_text(*module, name))
+        })
+    }
+
+    /// What to add to the message that there is no type `name`.
+    pub(crate) fn type_instead(&self, name: Symbol) -> String {
+        let mut files = self.checker.scope.values.iter().rev();
+        let found = files.find_map(|(module, top)| match top {
+            Top::Module(names) if *module == name => {
+                let example = names.types.last();
+                let example = example.map_or(String::new(), |(example, _)| {
+                    format!(
+                        ", whose types are written `{}`",
+                        self.member_text(name, *example)
+                    )
+                });
+                Some(format!("; this is an imported file{example}"))
+            }
+            Top::Module(names) => {
+                names.ty(name)?;
+                let member = self.member_text(*module, name);
+                Some(format!("; did you mean `{member}`?"))
+            }
+            _ => None,
+        });
+        found.unwrap_or_default()
+    }
+
+    /// What to say of the name of an imported file where a value has to stand.
+    pub(crate) fn module_as_value(&self, name: Symbol, names: &Namespace) -> String {
+        let text = self.text(name);
+        let example = names.values.last().map(|(name, _)| self.text(*name));
+        let example = example.map_or(String::new(), |example| {
+            format!("; what it declares is written `{text}.{}`", Name(&example))
+        });
+        format!("`{text}` is an imported file, not a value{example}")
+    }
+}

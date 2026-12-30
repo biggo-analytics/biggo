@@ -1,0 +1,32 @@
+import "../run/lib/shop.bgo" as shop
+import "../run/lib/units.bgo" as shop
+import "../run/lib/units.bgo" as units
+import "../run/lib/shapes.bgo"
+
+// A name belongs to one thing in a file.
+let shop = 5
+fn units() { print(1) }
+
+// What a file does not have, and what is only found in it.
+let _1 = shop.aera({ region: "north", price: 1.0, qty: 1 })
+let _2 = units.foot
+let _3 = rate + 1
+let _4 = total(1.0, 2)
+let _5: Sale = { region: "north", price: 1.0, qty: 1 }
+let _6: shop.Sail = 1
+let _7: units.Unit = 1
+let _8: shapes.Rect = unit_square
+let _9 = shop.units
+let _10 = from_rows([{ rat: 1 }]) |> derive(b = rate)
+
+// What it has, used as what it is not.
+let _11 = shop
+let _12: shop = 1
+let _13 = shop(5)
+let _14 = shop.Sale
+let _15 = shop.rate(5)
+let _16 = shop.total("a", 2)
+let _17 = shop.total(1.0)
+let _18: shop.Sale<int> = _5
+let _19 = _5 |> shop.rate()
+fn f(shop: int) -> int { shop.rate }

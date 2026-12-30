@@ -121,6 +121,8 @@ const ARROW: &str = "`=>`";
 /// What stands in a pattern after `>` and its like, and after `to`.
 const COMPARED: &str = "a literal to compare with";
 const RANGE_END: &str = "a literal at the end of the range";
+/// What `import` waits for.
+const PATH: &str = "the path of a file, in quotes";
 
 const NOT_POWER: u8 = 7;
 const NEG_POWER: u8 = 17;
@@ -366,6 +368,10 @@ impl<'a> Parser<'a> {
                     "a condition stands after `if`, as in `n if n {op} {text}`"
                 ));
             }
+            // `import shop from "shop.bgo"`
+            Ident | LBrace | Star if what == PATH => {
+                return Some(r#"as in `import "lib/shop.bgo" as shop`"#.to_string());
+            }
             Ident | If if after_value => foreign::after_value(text)?,
             // `{ x = 1 }`
             Eq if what == "`,` or `}`" && before.kind == Ident => {
@@ -374,8 +380,10 @@ impl<'a> Parser<'a> {
                     self.text(before.span)
                 ));
             }
-            // `{ "x": 1 }`
-            Str if what == "a field name" => "a field has its name without quotes",
+            // `{ "x": 1 }`, `import "x.bgo" as "x"`
+            Str if what == "a field name" || what == "a name for the file" => {
+                "a name stands without quotes"
+            }
             // `rename("New name" = old)`
             Eq if before.kind == Str => {
                 let name = self.text(before.span).trim_matches('"');
@@ -631,13 +639,7 @@ impl<'a> Parser<'a> {
             TokenKind::Type => self.type_stmt()?,
             // `fn (` starts a lambda, which is an expression.
             TokenKind::Fn if self.peek_second().kind != TokenKind::LParen => self.fn_stmt()?,
-            TokenKind::Import => {
-                self.bump();
-                let path = self.expect(TokenKind::Str, "the path of a file, in quotes")?;
-                StmtKind::Import {
-                    path: self.str_value(path.span)?,
-                }
-            }
+            TokenKind::Import => self.import_stmt()?,
             _ => StmtKind::Expr(self.expr()?),
         };
         let span = Span::new(first.span.start, self.prev_end());
@@ -700,6 +702,26 @@ impl<'a> Parser<'a> {
         Some(self.error(next.span, message))
     }
 
+    fn import_stmt(&mut self) -> PResult<StmtKind> {
+        self.bump();
+        let path = self.expect(TokenKind::Str, PATH)?;
+        // `as` is a word of the language only here.
+        let next = self.peek();
+        let named = next.kind == TokenKind::Ident && !next.newline_before;
+        let alias = match named && self.text(next.span) == "as" {
+            true => {
+                self.bump();
+                Some(self.ident("a name for the file")?)
+            }
+            false => None,
+        };
+        Ok(StmtKind::Import {
+            path: self.str_value(path.span)?,
+            path_span: path.span,
+            alias,
+        })
+    }
+
     fn let_stmt(&mut self) -> PResult<StmtKind> {
         self.bump();
         let name = self.ident("a variable name")?;
@@ -759,13 +781,19 @@ impl<'a> Parser<'a> {
         let start = self.peek().span.start;
         let kind = match self.peek().kind {
             TokenKind::Ident => {
-                let name = self.ident("a type")?.name;
+                let mut name = self.ident("a type")?;
+                // `shop.Sale` is a type of an imported file.
+                let mut module = None;
+                if self.eat(TokenKind::Dot) {
+                    module = Some(name);
+                    name = self.ident("a type")?;
+                }
                 let args = if self.eat(TokenKind::Lt) {
                     self.comma_list(TokenKind::Gt, "`>`", Self::type_expr)?
                 } else {
                     Vec::new()
                 };
-                TypeKind::Named { name, args }
+                TypeKind::Named { module, name, args }
             }
             TokenKind::LBrace => {
                 self.bump();
@@ -2037,9 +2065,36 @@ mod tests {
             ]
         );
         assert_eq!(
-            errors("import lib"),
-            ["expected the path of a file, in quotes, found `lib`"]
+            dump(
+                "import \"lib/geo.bgo\" as geo\nlet as: list<geo.Point> = geo.all(geo.Point, geo.size)"
+            ),
+            "(import \"lib/geo.bgo\" geo)\n\
+             (let as: list<geo.Point> (call (. geo all) (. geo Point) (. geo size)))"
         );
+        let as_in = "as in `import \"lib/shop.bgo\" as shop`";
+        for (source, found) in [
+            ("import lib", "lib"),
+            ("import lib from \"lib.bgo\"", "lib"),
+            ("import { a } from \"lib.bgo\"", "{"),
+            ("import * as lib from \"lib.bgo\"", "*"),
+        ] {
+            assert_eq!(
+                errors(source),
+                [format!(
+                    "expected the path of a file, in quotes, found `{found}`; {as_in}"
+                )]
+            );
+        }
+        assert_eq!(
+            errors("import \"lib.bgo\" as \"lib\""),
+            ["expected a name for the file, found `\"lib\"`; a name stands without quotes"]
+        );
+        assert_eq!(
+            errors("import \"lib.bgo\" lib"),
+            ["expected end of line, found `lib`"]
+        );
+        // The name stands on the line of the path.
+        assert_eq!(dump("import \"lib.bgo\"\nas"), "(import \"lib.bgo\")\nas");
     }
 
     #[test]

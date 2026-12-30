@@ -84,9 +84,13 @@ pub enum StmtKind {
         /// Always a `Block`.
         body: ExprId,
     },
-    /// `import "path"`: the definitions of another file.
+    /// `import "path"`: the definitions of another file. With `as name` they are only reached
+    /// through that name, as in `name.area(...)`.
     Import {
         path: Arc<str>,
+        /// Where the path stands, with its quotes.
+        path_span: Span,
+        alias: Option<Ident>,
     },
     Expr(ExprId),
 }
@@ -391,8 +395,13 @@ pub struct TypeExpr {
 
 #[derive(Debug)]
 pub enum TypeKind {
-    /// `int`, `Sale`, `list<int>`, `table<Sale>`
-    Named { name: Symbol, args: Vec<TypeExpr> },
+    /// `int`, `Sale`, `list<int>`, `table<Sale>`, and `shop.Sale` for a type of a file that
+    /// was imported as `shop`.
+    Named {
+        module: Option<Ident>,
+        name: Ident,
+        args: Vec<TypeExpr>,
+    },
     /// `{ region: string, qty: int }`
     Record(Vec<FieldType>),
     /// `T?`

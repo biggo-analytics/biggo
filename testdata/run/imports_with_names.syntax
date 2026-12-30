@@ -1,0 +1,51 @@
+(import "lib/shop.bgo" shop)
+(import "lib/shapes.bgo")
+(import "lib/shapes.bgo" shapes)
+(import "lib/units.bgo" units)
+(let rate 0.5)
+(let shop_rate (. shop rate))
+(call print rate
+  (. shop rate)
+  shop_rate
+  (index (. shop regions) 0)
+  unit
+  (. units unit))
+(let sale: shop.Sale (record (region: "east") (price: 10.0) (qty: 2)))
+(call print
+  (call (. shop area) sale)
+  (call area (record (width: 2) (height: 3)))
+  (call (. shapes area) (. shapes unit_square)))
+(call print
+  (call (. shop total) 10.0 (qty: 2))
+  (call (. shop total) 10.0 2 (discount: 0.5))
+  (|> 10.0 (call (. shop total) 3)))
+(call print
+  (call map (list 10.0 20.0) (. shop taxed))
+  (call (. shop taxed) 1.0)
+  (call map (list sale) (. shop area)))
+(let total (. shop total))
+(call print (call total 1.0 1 0.0))
+(fn both(sales: table<shop.Sale>)
+  (block
+    (|> sales
+      (call derive
+        (total: (call (. shop total) price qty))
+        (taxed: (* price (+ 1 (. shop rate))))
+        (other: (* rate qty))))))
+(call print (|> (call (. shop sales)) (call both)))
+(call print
+  (|>
+    (call (. shop sales))
+    (call pivot region (. shop regions) (call sum qty))
+    (call derive (shop: north))
+    (call derive (t: (* (. shop rate) shop)))))
+(fn hidden(shop: {rate: int}) -> int
+  (block
+    (+
+      (. shop rate)
+      (index
+        (call map (list 1) (lambda (rate) (block (+ rate (. shop rate)))))
+        0))))
+(call print (call hidden (record (rate: 5))))
+(let lists: list<shapes.Rect?> (list null (. shapes unit_square)))
+(call print lists)

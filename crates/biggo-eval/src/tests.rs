@@ -39,6 +39,10 @@ fn ok(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+fn err(message: &str) -> Result<String, String> {
+    Err(message.to_string())
+}
+
 #[test]
 fn integer_arithmetic() {
     assert_eq!(eval("1 + 2 * 3"), "7");
@@ -959,6 +963,69 @@ fn an_imported_file_is_loaded_once() {
     assert_eq!(repl.output(), "b\na\n");
     assert_eq!(repl.run("import \"lib/a.bgo\"\na"), ok("2"));
     assert_eq!(repl.output(), "");
+}
+
+/// A file that is imported with a name has a scope of its own, and is loaded once all the same.
+#[test]
+fn an_imported_file_with_a_name_keeps_its_names() {
+    let mut repl = Repl::new();
+    provide(&mut repl, "base.bgo", "let n = 1\nprint(\"base\")");
+    let geo = "import \"base.bgo\"\nimport \"unit.bgo\" as unit\nlet size = n + unit.n\n\
+               type Size = { n: int }\nfn more(n: int) -> int { n + size }\nprint(\"geo\")";
+    provide(&mut repl, "geo.bgo", geo);
+    provide(&mut repl, "unit.bgo", "let n = 10\nprint(\"unit\")");
+
+    // The names of the files that it imports without a name are its own.
+    let main = "import \"geo.bgo\" as geo\nlet n = 5\n[n, geo.n, geo.size, geo.more(n)]";
+    assert_eq!(repl.run(main), ok("[5, 1, 11, 16]"));
+    assert_eq!(repl.output(), "base\nunit\ngeo\n");
+    // Those of the files that have a name there are not.
+    assert_eq!(
+        repl.run("geo.unit"),
+        err("`geo` has no `unit`; it has n, more, size")
+    );
+    assert_eq!(repl.run("unit.n"), err("undefined name `unit`"));
+    assert_eq!(
+        repl.run("size"),
+        err("undefined name `size`; did you mean `geo.size`?")
+    );
+
+    // Without a name, the files that are loaded already join the scope.
+    assert_eq!(repl.run("import \"geo.bgo\"\n[n, size]"), ok("[1, 11]"));
+    assert_eq!(repl.run("let s: Size = { n: 2 }\ns.n"), ok("2"));
+    assert_eq!(
+        repl.run("import \"base.bgo\" as again\nlet n = 7\n[n, again.n]"),
+        ok("[7, 1]")
+    );
+    assert_eq!(repl.run("import \"base.bgo\"\nn"), ok("7"));
+    // A name can be given to something else later.
+    assert_eq!(repl.run("let again = { n: 3 }\nagain.n"), ok("3"));
+    assert_eq!(repl.run("import \"unit.bgo\" as again\nagain.n"), ok("10"));
+    assert_eq!(repl.output(), "");
+}
+
+/// A file sees the names of the one that imports it only where it shares their scope.
+#[test]
+fn an_imported_file_with_a_name_sees_its_own_imports() {
+    let mut repl = Repl::new();
+    provide(&mut repl, "a.bgo", "let n = 1");
+    provide(&mut repl, "b.bgo", "let m = n + 1");
+    assert_eq!(
+        repl.run("import \"a.bgo\"\nimport \"b.bgo\" as b"),
+        err("undefined name `n`")
+    );
+    assert_eq!(repl.run("import \"a.bgo\"\nimport \"b.bgo\"\nm"), ok("2"));
+    // The failure left nothing behind.
+    provide(&mut repl, "c.bgo", "import \"a.bgo\" as one\nlet c = one.n");
+    assert_eq!(repl.run("import \"c.bgo\"\nc"), ok("1"));
+    assert_eq!(repl.run("one.n"), err("undefined name `one`"));
+
+    // A file whose statements failed has not been loaded, whatever it is called.
+    provide(&mut repl, "late.bgo", "let x = [1][5]\nlet y = 2");
+    let late = "import \"late.bgo\" as late\nlate.y";
+    assert!(repl.run(late).is_err());
+    provide(&mut repl, "late.bgo", "let y = 3");
+    assert_eq!(repl.run(late), ok("3"));
 }
 
 #[test]

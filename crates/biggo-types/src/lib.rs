@@ -12,6 +12,7 @@ mod joins;
 mod lists;
 mod lookups;
 mod matches;
+mod modules;
 mod names;
 mod tables;
 mod texts;
@@ -20,5 +21,6 @@ mod unused;
 mod verbs;
 
 pub use check::{Checked, Checker, Mark, NameKind, Named, Names, Place};
+pub use modules::{Modules, Namespace};
 pub use ty::{FnType, Grouped, Param, Type};
 pub use verbs::builtin_names;

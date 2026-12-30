@@ -236,7 +236,7 @@ impl Cx<'_> {
             names.extend(locals.map(|local| self.text(local.name)));
             names.extend(frame.this.map(|(name, _)| self.text(name)));
         }
-        let top = self.checker.scope.iter().rev();
+        let top = self.checker.scope.values.iter().rev();
         names.extend(top.map(|(name, _)| self.text(*name)));
         names
     }
@@ -254,10 +254,11 @@ impl Cx<'_> {
             names.extend(functions.map(|local| self.text(local.name)));
             names.extend(frame.this.map(|(name, _)| self.text(name)));
         }
-        let top = self.checker.scope.iter().rev();
+        let top = self.checker.scope.values.iter().rev();
         let functions = top.filter(|(_, top)| match top {
             Top::Function(_) => true,
             Top::Global(_, ty) => matches!(ty, Type::Fn(_)),
+            Top::Module(_) => false,
         });
         names.extend(functions.map(|(name, _)| self.text(*name)));
         names.extend(builtin_names().into_iter().map(Arc::from));
@@ -298,7 +299,9 @@ impl Cx<'_> {
                 }
             }
         };
-        if let Some(advice) = foreign::name(&text) {
+        if let Some(member) = self.in_modules(name, false) {
+            message = format!("undefined name `{text}`; did you mean `{member}`?");
+        } else if let Some(advice) = foreign::name(&text) {
             message = format!("undefined name `{text}`; {advice}");
         } else if schema.is_some() && is_builtin_name(&text) {
             let inside = if BARE.contains(&&*text) { "" } else { "..." };
@@ -333,7 +336,12 @@ impl Cx<'_> {
     }
 
     /// What to say of a function that there is not.
-    pub(crate) fn undefined_function(&self, name: &str) -> String {
+    pub(crate) fn undefined_function(&self, name: Symbol) -> String {
+        let member = self.in_modules(name, true);
+        let name = &*self.text(name);
+        if let Some(member) = member {
+            return format!("undefined function `{name}`; did you mean `{member}`?");
+        }
         if let Some(advice) = foreign::function(name) {
             return format!("undefined function `{name}`; {advice}");
         }

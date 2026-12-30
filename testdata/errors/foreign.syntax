@@ -286,7 +286,7 @@ error: a date has an `@` in front, as in `@2026-01-31`; to subtract, write space
 47 | print(sales |> where(day >= 2026-01-31))
    |                             ^^^^^^^^^^
 
-error: expected the path of a file, in quotes, found `lib`
+error: expected the path of a file, in quotes, found `lib`; as in `import "lib/shop.bgo" as shop`
   --> errors/foreign.bgo:48:8
    |
 48 | import lib.bgo

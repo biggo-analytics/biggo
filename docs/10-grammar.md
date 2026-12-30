@@ -49,15 +49,15 @@ comment   = "//" to end of line
 program   = { statement }
 statement = import | type_decl | let | fn_decl | expr
 
-import    = "import" STRING
+import    = "import" STRING [ "as" NAME ]
 type_decl = "type" NAME "=" type
 let       = "let" NAME [ ":" type ] "=" expr
 fn_decl   = "fn" NAME "(" [ param { "," param } [ "," ] ] ")" [ "->" type ] block
 param     = NAME ":" type [ "=" expr ]
 ```
 
-- `import` and `type_decl` are allowed only at the top level of a file, and `import` must come before
-  any other statement
+- `import` and `type_decl` are allowed only at the top level of a file, and `import` must come
+  before any other statement. `as` is a word of the language only here, on the line of the path
 - `fn` followed by `NAME` is a function declaration; `fn` followed by `(` is a lambda (an expression)
 - Statements are separated by newlines. There is no `;`
 
@@ -78,15 +78,15 @@ newlines separate statements/arms again, even when that block is inside parenthe
 
 ```text
 type       = type_atom [ "?" ]
-type_atom  = NAME [ "<" type { "," type } [ "," ] ">" ]
+type_atom  = [ NAME "." ] NAME [ "<" type { "," type } [ "," ] ">" ]
            | "{" [ field_type { "," field_type } [ "," ] ] "}"
            | "fn" "(" [ type { "," type } [ "," ] ] ")" [ "->" type ]
 field_type = NAME ":" type
 ```
 
-- The `NAME`s of the built-in types: `int` `float` `bool` `string` `date` `datetime` `duration` `decimal`
-  (no argument), `list<T>` `table<T>` (one argument), `map<K, V>` (two). Any other name is an alias
-  declared with `type`
+- The `NAME`s of the built-in types: `int` `float` `bool` `string` `date` `datetime` `duration`
+  `decimal` (no argument), `list<T>` `table<T>` (one argument), `map<K, V>` (two). Any other name is
+  an alias declared with `type`, and `name.Type` is one that the file imported `as name` declares
 - A `?` after a function type belongs to the result: `fn() -> int?` is a function that returns `int?`
 
 ## Expressions

@@ -129,7 +129,11 @@ impl Dumper<'_> {
                 parts.push(self.expr(*body));
                 list("fn", parts)
             }
-            StmtKind::Import { path } => list("import", [atom(format!("{path:?}"))]),
+            StmtKind::Import { path, alias, .. } => {
+                let alias = alias.map(|alias| atom(self.name(alias.name)));
+                let path = atom(format!("{path:?}"));
+                list("import", [path].into_iter().chain(alias))
+            }
             StmtKind::Expr(expr) => self.expr(*expr),
         }
     }
@@ -273,9 +277,16 @@ impl Dumper<'_> {
 
     fn ty(&self, ty: &TypeExpr) -> String {
         match &ty.kind {
-            TypeKind::Named { name, args } if args.is_empty() => self.name(*name).to_string(),
-            TypeKind::Named { name, args } => {
-                format!("{}<{}>", self.name(*name), self.types(args))
+            TypeKind::Named { module, name, args } => {
+                let mut named = String::new();
+                if let Some(module) = module {
+                    named = format!("{}.", self.name(module.name));
+                }
+                named.push_str(self.name(name.name));
+                if !args.is_empty() {
+                    named.push_str(&format!("<{}>", self.types(args)));
+                }
+                named
             }
             TypeKind::Record(fields) => {
                 let fields: Vec<String> = fields

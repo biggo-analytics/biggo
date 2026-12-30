@@ -14,7 +14,7 @@ A program is a sequence of *statements*, of which there are 5 kinds:
 
 | Statement | Example |
 | --- | --- |
-| `import` | `import "lib/shapes.bgo"` |
+| `import` | `import "lib/shapes.bgo"`, `import "lib/shapes.bgo" as shapes` |
 | `type` | `type Sale = { region: string, qty: int }` |
 | `let` | `let total = 10` |
 | `fn` | `fn double(n: int) -> int { n * 2 }` |
@@ -893,12 +893,40 @@ print(area(door), area(unit_square))
   before the file that imports it. It runs only once, no matter how many places import it.
 - All the files are checked before the first of them runs, so an error in any of them stops the
   program before it has done anything.
-- All names live in one place (there are no namespaces): names from an imported file, including
-  names from the files that it imports in turn, can be used directly. A name that is declared again
-  later shadows the earlier one.
 - The paths of data files in an imported file are relative to the location of that file itself.
 - A circular import (A imports B, B imports A) is an error, and so is a file larger than 16 MB.
 - `biggo build` also bundles the imported files into the executable.
+
+### A name for the file
+
+`import "path" as name` keeps the names of the file apart from yours. They are reached through the
+name that you give the file, which may be used for a function, a variable or a type:
+
+```biggo
+import "lib/geometry.bgo" as geometry
+
+let area = 25.0
+let rug: geometry.Rect = { width: 2.0, height: 1.5 }
+print(geometry.area(rug), geometry.area(rug) / area)
+print(map([rug, geometry.unit_square], geometry.area))
+```
+
+```text output
+3.0 0.12
+[3.0, 1.0]
+```
+
+It is the better choice for a file that several programs share: it can declare a name more without
+getting in the way of a program that has this name already, and the reader of the program sees where
+a function comes from.
+
+- The name belongs to the file that contains the `import`. Another file that needs `geometry.bgo`
+  imports it itself, and may call it something else. It is still run only once.
+- Without `as`, the files of a program share one scope: the names from an imported file, including
+  those from the files that it imports without `as` in turn, can be used directly. A name that is
+  declared again later shadows the earlier one.
+- A file imported with `as` has a scope of its own. It sees what it declares and imports itself, and
+  nothing of the file that imports it.
 
 ## Names
 

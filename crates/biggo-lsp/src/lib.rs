@@ -443,6 +443,7 @@ fn items(found: &Names) -> Vec<Value> {
     const FUNCTION: u8 = 3;
     const FIELD: u8 = 5;
     const VARIABLE: u8 = 6;
+    const MODULE: u8 = 9;
     const KEYWORD: u8 = 14;
     const STRUCT: u8 = 22;
     let mut items = Vec::new();
@@ -452,6 +453,7 @@ fn items(found: &Names) -> Vec<Value> {
             NameKind::Variable => VARIABLE,
             NameKind::Function => FUNCTION,
             NameKind::Type => STRUCT,
+            NameKind::Module => MODULE,
         };
         // A name that is not a plain word is written in backticks.
         let written = Name(&named.name).to_string();

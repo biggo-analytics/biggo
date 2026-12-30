@@ -234,6 +234,10 @@ fn match_records_and_maps() {
         "import    \"lib/x.bgo\"   // shared\nlet d = 1.50d\nlet t = @2026-01-02T03:04:05",
         "import \"lib/x.bgo\"  // shared\nlet d = 1.50d\nlet t = @2026-01-02T03:04:05\n",
     );
+    check(
+        "import \"x.bgo\"   as  x // shared\nlet p:x . Point=x . origin\nlet q:list<x.`a b` >=[]",
+        "import \"x.bgo\" as x  // shared\nlet p: x.Point = x.origin\nlet q: list<x.`a b`> = []\n",
+    );
 }
 
 #[test]

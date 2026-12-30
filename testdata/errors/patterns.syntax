@@ -88,7 +88,7 @@ error: expected a number, found `"a"`
 20 | let p = match n { -"a" => 1, _ => 2 }
    |                    ^^^
 
-error: expected a field name, found `"x"`; a field has its name without quotes
+error: expected a field name, found `"x"`; a name stands without quotes
   --> errors/patterns.bgo:21:21
    |
 21 | let q = match r { { "x": 1 } => 1, _ => 2 }

@@ -246,10 +246,14 @@ impl<'a> Formatter<'a> {
                 parts.push(self.expr(*body, 0));
                 concat(parts)
             }
-            // The path is kept as written, after one space.
-            StmtKind::Import { .. } => {
-                let path = self.text(stmt.span)["import".len()..].trim();
-                text(format!("import {path}"))
+            StmtKind::Import {
+                path_span, alias, ..
+            } => {
+                let mut import = format!("import {}", self.text(*path_span));
+                if let Some(alias) = alias {
+                    import.push_str(&format!(" as {}", self.text(alias.span)));
+                }
+                text(import)
             }
             StmtKind::Expr(expr) => self.expr(*expr, 0),
         }
@@ -315,11 +319,12 @@ impl<'a> Formatter<'a> {
 
     fn type_expr(&mut self, ty: &TypeExpr) -> Doc {
         match &ty.kind {
-            TypeKind::Named { args, .. } => {
-                // The name is the first word of the type.
-                let whole = self.text(ty.span);
-                let name_len = whole.find('<').unwrap_or(whole.len());
-                let name = text(whole[..name_len].trim_end());
+            TypeKind::Named { module, name, args } => {
+                let mut name = self.text(name.span).to_string();
+                if let Some(module) = module {
+                    name = format!("{}.{name}", self.text(module.span));
+                }
+                let name = text(name);
                 if args.is_empty() {
                     return name;
                 }

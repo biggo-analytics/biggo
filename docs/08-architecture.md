@@ -185,7 +185,10 @@ at fixed positions counted from the base of the frame.
 `Session` (`lib.rs`) ties everything together for one piece of source: parse → parse and type check
 the files pulled in by `import` (each file once, with circular imports detected) → type check →
 compile → run, the imported files first. Nothing runs, in an imported file either, unless every file
-passes.
+passes. Files share the scope of the one that imports them, unless `as` gives them a name: then the
+checker opens an empty scope for the file (`Checker::enter`), and what is in it at the end is the
+`Namespace` behind that name (`modules.rs`).
+
 One session can take several pieces of source in a row, and each piece sees the definitions of the
 earlier ones: the REPL is a session fed one line at a time, and `biggo test` is a session that runs
 the test file and is then fed each `test_x()` in turn.

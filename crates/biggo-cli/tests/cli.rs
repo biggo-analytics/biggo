@@ -741,24 +741,19 @@ fn imports_are_found_from_the_importing_file() {
 #[test]
 fn build_takes_imported_files_along() {
     let dir = scratch("build-imports");
-    let app = dir.join("imports");
-    let (stdout, stderr, code) = biggo(
-        &[
-            "build",
-            "testdata/run/imports.bgo",
-            "-o",
-            app.to_str().unwrap(),
-        ],
-        "",
-    );
-    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", Some(0)));
-    // Where the executable runs there is no `lib/shapes.bgo` to read.
-    let output = Command::new(&app).current_dir(&dir).output().unwrap();
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        snapshot("testdata/run/imports.out")
-    );
-    assert_eq!(output.status.code(), Some(0));
+    for name in ["imports", "imports_with_names"] {
+        let app = dir.join(name);
+        let program = format!("testdata/run/{name}.bgo");
+        let (stdout, stderr, code) = biggo(&["build", &program, "-o", app.to_str().unwrap()], "");
+        assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", Some(0)));
+        // Where the executable runs there is no `lib/shapes.bgo` to read.
+        let output = Command::new(&app).current_dir(&dir).output().unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            snapshot(&format!("testdata/run/{name}.out"))
+        );
+        assert_eq!(output.status.code(), Some(0));
+    }
 }
 
 #[test]

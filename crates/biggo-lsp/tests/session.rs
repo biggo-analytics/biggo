@@ -72,6 +72,7 @@ fn request(id: u32, method: &str, params: Value) -> Value {
 const FUNCTION: u64 = 3;
 const FIELD: u64 = 5;
 const VARIABLE: u64 = 6;
+const MODULE: u64 = 9;
 const KEYWORD: u64 = 14;
 const TYPE: u64 = 22;
 
@@ -710,6 +711,55 @@ fn completion_offers_the_names_of_an_imported_file() {
     ]);
     let items = replies[2]["result"].as_array().unwrap();
     assert_eq!(labels(items, VARIABLE), ["rate"]);
+}
+
+/// After the name of an imported file comes what that file declares.
+#[test]
+fn completion_offers_the_names_behind_the_name_of_a_file() {
+    let shop = "import \"units.bgo\"\ntype Sale = { qty: int }\ntype Rate = { rate: float }\n\
+                let rate = 0.07\nfn total(qty: int) -> int { qty }\n";
+    let offered = |line: &str| {
+        let text = format!("import \"shop.bgo\" as shop\nlet n = 1\n{line}");
+        let (before, after) = text.split_once('$').unwrap();
+        let at = json!({ "line": 2, "character": before.lines().last().unwrap().len() });
+        let place = json!({
+            "textDocument": { "uri": "file:///work/main.bgo" },
+            "position": at,
+        });
+        let mut replies = exchange(vec![
+            open_as("file:///work/units.bgo", "let unit = 1\n"),
+            open_as("file:///work/shop.bgo", shop),
+            open_as("file:///work/main.bgo", &format!("{before}{after}")),
+            request(1, "textDocument/completion", place),
+        ]);
+        match replies.pop().unwrap()["result"].take() {
+            Value::Array(items) => items,
+            other => panic!("{other}"),
+        }
+    };
+    let names = |items: &[Value]| -> Vec<String> {
+        let label = |item: &Value| item["label"].as_str().unwrap().to_string();
+        items.iter().map(label).collect()
+    };
+    for line in [
+        "print(shop.$",
+        "shop.$",
+        "let m = n + shop.ra$te\n",
+        "print(shop.t$(1))\n",
+    ] {
+        assert_eq!(names(&offered(line)), ["rate", "total", "unit"], "{line}");
+    }
+    for line in [
+        "let s: shop.$",
+        "fn f(s: list<shop.S$>) {}\n",
+        "from_rows<shop.S$>([])\n",
+    ] {
+        assert_eq!(names(&offered(line)), ["Rate", "Sale"], "{line}");
+    }
+    // The name of the file stands among the values, the functions and the types.
+    for line in ["print($", "n |> $", "let s: $"] {
+        assert_eq!(labels(&offered(line), MODULE), ["shop"], "{line}");
+    }
 }
 
 #[test]

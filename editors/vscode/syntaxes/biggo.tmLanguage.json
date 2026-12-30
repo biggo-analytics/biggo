@@ -247,6 +247,15 @@
           "match": "\\bimport\\b"
         },
         {
+          "comment": "The name of an imported file, as in import \"shop.bgo\" as shop",
+          "match": "(?<=\")\\s+(as)\\s+(?=[\\p{L}_`])",
+          "captures": {
+            "1": {
+              "name": "keyword.control.import.biggo"
+            }
+          }
+        },
+        {
           "name": "storage.type.biggo",
           "match": "\\b(let|fn|type)\\b"
         },
