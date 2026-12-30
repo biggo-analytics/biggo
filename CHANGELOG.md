@@ -2,7 +2,9 @@
 
 What is new in each version, and what a program that was written for the one before may need.
 
-## Not released yet
+## 0.3.0
+
+31 December 2026.
 
 Results that were wrong without a word are right now. Where biggo cannot know what a program means, it
 stops with an error instead of choosing. So some programs that ran with 0.2.0 stop, each with a message

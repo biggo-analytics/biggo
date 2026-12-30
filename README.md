@@ -5,13 +5,13 @@ A program reads data in as tables, transforms them with pipelines, and prints or
 Everything is type-checked before the program runs, including the name and type of every column,
 and queries run on a columnar engine that uses every core of the machine.
 
-**Status:** the released version is 0.2.0. It works as documented, but the language can still change.
-Its tests run on macOS, Linux and Windows; it has been used by hand on macOS (Apple Silicon) only. See
-the [known limitations](#known-limitations) and the [roadmap](ROADMAP.md).
+**Status:** version 0.3.0. It works as documented, but the language can still change. Its tests
+run on macOS, Linux and Windows; it has been used by hand on macOS (Apple Silicon) only. See the
+[known limitations](#known-limitations) and the [roadmap](ROADMAP.md).
 
-This page and the [documentation](docs) describe the code in this repository, which is ahead of the
-release. [CHANGELOG.md](CHANGELOG.md) lists what is different, under "Not released yet", and the pages
-of 0.2.0 are [at its tag](https://github.com/biggo-analytics/biggo/tree/v0.2.0).
+This page and the [documentation](docs) describe the code in this repository. Where that is ahead of the
+latest release, [CHANGELOG.md](CHANGELOG.md) says what is different, under "Not released yet". The pages
+of a release are at its tag, such as [v0.3.0](https://github.com/biggo-analytics/biggo/tree/v0.3.0).
 
 ```biggo
 type Sale = { date: date, region: string, product: string, qty: int, price: float? }

@@ -30,7 +30,7 @@ measured on 30 December 2026 and can be reproduced with the scripts in [`bench/`
 | --- | --- |
 | Machine | Apple M1 Pro: 8 cores (6 performance + 2 efficiency), 32 GB RAM, internal SSD |
 | System | macOS 27.2.1 |
-| biggo | 0.2.0 with the changes that [CHANGELOG.md](../CHANGELOG.md) lists as not released yet, `cargo build --release` (Rust 1.99.0, thin LTO, `codegen-units = 1`) |
+| biggo | 0.3.0, before the last update of its libraries (see "Since then" below), `cargo build --release` (Rust 1.99.0, thin LTO, `codegen-units = 1`) |
 | Main libraries | arrow 60.0, parquet 60.0, rayon 1.12, rusqlite 0.44 (bundled SQLite) |
 | The other engines | DuckDB 1.5.6 and Polars 2.0.0 on CPython 3.14.7 |
 
@@ -237,9 +237,9 @@ keystroke.
 
 ### Since 0.2.0
 
-The executables of 0.2.0 and of today, run in turns on the same data. Both print the same values.
+The executables of 0.2.0 and 0.3.0, run in turns on the same data. Both print the same values.
 
-| Query | 0.2.0 | Today | 0.2.0, 1 core | Today, 1 core | Memory, 0.2.0 | Memory, today |
+| Query | 0.2.0 | 0.3.0 | 0.2.0, 1 core | 0.3.0, 1 core | Memory, 0.2.0 | Memory, 0.3.0 |
 | --- | --- | --- | --- | --- | --- | --- |
 | q1 filter + group (CSV) | 0.215 s | 0.145 s | 0.924 s | 0.554 s | 272 MB | 234 MB |
 | q2 group into 1 million groups (CSV) | 0.391 s | 0.247 s | 1.411 s | 0.761 s | 534 MB | 455 MB |

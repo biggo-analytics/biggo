@@ -22,7 +22,7 @@ folder, and `BIGGO_VERSION` a certain release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh \
-  | BIGGO_INSTALL="$HOME/bin" BIGGO_VERSION=v0.2.0 sh
+  | BIGGO_INSTALL="$HOME/bin" BIGGO_VERSION=v0.3.0 sh
 ```
 
 For Windows, download `biggo-x86_64-pc-windows-msvc.zip` from the
@@ -31,10 +31,10 @@ of your `PATH`.
 
 biggo is a single executable. You do not need to install a database or any other library.
 
-These pages describe the code in the repository, which is ahead of the latest release, 0.2.0. To have all
-that is described here, [build it yourself](#build-it-yourself). [Changes](../CHANGELOG.md) lists what is
-different, and the pages of 0.2.0 are
-[at its tag](https://github.com/biggo-analytics/biggo/tree/v0.2.0/docs).
+These pages describe the code in the repository. Where that is ahead of the latest release,
+[Changes](../CHANGELOG.md) says what is different, under "Not released yet". To have that too,
+[build it yourself](#build-it-yourself). The pages of a release are at its tag, such as
+[v0.3.0](https://github.com/biggo-analytics/biggo/tree/v0.3.0/docs).
 
 ### Build it yourself
 
@@ -164,7 +164,7 @@ and functions that you declare stay available until you exit:
 
 ```text
 $ biggo repl
-biggo 0.2.0 (:help for commands, Ctrl-D to exit)
+biggo 0.3.0 (:help for commands, Ctrl-D to exit)
 >> let x = 2
 >> x * 21
 42

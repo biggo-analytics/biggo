@@ -45,6 +45,10 @@ jobs:
             echo "tag $GITHUB_REF_NAME does not match version $version in Cargo.toml" >&2
             exit 1
           fi
+          if ! grep -qx "## $version" CHANGELOG.md; then
+            echo "CHANGELOG.md has no section $version" >&2
+            exit 1
+          fi
       - name: Build
         run: cargo build --release --locked --target ${{ matrix.target }} -p biggo-cli
       - name: Pack the archive
@@ -93,5 +97,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          version="${GITHUB_REF_NAME#v}"
+          python3 .github/release-notes.py "$version" > notes.md
           gh release create "$GITHUB_REF_NAME" archives/* install.sh \
-            --title "biggo ${GITHUB_REF_NAME#v}" --generate-notes
+            --title "biggo $version" --notes-file notes.md

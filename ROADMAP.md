@@ -3,9 +3,9 @@
 This document says what biggo can do today, lists everything it still needs, and gives the order
 in which that will be built.
 
-- The released version is **0.2.0**, the first with prebuilt executables. What `main` has beyond it
-  is in [CHANGELOG.md](CHANGELOG.md), under "Not released yet". Until 1.0, the language and the
-  commands can change without staying compatible with earlier versions.
+- The released version is **0.3.0**. What `main` has beyond it is in [CHANGELOG.md](CHANGELOG.md),
+  under "Not released yet". Until 1.0, the language and the commands can change without staying
+  compatible with earlier versions.
 - Work is listed in the order it will be done. There are **no dates**, and the order can change
   with the problems people actually run into.
 - An item that is ticked is done. Every other item is something the code does **not** do today.
