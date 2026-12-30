@@ -1,0 +1,83 @@
+error: `<>` is written `!=`
+ --> errors/generics.bgo:2:5
+  |
+2 | fn a<>(x: int) { x }
+  |     ^^
+
+error: expected `(`, found `<>`
+ --> errors/generics.bgo:2:5
+  |
+2 | fn a<>(x: int) { x }
+  |     ^^
+
+error: expected `(`, found `[`; names for types stand in `<` and `>`, as in `fn first<T>(xs: list<T>)`
+ --> errors/generics.bgo:3:5
+  |
+3 | fn b[T](x: T) -> T { x }
+  |     ^
+
+error: expected `,` or `>`, found `:`; it stands for any type that the function can work with, without a condition
+ --> errors/generics.bgo:4:7
+  |
+4 | fn c<T: int>(x: T) -> T { x }
+  |       ^
+
+error: expected `,` or `>`, found `<`
+ --> errors/generics.bgo:5:10
+  |
+5 | fn d<list<T>>(x: T) -> T { x }
+  |          ^
+
+error: expected `,` or `>`, found `(`
+ --> errors/generics.bgo:6:7
+  |
+6 | fn e<T(x: T) -> T { x }
+  |       ^
+
+error: expected a name for a type, such as `T`, found `"T"`
+ --> errors/generics.bgo:8:6
+  |
+8 | fn g<"T">(x: T) -> T { x }
+  |      ^^^
+
+error: expected a function name, found `<`; names for types follow the name of a function, as in `fn first<T>(xs: list<T>)`
+ --> errors/generics.bgo:9:4
+  |
+9 | fn <T>h(x: T) -> T { x }
+  |    ^
+
+error: expected `=`, found `<`; only a function has names for types, as in `fn first<T>(xs: list<T>)`
+  --> errors/generics.bgo:10:10
+   |
+10 | type Pair<T> = { a: T, b: T }
+   |          ^
+
+error: expected `(`, found `<`; names for types follow the name of a function, as in `fn first<T>(xs: list<T>)`
+  --> errors/generics.bgo:11:11
+   |
+11 | let i = fn<T>(x: T) { x }
+   |           ^
+
+error: expected `(`, found `{`
+  --> errors/generics.bgo:12:8
+   |
+12 | fn j<T>{ 1 }
+   |        ^
+
+error: comparison operators cannot be chained; use `and` to combine them
+  --> errors/generics.bgo:13:18
+   |
+13 | let k = first<int>[1]
+   |                  ^
+
+error: expected `(`, found `l`
+  --> errors/generics.bgo:14:16
+   |
+14 | template<T> fn l(x: T) { x }
+   |                ^
+
+error: `<>` is written `!=`
+  --> errors/generics.bgo:15:15
+   |
+15 | print(first_of<>([1]))
+   |               ^^

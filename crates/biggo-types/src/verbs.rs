@@ -10,13 +10,14 @@ use biggo_plan::{
     Zone, dates, source, text,
 };
 use biggo_syntax::Span;
-use biggo_syntax::ast::{self, BinaryOp, Date, ExprId};
+use biggo_syntax::ast::{self, BinaryOp, Date, ExprId, Ident};
 
 use crate::check::{ArgSrc, Call, Cx, FnHint, NameKind, Named, Place, coerce};
 use crate::guards::When;
 use crate::hir::{Builtin, Callee, Expr, ExprKind, TableExpr};
 use crate::names::{self, find_in_quotes, in_quotes, instead};
 use crate::ty::{Grouped, Type};
+use crate::uses::Meaning;
 
 /// A table whose columns can be named by the expression being checked.
 pub(crate) struct ColumnScope {
@@ -130,6 +131,12 @@ const VERBS: [&str; 92] = [
     "asc",
     "count",
 ];
+
+/// Whether values of type `ty` hold others: a list, a record or a map.
+fn is_whole(ty: &Type) -> bool {
+    let inner = ty.split_null().0;
+    matches!(inner, Type::List(_) | Type::Record(_) | Type::Map(..))
+}
 
 /// The name of every built-in function, in alphabetical order, for the tools that list or
 /// highlight them.
@@ -752,7 +759,7 @@ impl Cx<'_> {
             self.error(span, message);
             return None;
         };
-        self.offer_columns(span, schema);
+        self.offer_columns(value, schema);
         let text = self.text(*name);
         let field = schema.field(&text).cloned();
         if field.is_none() {
@@ -761,16 +768,22 @@ impl Cx<'_> {
         field
     }
 
-    /// Keeps the columns of `schema` as what can be written at `span`, if that is the place
-    /// asked for.
-    pub(crate) fn offer_columns(&mut self, span: Span, schema: &Schema) {
+    /// Keeps the columns of `schema` as what can be written in place of `value`, if that is
+    /// the place asked for, and notes which of them stands there.
+    pub(crate) fn offer_columns(&mut self, value: ExprId, schema: &Schema) {
+        let span = self.ast.span(value);
         if self.asked_at(span) && self.names.is_none() {
-            let columns = schema.fields.iter().map(|field| Named {
-                name: field.name.clone(),
-                kind: NameKind::Column,
-                ty: Type::from_col(field.ty),
+            let columns = schema.fields.iter().map(|field| {
+                let ty = Type::from_col(field.ty);
+                Named::new(field.name.clone(), NameKind::Column, &ty)
             });
             self.offer(Place::Member, columns.collect());
+        }
+        if let ast::Expr::Name(name) = self.ast.expr(value)
+            && let Some(field) = schema.field(&self.text(*name))
+        {
+            let name = Ident { name: *name, span };
+            self.note(name, None, Meaning::Column(Type::from_col(field.ty)));
         }
     }
 
@@ -3321,7 +3334,7 @@ impl Cx<'_> {
     }
 
     /// A condition that is false where `test` is null. `None` if `test` is an error.
-    fn null_is_false(&mut self, test: Expr) -> Option<Expr> {
+    pub(crate) fn null_is_false(&mut self, test: Expr) -> Option<Expr> {
         let span = test.span;
         match &test.ty {
             Type::Bool => Some(test),
@@ -3430,6 +3443,10 @@ impl Cx<'_> {
                     }
                 }
                 return Expr::new(ExprKind::Scalar(func, args), Type::Str, call.span);
+            }
+            // Of a record or a list, too, one can ask whether it is null.
+            ScalarFn::IsNull if matches!(&args[..], [arg] if is_whole(&arg.ty)) => {
+                return Expr::new(ExprKind::Scalar(func, args), Type::Bool, call.span);
             }
             ScalarFn::NullIf => return self.null_if(call, args),
             ScalarFn::Recode => return self.recode(call, args),

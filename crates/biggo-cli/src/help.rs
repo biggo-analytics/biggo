@@ -43,12 +43,21 @@ fn names(signatures: &str) -> impl Iterator<Item = &str> {
 /// The section whose rows are about the words and signs of the language, not functions.
 const SYNTAX: &str = "Keywords and operators";
 
-/// Whether the first cell of a row of `SYNTAX` has the keyword or the operator `name` in it.
-fn has_symbol(forms: &str, name: &str) -> bool {
-    let symbol = TokenKind::of_word(name) != TokenKind::Ident
-        || !name.contains(|ch: char| ch.is_alphanumeric());
-    let mut code = forms.split('`').skip(1).step_by(2);
-    symbol && code.any(|code| code.split([' ', '(']).any(|word| word == name))
+/// The keywords, the operators and the quotes in the first cell of a row of `SYNTAX`.
+fn symbols(forms: &str) -> impl Iterator<Item = &str> {
+    let code = forms.split('`').skip(1).step_by(2);
+    code.flat_map(|code| code.split([' ', '(', ',']))
+        .filter_map(|word| {
+            // `f"{x}` begins with the quotes of a string, `f"`.
+            let letter = usize::from(word.starts_with(['f', 'r']));
+            let quotes = word[letter..].chars().take_while(|ch| *ch == '"').count();
+            if quotes > 0 {
+                return Some(&word[..letter + quotes]);
+            }
+            let known = TokenKind::of_word(word) != TokenKind::Ident;
+            let sign = !word.is_empty() && !word.contains(|ch: char| ch.is_alphanumeric());
+            (known || sign).then_some(word)
+        })
 }
 
 /// The rows of the reference that describe functions, or the words and signs of the language:
@@ -73,8 +82,8 @@ fn rows() -> impl Iterator<Item = (&'static str, Vec<String>, Vec<String>)> {
     })
 }
 
-/// A cell as it is shown on a terminal: without the marks of code, and of a link only its text.
-fn plain(cell: &str) -> String {
+/// A cell with only the text of its links.
+fn unlinked(cell: &str) -> String {
     let mut text = String::new();
     let mut rest = cell;
     while let Some((before, link)) = rest.split_once('[') {
@@ -93,7 +102,33 @@ fn plain(cell: &str) -> String {
         rest = after;
     }
     text.push_str(rest);
-    text.replace('`', "")
+    text
+}
+
+/// A cell as it is shown on a terminal: without the marks of code, and of a link only its text.
+fn plain(cell: &str) -> String {
+    unlinked(cell).replace('`', "")
+}
+
+/// What the reference says about the built-in function `name`, in Markdown for an editor.
+pub fn markdown(name: &str) -> Option<String> {
+    let rows = rows().filter(|(section, _, row)| {
+        *section != SYNTAX && names(&row[0]).any(|found| found == name)
+    });
+    let entries = rows.map(|(_, headings, row)| {
+        let forms: Vec<&str> = row[0].split('`').skip(1).step_by(2).collect();
+        let mut text = format!("```biggo\n{}\n```", forms.join("\n"));
+        for (heading, cell) in headings.iter().zip(&row).skip(1) {
+            let cell = unlinked(cell);
+            match heading.as_str() {
+                "Takes" | "Returns" => text.push_str(&format!("\n\n{heading}: {cell}")),
+                _ => text.push_str(&format!("\n\n{cell}")),
+            }
+        }
+        text
+    });
+    let entries: Vec<String> = entries.collect();
+    (!entries.is_empty()).then(|| entries.join("\n\n---\n\n"))
 }
 
 /// What the reference says about the built-in function `name`, or about a keyword or an
@@ -103,7 +138,7 @@ pub fn entry(name: &str) -> Option<String> {
     let mut last = "";
     for (section, headings, row) in rows() {
         let found = match section {
-            SYNTAX => has_symbol(&row[0], name),
+            SYNTAX => symbols(&row[0]).any(|symbol| symbol == name),
             _ => names(&row[0]).any(|found| found == name),
         };
         if !found {
@@ -150,17 +185,11 @@ pub fn list() -> String {
     for (section, rows) in groups() {
         let mut found: Vec<&str> = Vec::new();
         for row in &rows {
-            let code = row[0].split('`').skip(1).step_by(2);
-            let syntax = code
-                .flat_map(|code| code.split([' ', '(', ',']))
-                .filter(|word| {
-                    let known = TokenKind::of_word(word) != TokenKind::Ident;
-                    let sign = !word.is_empty() && !word.contains(|ch: char| ch.is_alphanumeric());
-                    let filler = ["=", "{", "}", "...", "=>", "->", ")", "|", "_"];
-                    known || sign && !filler.contains(word)
-                });
+            let filler = ["=", "{", "}", "...", "=>", "->", ")", "|", "_", "\""];
             let words: Vec<&str> = match section {
-                SYNTAX => syntax.collect(),
+                SYNTAX => symbols(&row[0])
+                    .filter(|symbol| !filler.contains(symbol))
+                    .collect(),
                 _ => names(&row[0]).collect(),
             };
             for name in words {
@@ -252,6 +281,22 @@ mod tests {
     }
 
     #[test]
+    fn an_editor_gets_markdown() {
+        let entry = markdown("split_part").unwrap();
+        assert!(
+            entry.starts_with("```biggo\nsplit_part("),
+            "a block of code first: {entry}"
+        );
+        // No link leads anywhere from an editor.
+        for name in biggo_types::builtin_names() {
+            let entry = markdown(name).unwrap();
+            assert!(!entry.contains("](") && !entry.contains("\\|"), "{entry}");
+        }
+        assert_eq!(markdown("match"), None);
+        assert_eq!(markdown("nonesuch"), None);
+    }
+
+    #[test]
     fn a_cell_names_the_functions_it_describes() {
         let found: Vec<&str> = names("`trim(s)`, `trim(s, chars)`").collect();
         assert_eq!(found, ["trim", "trim"]);
@@ -280,7 +325,8 @@ mod tests {
     #[test]
     fn the_words_and_signs_of_the_language_have_entries() {
         let signs = [
-            "??", "|>", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=",
+            "??", "|>", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "f\"", "r\"",
+            "\"\"\"", "f\"\"\"",
         ];
         let words = TokenKind::KEYWORDS.iter().map(|(word, _)| *word);
         for name in words.chain(signs) {

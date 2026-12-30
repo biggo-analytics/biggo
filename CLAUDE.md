@@ -29,9 +29,11 @@ cargo test -p biggo-cli --test docs                      # the programs in READM
 cargo test -p biggo-cli --test cli fmt_rewrites          # one test by name
 ```
 
-- The two `survives_*` tests rerun every example program with each prefix and each deleted character.
-  Run them after a change to the lexer, parser, checker or VM. Their time grows with the square of a
-  program's length, so keep programs in `testdata/` short.
+- The two `survives_*` tests rerun every example program with each prefix and each deleted
+  character. Run them after a change to the lexer, parser, checker or VM. Their time grows with the
+  square of a program's length, so keep programs in `testdata/` short. And no function there may
+  double a list as it calls itself: with one character missing it never ends, and takes all the
+  memory of the computer.
 - The type checker, the optimizer, and the engine's aggregation, windows and expressions have almost no
   unit tests. Whole programs test them: in `testdata/`, `docs/`, `biggo-eval/src/tests.rs`,
   `biggo-cli/tests/cli.rs`, and random ones in `biggo-eval/tests/pipelines.rs`.
@@ -120,6 +122,8 @@ through a new variant. It says nothing about these:
   VS Code grammar, the table "Keywords and operators" of docs/06, and docs/02 and docs/10. A new way to
   write a chain that gets no deeper brackets has to count its links (`MAX_LINKS`), which the stacks of
   all threads (`WORKER_STACK`) are sized for.
+- **A new place where a name is declared or used** has to note it (`note_declared` and `note_name`
+  in `uses.rs`), or an editor shows nothing there.
 - **`Expr::error` in the checker** must come with a diagnostic, or the bytecode compiler panics.
 
 A pipeline means what it gives when every step is collected. The optimizer may leave out an error, but

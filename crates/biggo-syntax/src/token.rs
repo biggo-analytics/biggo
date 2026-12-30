@@ -5,7 +5,14 @@ pub enum TokenKind {
     Ident,
     Int,
     Float,
+    /// A string literal of any form, unless values stand in it.
     Str,
+    /// `f"text {`: a string up to its first value.
+    FStrStart,
+    /// `} text {`, between two values of a string.
+    FStrMiddle,
+    /// `} text"`, after the last value of a string.
+    FStrEnd,
     /// `19.99d`
     Decimal,
     /// `@2026-01-01` or `@2026-01-01T10:30:00`

@@ -209,7 +209,8 @@ fn instead(command: &str) -> String {
 }
 
 fn serve_editor() -> io::Result<()> {
-    biggo_lsp::serve(BufReader::new(io::stdin()), io::stdout().lock())
+    let input = BufReader::new(io::stdin());
+    biggo_lsp::serve(input, io::stdout().lock(), help::markdown)
 }
 
 /// The name that stands for standard input where a file is expected.

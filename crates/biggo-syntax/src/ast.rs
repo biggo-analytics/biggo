@@ -79,14 +79,20 @@ pub enum StmtKind {
     },
     Fn {
         name: Ident,
+        /// The `T` of `fn first<T>(xs: list<T>) -> T?`: names for types that a call decides on.
+        type_params: Vec<Ident>,
         params: Vec<Param>,
         ret: Option<TypeExpr>,
         /// Always a `Block`.
         body: ExprId,
     },
-    /// `import "path"`: the definitions of another file.
+    /// `import "path"`: the definitions of another file. With `as name` they are only reached
+    /// through that name, as in `name.area(...)`.
     Import {
         path: Arc<str>,
+        /// Where the path stands, with its quotes.
+        path_span: Span,
+        alias: Option<Ident>,
     },
     Expr(ExprId),
 }
@@ -104,6 +110,12 @@ pub enum Expr {
     Int(i64),
     Float(f64),
     Str(Arc<str>),
+    /// `f"{n} of {total}"`: a string with values in it. There is one text more than there are
+    /// values: the one before each, and the one after the last.
+    Interpolated {
+        texts: Vec<Arc<str>>,
+        values: Vec<ExprId>,
+    },
     Bool(bool),
     Null,
     Date(Date),
@@ -179,19 +191,44 @@ pub struct LambdaParam {
     pub ty: Option<TypeExpr>,
 }
 
-/// `pattern | pattern => body`
+/// `pattern | pattern if guard => body`
 #[derive(Debug)]
 pub struct MatchArm {
+    /// One of them has to match; there is at least one.
     pub patterns: Vec<Pattern>,
+    pub guard: Option<ExprId>,
     pub body: ExprId,
 }
 
 #[derive(Debug)]
-pub enum Pattern {
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum PatternKind {
     /// `_`, which matches anything.
-    Wildcard(Span),
+    Wildcard,
+    /// A name, which matches anything and stands for it in the guard and the body.
+    Name(Symbol),
     /// A literal to compare with.
     Value(ExprId),
+    /// `1 to 5`: the literals at both ends match too.
+    Range(ExprId, ExprId),
+    /// `< 5`, `<= 5`, `> 5` or `>= 5`, with a literal.
+    Compare(BinaryOp, ExprId),
+    /// `{ name: pattern, name }`: a record whose fields match.
+    Record(Vec<FieldPattern>),
+}
+
+/// `name: pattern | pattern` in the pattern of a record. `name` alone is short for
+/// `name: name`.
+#[derive(Debug)]
+pub struct FieldPattern {
+    pub name: Ident,
+    /// Empty where the name stands alone.
+    pub patterns: Vec<Pattern>,
 }
 
 /// A call argument, named when written as `name = value`.
@@ -360,8 +397,13 @@ pub struct TypeExpr {
 
 #[derive(Debug)]
 pub enum TypeKind {
-    /// `int`, `Sale`, `list<int>`, `table<Sale>`
-    Named { name: Symbol, args: Vec<TypeExpr> },
+    /// `int`, `Sale`, `list<int>`, `table<Sale>`, and `shop.Sale` for a type of a file that
+    /// was imported as `shop`.
+    Named {
+        module: Option<Ident>,
+        name: Ident,
+        args: Vec<TypeExpr>,
+    },
     /// `{ region: string, qty: int }`
     Record(Vec<FieldType>),
     /// `T?`

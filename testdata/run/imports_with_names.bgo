@@ -1,0 +1,36 @@
+// A file under a name: its own names stay out of the way.
+import "lib/shop.bgo" as shop
+import "lib/shapes.bgo"
+import "lib/shapes.bgo" as shapes
+import "lib/units.bgo" as units
+
+let rate = 0.5
+let shop_rate = shop.rate
+print(rate, shop.rate, shop_rate, shop.regions[0], unit, units.unit)
+
+// Its functions, called in every way there is.
+let sale: shop.Sale = { region: "east", price: 10.0, qty: 2 }
+print(shop.area(sale), area({ width: 2, height: 3 }), shapes.area(shapes.unit_square))
+print(shop.total(10.0, qty = 2), shop.total(10.0, 2, discount = 0.5), 10.0 |> shop.total(3))
+print(map([10.0, 20.0], shop.taxed), shop.taxed(1.0), map([sale], shop.area))
+let total = shop.total
+print(total(1.0, 1, 0.0))
+
+// On columns, and as the source of a table.
+fn both(sales: table<shop.Sale>) {
+  sales
+    |> derive(total = shop.total(price, qty), taxed = price * (1 + shop.rate), other = rate * qty)
+}
+print(shop.sales() |> both())
+print(
+  shop.sales()
+    |> pivot(region, shop.regions, sum(qty))
+    |> derive(shop = north)
+    |> derive(t = shop.rate * shop),
+)
+
+// A variable of a function hides the file, and nothing else does.
+fn hidden(shop: { rate: int }) -> int { shop.rate + map([1], fn(rate) { rate + shop.rate })[0] }
+print(hidden({ rate: 5 }))
+let lists: list<shapes.Rect?> = [null, shapes.unit_square]
+print(lists)

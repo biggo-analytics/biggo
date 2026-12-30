@@ -4,8 +4,8 @@
 mod doc;
 
 use biggo_syntax::ast::{
-    Arg, Ast, BinaryOp, Expr, ExprId, MatchArm, Pattern, Stmt, StmtKind, TypeExpr, TypeKind,
-    UnaryOp,
+    Arg, Ast, BinaryOp, Expr, ExprId, MatchArm, Pattern, PatternKind, Stmt, StmtKind, TypeExpr,
+    TypeKind, UnaryOp,
 };
 use biggo_syntax::{Diagnostic, Interner, Span};
 
@@ -19,10 +19,11 @@ pub fn format(source: &str) -> Result<String, Vec<Diagnostic>> {
     if !parsed.diagnostics.is_empty() {
         return Err(parsed.diagnostics);
     }
+    let comments = outside_strings(&parsed.comments, &parsed.ast);
     let mut formatter = Formatter {
         src: source,
         ast: &parsed.ast,
-        comments: &parsed.comments,
+        comments: &comments,
         next_comment: 0,
     };
     let file_end = source.len() as u32;
@@ -33,6 +34,26 @@ pub fn format(source: &str) -> Result<String, Vec<Diagnostic>> {
     } else {
         formatted
     })
+}
+
+/// The comments but for those in the values of a string, which is kept as it is written.
+fn outside_strings(comments: &[Span], ast: &Ast) -> Vec<Span> {
+    let strings = ast
+        .expr_ids()
+        .filter(|id| matches!(ast.expr(*id), Expr::Interpolated { .. }));
+    let mut strings: Vec<Span> = strings.map(|id| ast.span(id)).collect();
+    strings.sort_by_key(|string| string.start);
+    let mut strings = strings.into_iter().peekable();
+    // How far the strings reach that begin before a comment.
+    let mut reached = 0;
+    let mut outside = comments.to_vec();
+    outside.retain(|comment| {
+        while let Some(string) = strings.next_if(|string| string.start < comment.start) {
+            reached = reached.max(string.end);
+        }
+        reached <= comment.start
+    });
+    outside
 }
 
 /// How tightly an expression holds together: an operand whose strength is below what its
@@ -96,11 +117,12 @@ impl<'a> Formatter<'a> {
     /// The comment that follows `after` on the same line, as text for the end of that line.
     fn trailing_comment(&mut self, after: u32) -> Option<Doc> {
         let comment = self.peek_comment()?;
-        // Only what closes brackets may stand between: code there has its own claim on it.
+        // Only what closes brackets, or parts one item from the next, may stand between: code
+        // there has its own claim on it.
         let between = self.src.get(after as usize..comment.start as usize)?;
         if !between
             .chars()
-            .all(|c| matches!(c, ' ' | '\t' | ')' | ']' | '}' | ','))
+            .all(|c| matches!(c, ' ' | '\t' | ')' | ']' | '}' | ',' | '|'))
         {
             return None;
         }
@@ -187,6 +209,7 @@ impl<'a> Formatter<'a> {
             ]),
             StmtKind::Fn {
                 name,
+                type_params,
                 params,
                 ret,
                 body,
@@ -212,10 +235,12 @@ impl<'a> Formatter<'a> {
                     }
                     concat(parts)
                 });
-                let mut parts = vec![
-                    text(format!("fn {}", self.text(name.span))),
-                    self.list("(", params, ")", false),
-                ];
+                let mut head = format!("fn {}", self.text(name.span));
+                if !type_params.is_empty() {
+                    let names = type_params.iter().map(|param| self.text(param.span));
+                    head.push_str(&format!("<{}>", names.collect::<Vec<_>>().join(", ")));
+                }
+                let mut parts = vec![text(head), self.list("(", params, ")", false)];
                 if let Some(ret) = ret {
                     parts.push(text(" -> "));
                     parts.push(self.type_expr(ret));
@@ -224,10 +249,14 @@ impl<'a> Formatter<'a> {
                 parts.push(self.expr(*body, 0));
                 concat(parts)
             }
-            // The path is kept as written, after one space.
-            StmtKind::Import { .. } => {
-                let path = self.text(stmt.span)["import".len()..].trim();
-                text(format!("import {path}"))
+            StmtKind::Import {
+                path_span, alias, ..
+            } => {
+                let mut import = format!("import {}", self.text(*path_span));
+                if let Some(alias) = alias {
+                    import.push_str(&format!(" as {}", self.text(alias.span)));
+                }
+                text(import)
             }
             StmtKind::Expr(expr) => self.expr(*expr, 0),
         }
@@ -293,11 +322,12 @@ impl<'a> Formatter<'a> {
 
     fn type_expr(&mut self, ty: &TypeExpr) -> Doc {
         match &ty.kind {
-            TypeKind::Named { args, .. } => {
-                // The name is the first word of the type.
-                let whole = self.text(ty.span);
-                let name_len = whole.find('<').unwrap_or(whole.len());
-                let name = text(whole[..name_len].trim_end());
+            TypeKind::Named { module, name, args } => {
+                let mut name = self.text(name.span).to_string();
+                if let Some(module) = module {
+                    name = format!("{}.{name}", self.text(module.span));
+                }
+                let name = text(name);
                 if args.is_empty() {
                     return name;
                 }
@@ -360,6 +390,43 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// The lines of a string in `"""`, the first one with the quotes that open it and the last
+    /// one with those that close it, each without the space that is there for the program's
+    /// sake. `None` for any other string, and for one whose values have lines with less space.
+    fn string_lines(&self, id: ExprId) -> Option<Vec<&'a str>> {
+        if !matches!(self.ast.expr(id), Expr::Str(_) | Expr::Interpolated { .. }) {
+            return None;
+        }
+        let written = self.text(self.ast.span(id));
+        if !written.trim_start_matches(['r', 'f']).starts_with("\"\"\"") {
+            return None;
+        }
+        let (first, rest) = written.split_once('\n')?;
+        let space = rest.rsplit('\n').next()?.strip_suffix("\"\"\"")?;
+        let mut lines = vec![first.trim_end()];
+        for line in rest.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            lines.push(match line.strip_prefix(space) {
+                Some(line) => line,
+                None if line.trim().is_empty() => "",
+                None => return None,
+            });
+        }
+        Some(lines)
+    }
+
+    /// A string, which is kept as it is written. The lines of one in `"""` go one level further
+    /// in than the line that it begins in. As the closing quotes go with them, the text stays
+    /// the same.
+    fn string(&self, id: ExprId) -> Doc {
+        let Some(lines) = self.string_lines(id) else {
+            return text(self.text(self.ast.span(id)));
+        };
+        // An empty line gets no space, not even that of the lines around it.
+        let line = |line: &str| concat((!line.is_empty()).then(|| text(line)));
+        indent(join(lines.into_iter().map(line), || Doc::HardLine))
+    }
+
     /// Whether the expression is directly inside parentheses in the source.
     fn is_parenthesized(&self, id: ExprId) -> bool {
         let span = self.ast.span(id);
@@ -373,9 +440,9 @@ impl<'a> Formatter<'a> {
         let span = ast.span(id);
         match ast.expr(id) {
             // Literals and names are kept exactly as written.
+            Expr::Str(_) | Expr::Interpolated { .. } => self.string(id),
             Expr::Int(_)
             | Expr::Float(_)
-            | Expr::Str(_)
             | Expr::Bool(_)
             | Expr::Null
             | Expr::Date(_)
@@ -495,7 +562,8 @@ impl<'a> Formatter<'a> {
                     let types = type_args.iter().map(|ty| self.type_expr(ty)).collect();
                     parts.push(self.list("<", types, ">", false));
                 }
-                if let Some(hugged) = self.hugged_args(args) {
+                let hugged = self.hugged_args(args);
+                if let Some(hugged) = hugged.or_else(|| self.args_around_lines(span, args)) {
                     parts.push(hugged);
                     return concat(parts);
                 }
@@ -584,24 +652,54 @@ impl<'a> Formatter<'a> {
         Some(concat(parts))
     }
 
+    /// The arguments of a call one of which is a string in `"""`, as in `query(db, """`: the
+    /// others stay on the lines of its quotes, if they are short enough for that.
+    fn args_around_lines(&mut self, call: Span, args: &[Arg]) -> Option<Doc> {
+        const WIDTH_BESIDE: usize = 60;
+        let mut strings = args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| self.string_lines(arg.value).is_some());
+        let (at, string) = strings.next()?;
+        if strings.next().is_some() || self.has_comment_before(call.end) {
+            return None;
+        }
+        let string = self.ast.span(string.value);
+        let start = |arg: &Arg| match arg.name {
+            Some(name) => name.span.start,
+            None => self.extent(arg.value).0,
+        };
+        let before = self.text(Span::new(start(&args[0]), string.start));
+        let after = self.text(Span::new(string.end, call.end));
+        let short = |beside: &str| !beside.contains('\n') && beside.chars().count() <= WIDTH_BESIDE;
+        // A comma after the last argument may stand on a line of its own with the bracket.
+        let last = at + 1 == args.len();
+        if !short(before) || !(last || short(after)) {
+            return None;
+        }
+        let args = args.iter().map(|arg| {
+            let value = self.expr(arg.value, 0);
+            match arg.name {
+                Some(name) => concat([text(format!("{} = ", self.text(name.span))), value]),
+                None => value,
+            }
+        });
+        let args: Vec<Doc> = args.collect();
+        Some(concat([text("("), join(args, || text(", ")), text(")")]))
+    }
+
     /// A `match`: its arms one per line, with the comments written among them.
     fn match_expr(&mut self, span: Span, scrutinee: ExprId, arms: &[MatchArm]) -> Doc {
-        let ast = self.ast;
         let head = concat([text("match "), self.expr(scrutinee, 0), text(" {")]);
         let mut lines = Vec::new();
         for arm in arms {
-            let start = match &arm.patterns[0] {
-                Pattern::Wildcard(span) => span.start,
-                Pattern::Value(value) => ast.span(*value).start,
-            };
             lines.push(Doc::HardLine);
-            lines.extend(self.own_line_comments(start));
-            let patterns = arm.patterns.iter().map(|pattern| match pattern {
-                Pattern::Wildcard(_) => text("_"),
-                Pattern::Value(value) => self.expr(*value, 0),
-            });
-            let patterns: Vec<Doc> = patterns.collect();
-            lines.push(join(patterns, || text(" | ")));
+            lines.extend(self.own_line_comments(arm.patterns[0].span.start));
+            lines.push(self.patterns(&arm.patterns));
+            if let Some(guard) = arm.guard {
+                lines.push(text(" if "));
+                lines.push(self.expr(guard, 0));
+            }
             lines.push(text(" => "));
             lines.push(self.expr(arm.body, 0));
             lines.extend(self.trailing_comment(self.extent(arm.body).1));
@@ -615,6 +713,56 @@ impl<'a> Formatter<'a> {
             lines.pop();
         }
         concat([head, indent(concat(lines)), Doc::HardLine, text("}")])
+    }
+
+    /// The patterns of an arm or of a field, each on a line of its own if they do not fit on
+    /// one.
+    fn patterns(&mut self, patterns: &[Pattern]) -> Doc {
+        let mut parts = Vec::with_capacity(patterns.len());
+        for (index, pattern) in patterns.iter().enumerate() {
+            if index > 0 {
+                parts.push(Doc::Line);
+                parts.extend(self.own_line_comments(pattern.span.start));
+                parts.push(text("| "));
+            }
+            parts.push(self.pattern(pattern));
+            if index + 1 < patterns.len() {
+                parts.extend(self.trailing_comment(pattern.span.end));
+            }
+        }
+        group(indent(concat(parts)))
+    }
+
+    fn pattern(&mut self, pattern: &Pattern) -> Doc {
+        match &pattern.kind {
+            PatternKind::Wildcard | PatternKind::Name(_) => text(self.text(pattern.span)),
+            PatternKind::Value(value) => self.expr(*value, 0),
+            PatternKind::Range(low, high) => {
+                concat([self.expr(*low, 0), text(" to "), self.expr(*high, 0)])
+            }
+            PatternKind::Compare(op, value) => {
+                concat([text(format!("{} ", op.symbol())), self.expr(*value, 0)])
+            }
+            PatternKind::Record(fields) => {
+                let end = |patterns: &[Pattern]| patterns.last().map(|pattern| pattern.span.end);
+                let spans: Vec<(u32, u32)> = fields
+                    .iter()
+                    .map(|field| {
+                        let name = field.name.span;
+                        (name.start, end(&field.patterns).unwrap_or(name.end))
+                    })
+                    .collect();
+                let fields = self.items(&spans, pattern.span.end - 1, |this, index| {
+                    let field = &fields[index];
+                    let name = text(this.text(field.name.span));
+                    match field.patterns.is_empty() {
+                        true => name,
+                        false => concat([name, text(": "), this.patterns(&field.patterns)]),
+                    }
+                });
+                self.list("{", fields, "}", true)
+            }
+        }
     }
 
     /// Where an expression starts and ends in the source, including any parentheses that the

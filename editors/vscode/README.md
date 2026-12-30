@@ -4,12 +4,14 @@ Editor support for biggo programs (`.bgo` files):
 
 - syntax highlighting, bracket matching, and `//` comment toggling
 - errors as you type, from the same checker that `biggo check` runs
-- the type of the expression under the cursor on hover — for a table, its columns — in a file with
-  errors too
+- on hover, in a file with errors too: how a name is declared, with its type — for a table, its
+  columns — and the comment above it, what the reference says about a built-in function, and the
+  type of any other expression
 - completion as you type, also on a line that is not finished: the columns of the table at
   that point in a pipeline (those that `derive`, `agg` and `join` gave it among them), the
   fields of a record after `.`, the variables, functions and types in scope, the built-in
-  functions, and the keywords — columns, fields, variables and functions with their types
+  functions, and the keywords — columns, fields, variables and functions with their types, and
+  with what the comment above them or the reference says
 - **Format Document**, with the formatter behind `biggo fmt`
 - commands: **biggo: Run File**, **biggo: Explain Query Plans of File**, **biggo: Run Tests**,
   **biggo: Restart Language Server**

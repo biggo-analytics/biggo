@@ -954,3 +954,38 @@ fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Res
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A single value is written by `scalar::format_float` and a column by Arrow, and a text
+    /// must not show which of them it was.
+    #[test]
+    fn a_float_of_a_column_is_written_like_a_single_one() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut floats = vec![0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX];
+        for power in -320..309 {
+            let ten: f64 = format!("1e{power}").parse().unwrap();
+            floats.extend([ten, ten.next_down(), ten.next_up(), -ten, ten * 1.25]);
+        }
+        for _ in 0..20_000 {
+            floats.push(f64::from_bits(next()));
+            // Just between two numbers with one digit less.
+            floats.push(1e15 + (next() % 1_000_000_000) as f64 + 0.25);
+            floats.push((next() % 2_000_000) as f64 / 1e9);
+            floats.push((next() % 1_000_000_000) as f64 / 100.0);
+        }
+        let column: ArrayRef = Arc::new(Float64Array::from(floats.clone()));
+        let written = to_strings(&column).unwrap();
+        for (value, written) in floats.iter().zip(written.as_string::<i32>()) {
+            assert_eq!(written, Some(&*scalar::format_float(*value)));
+        }
+    }
+}

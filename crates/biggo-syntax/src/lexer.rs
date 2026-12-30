@@ -9,6 +9,8 @@ pub struct Lexed {
     pub diags: Vec<Diagnostic>,
     /// The `//` comments, in source order.
     pub comments: Vec<Span>,
+    /// The source ends inside a string that can go on in the next line.
+    pub unfinished: bool,
 }
 
 /// Splits `source` into tokens, ending with `Eof`. Malformed input becomes an `Error` token with
@@ -20,12 +22,20 @@ pub fn lex(source: &str) -> Lexed {
         tokens: Vec::new(),
         diags: Vec::new(),
         comments: Vec::new(),
+        holes: Vec::new(),
+        unfinished: false,
     };
     if source.starts_with('\u{feff}') {
         lexer.pos = '\u{feff}'.len_utf8();
     }
     loop {
+        let before = lexer.pos;
         let newline_before = lexer.skip_trivia();
+        let ended = lexer.pos == source.len();
+        if ended || source[before..lexer.pos].contains('\n') {
+            lexer.give_up_holes(before, ended);
+        }
+        lexer.skip_format_code();
         let start = lexer.pos;
         let kind = lexer.next_kind();
         lexer.tokens.push(Token {
@@ -38,9 +48,34 @@ pub fn lex(source: &str) -> Lexed {
                 tokens: lexer.tokens,
                 diags: lexer.diags,
                 comments: lexer.comments,
+                unfinished: lexer.unfinished,
             };
         }
     }
+}
+
+/// A value in a string, `{value}`, whose `}` has not come yet.
+#[derive(Clone, Copy)]
+struct Hole {
+    /// Where its `{` is.
+    open: usize,
+    /// Where the string begins, and whether it is one in `"""`, whose values can go over
+    /// several lines.
+    string: usize,
+    block: bool,
+    /// How many `{` are open in the value, and how many `(` and `[`.
+    braces: u32,
+    brackets: u32,
+}
+
+/// Where the text of a string stops.
+enum Stop {
+    /// At the quotes that close it.
+    Quotes,
+    /// At the `{` of a value.
+    Hole,
+    /// At the end of the line, or of the file.
+    Nowhere,
 }
 
 struct Lexer<'a> {
@@ -49,6 +84,9 @@ struct Lexer<'a> {
     tokens: Vec<Token>,
     diags: Vec<Diagnostic>,
     comments: Vec<Span>,
+    /// The values in strings that are being read, the innermost last.
+    holes: Vec<Hole>,
+    unfinished: bool,
 }
 
 impl Lexer<'_> {
@@ -126,6 +164,16 @@ impl Lexer<'_> {
         let Some(c) = self.char() else {
             return Eof;
         };
+        if let Some(hole) = self.holes.last_mut() {
+            match c {
+                '(' | '[' => hole.brackets += 1,
+                ')' | ']' => hole.brackets = hole.brackets.saturating_sub(1),
+                '{' => hole.braces += 1,
+                '}' if hole.braces > 0 => hole.braces -= 1,
+                '}' => return self.after_hole(),
+                _ => {}
+            }
+        }
         match c {
             '(' => self.take(1, LParen),
             ')' => self.take(1, RParen),
@@ -166,9 +214,10 @@ impl Lexer<'_> {
             '~' => self.foreign(1, Not, "`~` is written `not`"),
             '&' if self.byte(1) == Some(b'&') => self.foreign(2, And, "`&&` is written `and`"),
             '&' => self.foreign(1, And, "`&` is written `and`"),
-            '"' => self.string(),
-            // A raw string: `r"\d+"` is a backslash, a `d`, and a plus.
-            'r' if self.byte(1) == Some(b'"') => self.raw_string(),
+            '"' => self.string(0),
+            // A raw string: `r"\d+"` is a backslash, a `d`, and a plus. And one with values in
+            // it: `f"{x} pieces"`.
+            'r' | 'f' if self.byte(1) == Some(b'"') => self.string(1),
             '`' => self.quoted_name(),
             '@' => self.date(),
             '0'..='9' if self.at_bare_date() => {
@@ -275,24 +324,187 @@ impl Lexer<'_> {
         kind
     }
 
-    /// Finds the closing quote; the parser decodes the escapes.
-    fn string(&mut self) -> TokenKind {
+    /// Reads a string, up to its first value if it has any. `prefix` is how many letters stand
+    /// before its quotes. The parser finds out what its text is.
+    fn string(&mut self, prefix: usize) -> TokenKind {
         let start = self.pos;
+        let letter = self.byte(0).filter(|_| prefix > 0);
+        self.pos += prefix;
+        let block = self.src[self.pos..].starts_with("\"\"\"");
+        self.pos += if block { 3 } else { 1 };
+        match self.text(start, block, letter) {
+            Stop::Quotes => TokenKind::Str,
+            Stop::Hole => TokenKind::FStrStart,
+            Stop::Nowhere => self.unterminated(start, block),
+        }
+    }
+
+    /// Goes on with the text of a string after the `}` of a value in it.
+    fn after_hole(&mut self) -> TokenKind {
+        let hole = self.holes.pop().expect("a value of a string is open");
         self.pos += 1;
+        match self.text(hole.string, hole.block, Some(b'f')) {
+            Stop::Quotes => TokenKind::FStrEnd,
+            Stop::Hole => TokenKind::FStrMiddle,
+            Stop::Nowhere => self.unterminated(hole.string, hole.block),
+        }
+    }
+
+    /// Reads the text of the string that begins at `string`, to where it stops. `letter` is
+    /// that before its quotes: with `r` a backslash stands for itself, and with `f` a brace
+    /// holds a value.
+    fn text(&mut self, string: usize, block: bool, letter: Option<u8>) -> Stop {
+        let (raw, holds) = (letter == Some(b'r'), letter == Some(b'f'));
+        // Whether a `\{` came, which the parser reports. The `}` that goes with it is text too.
+        let mut escaped = false;
         loop {
             match self.byte(0) {
-                Some(b'"') => {
+                Some(b'"') if !block => {
                     self.pos += 1;
-                    return TokenKind::Str;
+                    return Stop::Quotes;
                 }
-                Some(b'\\') if !matches!(self.byte(1), None | Some(b'\n')) => self.pos += 2,
-                None | Some(b'\n') => {
-                    self.error(start, "unterminated string literal");
-                    return TokenKind::Error;
+                Some(b'"') if self.src[self.pos..].starts_with("\"\"\"") => {
+                    self.pos += 3;
+                    return Stop::Quotes;
                 }
+                Some(b'\\') if !raw && !matches!(self.byte(1), None | Some(b'\r' | b'\n')) => {
+                    let number = self.src[self.pos..].strip_prefix("\\u{");
+                    escaped |= self.byte(1) == Some(b'{');
+                    self.pos += 2;
+                    // The braces of `\u{e3f}` hold no value.
+                    let digits = |rest: &str| rest.find(|c: char| !c.is_ascii_hexdigit());
+                    if let Some(digits) = number.and_then(digits)
+                        && self.byte(digits + 1) == Some(b'}')
+                    {
+                        self.pos += digits + 2;
+                    }
+                }
+                // Two of them stand for a brace of the text.
+                Some(brace @ (b'{' | b'}')) if holds && self.byte(1) == Some(brace) => {
+                    self.pos += 2;
+                }
+                Some(b'{') if holds => {
+                    self.holes.push(Hole {
+                        open: self.pos,
+                        string,
+                        block,
+                        braces: 0,
+                        brackets: 0,
+                    });
+                    self.pos += 1;
+                    return Stop::Hole;
+                }
+                Some(b'}') if holds && !escaped => {
+                    let start = self.pos;
+                    self.pos += 1;
+                    let message = "there is no `{` to this `}`; a brace of the text is written \
+                                   twice, as in `}}`";
+                    self.error(start, message);
+                }
+                None => return Stop::Nowhere,
+                Some(b'\n') if !block => return Stop::Nowhere,
                 Some(_) => self.pos += 1,
             }
         }
+    }
+
+    /// Reports the string that begins at `start` and does not end.
+    fn unterminated(&mut self, start: usize, block: bool) -> TokenKind {
+        let holes = std::mem::take(&mut self.holes);
+        // Inside a value of a string in one line, a quote is most often the one that was to
+        // end the string, and what is missing is the `}` before it.
+        match holes.iter().rfind(|hole| !hole.block) {
+            Some(hole) if !block => self.open_hole(hole.open),
+            _ => {
+                self.unfinished |= block;
+                let message = match block {
+                    true => "this string is never closed; it ends with `\"\"\"`",
+                    false => "unterminated string literal",
+                };
+                // Of many lines, the first shows where the string is.
+                let line = self.src[start..self.pos].find('\n');
+                let end = line.map_or(self.pos, |line| start + line);
+                let span = Span::new(start as u32, end as u32);
+                self.diags.push(Diagnostic::new(span, message));
+            }
+        }
+        // The program goes on after the string in `"""` that this one stands in.
+        if holes.iter().any(|hole| hole.block) {
+            let rest = &self.src[self.pos..];
+            self.pos += rest.find("\"\"\"").map_or(rest.len(), |end| end + 3);
+        }
+        TokenKind::Error
+    }
+
+    /// Reports the `{` at `open`, whose value does not end.
+    fn open_hole(&mut self, open: usize) {
+        let message = "this `{` has no `}`; a value stands in braces, and a brace of the text is \
+                       written twice, as in `{{`";
+        let span = Span::new(open as u32, open as u32 + 1);
+        self.diags.push(Diagnostic::new(span, message));
+    }
+
+    /// Reports the innermost value of a string that cannot go on after a line break, or after
+    /// the end of the file if the source has `ended`. `end` is where the last token ends.
+    fn give_up_holes(&mut self, end: usize, ended: bool) {
+        let cannot = |hole: &Hole| ended || !hole.block;
+        let Some(first) = self.holes.iter().position(cannot) else {
+            return;
+        };
+        let last = *self
+            .holes
+            .iter()
+            .rfind(|hole| cannot(hole))
+            .expect("the first");
+        self.holes.truncate(first);
+        self.unfinished |= last.block;
+        self.open_hole(last.open);
+        // The parser says nothing more of a token that has been reported.
+        self.tokens.push(Token {
+            kind: TokenKind::Error,
+            newline_before: false,
+            span: Span::new(end as u32, end as u32),
+        });
+    }
+
+    /// Leaves out the `:.2f` of `{x:.2f}`, which another language has there, and says what to
+    /// write instead.
+    fn skip_format_code(&mut self) {
+        let Some(hole) = self.holes.last() else {
+            return;
+        };
+        if hole.braces + hole.brackets > 0 {
+            return;
+        }
+        let value = self.src[hole.open + 1..self.pos].trim();
+        // Python's `{x!r}`.
+        if self.byte(0) == Some(b'!')
+            && matches!(self.byte(1), Some(b'r' | b's' | b'a'))
+            && matches!(self.byte(2), Some(b'}' | b':'))
+        {
+            let start = self.pos;
+            self.pos += 2;
+            let written = &self.src[start..self.pos];
+            self.error(
+                start,
+                format!("a value in a string has no `{written}`; leave it out"),
+            );
+        }
+        if self.byte(0) != Some(b':') {
+            return;
+        }
+        let start = self.pos;
+        let line = self.src[start..]
+            .split(['\n', '\r', '"'])
+            .next()
+            .unwrap_or("");
+        let code = &line[1..line.find('}').unwrap_or(line.len())];
+        self.pos += 1 + code.len();
+        let written = formatted(value, code.trim());
+        self.error(
+            start,
+            format!("a value in a string has no format after a `:`; {written}"),
+        );
     }
 
     /// A string in single quotes, or in those that a word processor writes.
@@ -318,25 +530,6 @@ impl Lexer<'_> {
             None => self.error(start, format!("unexpected character {open:?}")),
         }
         TokenKind::Error
-    }
-
-    /// A string in which a backslash stands for itself, so it ends at the first quote.
-    fn raw_string(&mut self) -> TokenKind {
-        let start = self.pos;
-        self.pos += 2;
-        loop {
-            match self.byte(0) {
-                Some(b'"') => {
-                    self.pos += 1;
-                    return TokenKind::Str;
-                }
-                None | Some(b'\n') => {
-                    self.error(start, "unterminated string literal");
-                    return TokenKind::Error;
-                }
-                Some(_) => self.pos += 1,
-            }
-        }
     }
 
     /// A name in backticks, which may contain spaces or be a keyword: `` `order type` ``. It
@@ -392,6 +585,31 @@ impl Lexer<'_> {
     }
 }
 
+/// How a program writes `value` in the form that `code` stands for in a string of Python.
+fn formatted(value: &str, code: &str) -> String {
+    let digits = |code: &str, end: char| {
+        let digits = code.strip_suffix(end)?.trim_start_matches(',');
+        let digits = digits.strip_prefix('.').unwrap_or("0");
+        let plain = !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit());
+        plain.then(|| digits.to_string())
+    };
+    if let Some(digits) = digits(code, 'f') {
+        return format!("write `{{format_number({value}, {digits})}}`");
+    }
+    if let Some(digits) = digits(code, '%') {
+        return format!("write `{{format_percent({value}, {digits})}}`");
+    }
+    if matches!(code, "," | ",d" | "_") {
+        return format!("write `{{format_number({value}, 0)}}`");
+    }
+    if code.starts_with('%') {
+        return format!("write `{{format_date({value}, \"{code}\")}}`");
+    }
+    "`format_number`, `format_percent`, `format_date`, `pad_left` and `pad_right` give a value its \
+     form"
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,6 +627,106 @@ mod tests {
 
     fn errors(source: &str) -> Vec<String> {
         lex(source).diags.into_iter().map(|d| d.message).collect()
+    }
+
+    #[test]
+    fn values_stand_in_strings() {
+        assert_eq!(
+            kinds(r#"f"{a} and {b + 1}" + "x""#),
+            [
+                FStrStart, Ident, FStrMiddle, Ident, Plus, Int, FStrEnd, Plus, Str, Eof
+            ]
+        );
+        // Without a value it is a string like another, and two braces are one of the text.
+        assert_eq!(kinds(r#"f"none {{}} \u{e3f}""#), [Str, Eof]);
+        assert_eq!(kinds(r#""{a}" r"{b}""#), [Str, Str, Eof]);
+        // The braces, quotes and strings of a value are its own.
+        assert_eq!(
+            kinds(r#"f"{m["k"]}{ {a: 1}.a }{f"{x}"}""#),
+            [
+                FStrStart, Ident, LBracket, Str, RBracket, FStrMiddle, LBrace, Ident, Colon, Int,
+                RBrace, Dot, Ident, FStrMiddle, FStrStart, Ident, FStrEnd, FStrEnd, Eof
+            ]
+        );
+    }
+
+    #[test]
+    fn a_string_in_three_quotes_has_lines() {
+        let source = "\"\"\"\n a \"b\" \\\"\"\" c\n \"\"\" r\"\"\"\n\\\n\"\"\"";
+        assert_eq!(kinds(source), [Str, Str, Eof]);
+        let source = "f\"\"\"\n{a +\n b} {\"x\"}\n\"\"\"";
+        assert_eq!(
+            kinds(source),
+            [FStrStart, Ident, Plus, Ident, FStrMiddle, Str, FStrEnd, Eof]
+        );
+        for open in ["\"\"\"\nabc", "r\"\"\"\n", "f\"\"\"\n{a", "f\"\"\"\n{a} b"] {
+            assert!(lex(open).unfinished, "{open}");
+            assert_eq!(lex(open).diags.len(), 1, "{open}");
+        }
+        for over in ["\"abc", "f\"{a", "f\"{a\n", "f\"{a} b\n"] {
+            assert!(!lex(over).unfinished, "{over}");
+            assert_eq!(lex(over).diags.len(), 1, "{over}");
+        }
+    }
+
+    #[test]
+    fn a_value_that_does_not_end_is_reported_once() {
+        let brace = "this `{` has no `}`; a value stands in braces, and a brace of the text is \
+                     written twice, as in `{{`";
+        let sources = [
+            "f\"a {x\"\nlet y = 1",
+            "f\"a {x\nlet y = 1",
+            "f\"a {f(x\" // why",
+            "f\"{a} {b[\"\n",
+            "f\"\"\"\n{f\"{x\"}\n\"\"\"\nlet y = 1",
+        ];
+        for source in sources {
+            let lexed = lex(source);
+            let messages: Vec<_> = lexed.diags.iter().map(|diag| &*diag.message).collect();
+            assert_eq!(messages, [brace], "{source}");
+            let at = lexed.diags[0].span.range();
+            assert_eq!(&source[at], "{", "{source}");
+        }
+        // What follows the string is read as the program that it is.
+        let after = lex("f\"a {x\nlet y = 1");
+        let after: Vec<_> = after.tokens.iter().map(|token| token.kind).collect();
+        assert_eq!(after, [FStrStart, Ident, Error, Let, Ident, Eq, Int, Eof]);
+        assert_eq!(
+            errors("f\"a } b\""),
+            ["there is no `{` to this `}`; a brace of the text is written twice, as in `}}`"]
+        );
+    }
+
+    #[test]
+    fn a_format_code_is_named_for_what_it_is() {
+        let cases = [
+            ("f\"{x:.2f}\"", "write `{format_number(x, 2)}`"),
+            ("f\"{a + b:,.1f}\"", "write `{format_number(a + b, 1)}`"),
+            ("f\"{n:,}\"", "write `{format_number(n, 0)}`"),
+            ("f\"{r:.1%}\"", "write `{format_percent(r, 1)}`"),
+            ("f\"{t:%H:%M}\"", "write `{format_date(t, \"%H:%M\")}`"),
+            (
+                "f\"{x:>10}\"",
+                "`format_number`, `format_percent`, `format_date`, `pad_left` and `pad_right` give \
+                 a value its form",
+            ),
+        ];
+        for (source, advice) in cases {
+            let message = format!("a value in a string has no format after a `:`; {advice}");
+            assert_eq!(errors(source), [message]);
+        }
+        assert_eq!(
+            errors("f\"{x!r} {y!s}\""),
+            [
+                "a value in a string has no `!r`; leave it out",
+                "a value in a string has no `!s`; leave it out"
+            ]
+        );
+        // A colon in brackets belongs to the value.
+        assert_eq!(
+            errors("f\"{f(fn(x: int) { x })} { {a: 1}.a }\""),
+            [] as [&str; 0]
+        );
     }
 
     #[test]

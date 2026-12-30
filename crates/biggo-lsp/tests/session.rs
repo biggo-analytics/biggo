@@ -12,10 +12,15 @@ fn exchange(messages: Vec<Value>) -> Vec<Value> {
     answers(&input)
 }
 
+/// What stands for the reference of the built-in functions here.
+fn reference(name: &str) -> Option<String> {
+    (name == "upper").then(|| "All letters in upper case".to_string())
+}
+
 /// What the server writes back to `input`.
 fn answers(input: &str) -> Vec<Value> {
     let mut output = Vec::new();
-    biggo_lsp::serve(input.as_bytes(), &mut output).unwrap();
+    biggo_lsp::serve(input.as_bytes(), &mut output, reference).unwrap();
     let mut rest = String::from_utf8(output).unwrap();
     let mut replies = Vec::new();
     while let Some(header_end) = rest.find("\r\n\r\n") {
@@ -72,6 +77,7 @@ fn request(id: u32, method: &str, params: Value) -> Value {
 const FUNCTION: u64 = 3;
 const FIELD: u64 = 5;
 const VARIABLE: u64 = 6;
+const MODULE: u64 = 9;
 const KEYWORD: u64 = 14;
 const TYPE: u64 = 22;
 
@@ -144,7 +150,7 @@ fn reports_errors_as_the_text_changes() {
     assert_eq!(capabilities["hoverProvider"], true);
     assert_eq!(
         capabilities["completionProvider"],
-        json!({ "triggerCharacters": ["."] })
+        json!({ "triggerCharacters": ["."], "resolveProvider": true })
     );
     let diagnostics = &replies[1]["params"]["diagnostics"];
     let message = diagnostics[0]["message"].as_str().unwrap();
@@ -233,76 +239,272 @@ fn a_malformed_message_does_not_end_the_session() {
     // A header that promises more than there is, or nothing, ends it.
     let mut output = Vec::new();
     let claims = "Content-Length: 99999999999999\r\n\r\n{}";
-    assert!(biggo_lsp::serve(claims.as_bytes(), &mut output).is_err());
-    assert!(biggo_lsp::serve("Content-Type: x\r\n\r\n{}".as_bytes(), &mut output).is_err());
+    let mut fails = |input: &str| {
+        let served = biggo_lsp::serve(input.as_bytes(), &mut output, reference);
+        served.is_err()
+    };
+    assert!(fails(claims));
+    assert!(fails("Content-Type: x\r\n\r\n{}"));
+}
+
+/// What is said of each place of `text` where a `$` stands, with the text it is said of. A
+/// declaration comes first, then a line, and what the comment above it says. The files
+/// `others` are open too.
+fn hovers(text: &str, others: &[(&str, &str)]) -> Vec<(String, String)> {
+    let uri = |name: &str| format!("file:///work/{name}");
+    let plain = text.replace('$', "");
+    let mut messages: Vec<Value> = others
+        .iter()
+        .map(|(name, text)| open_as(&uri(name), text))
+        .collect();
+    messages.push(open_as(&uri("main.bgo"), &plain));
+    let first = messages.len();
+    let mut before = String::new();
+    for (index, part) in text.split_inclusive('$').enumerate() {
+        let Some(part) = part.strip_suffix('$') else {
+            break;
+        };
+        before.push_str(part);
+        let line = before.rsplit('\n').next().unwrap();
+        let params = json!({
+            "textDocument": { "uri": uri("main.bgo") },
+            "position": {
+                "line": before.matches('\n').count(),
+                "character": line.encode_utf16().count(),
+            },
+        });
+        messages.push(request(index as u32, "textDocument/hover", params));
+    }
+    let count = messages.len() - first;
+    let replies = exchange(messages);
+    let replies = replies[replies.len() - count..].iter();
+    let said = replies.map(|reply| {
+        let result = &reply["result"];
+        let Some(value) = result["contents"]["value"].as_str() else {
+            return ("".to_string(), "none".to_string());
+        };
+        let at = |end: &str| {
+            let place = |key: &str| result["range"][end][key].as_u64().unwrap() as usize;
+            let lines = plain.split_inclusive('\n').take(place("line"));
+            lines.map(str::len).sum::<usize>() + place("character")
+        };
+        let value = value.replace("```biggo\n", "").replace("\n```", "");
+        (plain[at("start")..at("end")].to_string(), value)
+    });
+    said.collect()
+}
+
+/// What is said of each place alone.
+fn said(text: &str) -> Vec<String> {
+    let said = hovers(text, &[]).into_iter();
+    said.map(|(_, said)| said).collect()
 }
 
 #[test]
 fn hover_shows_the_type_under_the_cursor() {
-    let text = "type T = { region: string, qty: int? }\nlet t = read_csv<T>(\"t.csv\")\nlet big = t |> where(qty > 1)\nlet n = 1 + 2.5\n";
-    let at = |id, line, character| {
-        let params = json!({
-            "textDocument": { "uri": "file:///demo.bgo" },
-            "position": { "line": line, "character": character },
-        });
-        request(id, "textDocument/hover", params)
-    };
-    let replies = exchange(vec![
-        open(text),
-        at(1, 3, 9),
-        at(2, 3, 12),
-        at(3, 2, 10),
-        at(4, 2, 22),
-        at(5, 0, 2),
-    ]);
-    let hover = |index: usize| {
-        replies[index]["result"]["contents"]["value"]
-            .as_str()
-            .unwrap_or("none")
-    };
-    assert_eq!(hover(1), "```\nint\n```");
-    assert_eq!(hover(2), "```\nfloat\n```");
-    assert_eq!(hover(3), "```\ntable<{region: string, qty: int?}>\n```");
-    assert_eq!(hover(4), "```\nint?\n```");
-    assert_eq!(hover(5), "none");
+    let text = "\
+ty$pe T = { region: string, qty: int? }
+let t = read_csv<T>(\"t.csv\")
+let big = t$ |> where(qt$y > 1)
+let n = 1$ +$ 2.5
+let who = { name: \"Ann\" }.na$me
+";
+    let of = |text: &str, said: &str| (text.to_string(), said.to_string());
+    let expected = [
+        of("", "none"),
+        of("t", "t: table<{region: string, qty: int?}>"),
+        of("qty", "qty: int?"),
+        of("1", "int"),
+        of("1 + 2.5", "float"),
+        of("{ name: \"Ann\" }.name", "string"),
+    ];
+    assert_eq!(hovers(text, &[]), expected);
 }
 
 /// An error hides the type of what is wrong, and of nothing else.
 #[test]
 fn hover_works_in_a_file_with_errors() {
     let text = "\
-let t = from_rows([{ region: \"n\", qty: 5 }])
-let big = t |> where(qyt > 1) |> sort(qty)
+let t = from_rows([{ region: \"n\", qty: 5$ }])
+let big = t |> where(qy$t > 1) |> sort(qt$y)
 let more = big |> derive(half = qty / 2)
-let n = 1 +
-print(more)
+let late = la$ter(1)
+fn later(n: int) { n * nope }
+let n$ = 1$ +
+print(mor$e, n)
 ";
-    let at = |id, line, character| {
-        let params = json!({
-            "textDocument": { "uri": "file:///demo.bgo" },
-            "position": { "line": line, "character": character },
-        });
-        request(id, "textDocument/hover", params)
-    };
-    let replies = exchange(vec![
-        open(text),
-        at(1, 0, 40),
-        at(2, 1, 22),
-        at(3, 1, 39),
-        at(4, 4, 8),
-        at(5, 3, 8),
-    ]);
-    let hover = |index: usize| {
-        replies[index]["result"]["contents"]["value"]
-            .as_str()
-            .unwrap_or("none")
-    };
-    assert_eq!(hover(1), "```\nint\n```");
-    assert_eq!(hover(2), "none");
-    assert_eq!(hover(3), "```\nint\n```");
-    let table = "```\ntable<{region: string, qty: int, half: float}>\n```";
-    assert_eq!(hover(4), table);
-    assert_eq!(hover(5), "```\nint\n```");
+    let expected = [
+        "int",
+        "none",
+        "qty: int",
+        "fn later(n: int)",
+        "none",
+        "int",
+        "more: table<{region: string, qty: int, half: float}>",
+    ];
+    assert_eq!(said(text), expected);
+}
+
+/// Wherever a name is used, its declaration is shown.
+#[test]
+fn hover_shows_how_a_name_is_declared() {
+    let text = "\
+type Sale = {
+  region: string,  // where
+  qty: int,
+}
+let rat$e = -0.07d
+let last = [ra$te, 1d][0]
+
+fn total(
+  price: decimal,
+  qt$y: int = 1,
+) {
+  let sum = price * q$ty
+  fn taxed(x: decimal) { x * ra$te }
+  tax$ed(su$m)
+}
+fn first_of<$T>(xs: list<$T>, n: int) -> T$? { let y: T = x$s[n]; $y }
+
+let sales: table<Sa$le> = from_rows([{ region: \"north\", qty: 1 }])
+print(sales |> derive(du$e = to$tal(las$t, qt$y = 1)) |> drop(re$gion))
+print(firs$t_of([1], n$ = 0), map([1], fn(x$) { $x + 1 }))
+print(match rate { hi$gh if hi$gh > 1 => hig$h, _ => 0d })
+print(sales |> group(m$ = qty) |> agg(t = sum(q$ty)))
+";
+    let sale = "type Sale = {\n  region: string,  // where\n  qty: int,\n}";
+    let total = "fn total(\n  price: decimal,\n  qty: int = 1,\n) -> decimal";
+    let first_of = "fn first_of<T>(xs: list<T>, n: int) -> T?";
+    let expected = [
+        "rate: decimal = -0.07d",
+        "rate: decimal = -0.07d",
+        "qty: int",
+        "qty: int",
+        "rate: decimal = -0.07d",
+        "fn taxed(x: decimal) -> decimal",
+        "sum: decimal",
+        first_of,
+        first_of,
+        first_of,
+        "xs: list<T>",
+        "y: T",
+        sale,
+        "due: decimal",
+        total,
+        "last: decimal",
+        "qty: int",
+        "region: string",
+        first_of,
+        "n: int",
+        "x: int",
+        "x: int",
+        "high: decimal",
+        "high: decimal",
+        "high: decimal",
+        "m: int",
+        "qty: int",
+    ];
+    let said = said(&text.replace("; ", "\n"));
+    assert_eq!(said, expected);
+}
+
+/// The lines right above a declaration say what it is for.
+#[test]
+fn hover_shows_the_comment_above_a_declaration() {
+    let text = "\
+// This is about the file.
+
+// What is due for a sale,
+//   with the tax.
+//
+// - `x`: before tax
+fn d$ue(x: float) -> float {
+  // The rate of today.
+  let ra$te = 0.07
+  /// Its result.
+  fn times(
+    // As it is.
+    y$: float,
+    z: float,  // not this
+  ) { y * z }
+  tim$es(x, 1 + r$ate)
+}
+let a = \"\"\"
+  // no comment
+  \"\"\"
+let b$ = 1  // nor this
+let c$ = 1
+
+// too far
+
+let e$ = 1
+print(du$e(1.0), a)
+";
+    let due = "fn due(x: float) -> float\n\n---\n\n\
+               What is due for a sale,\n  with the tax.\n\n- `x`: before tax";
+    let rate = "rate: float = 0.07\n\n---\n\nThe rate of today.";
+    let expected = [
+        due,
+        rate,
+        "y: float\n\n---\n\nAs it is.",
+        "fn times(\n  // As it is.\n  y: float,\n  z: float,  // not this\n) -> float\n\n---\n\nIts result.",
+        rate,
+        "b: int = 1",
+        "c: int = 1",
+        "e: int = 1",
+        due,
+    ];
+    assert_eq!(said(text), expected);
+}
+
+/// What an imported file declares is shown as it stands there.
+#[test]
+fn hover_looks_into_imported_files() {
+    let shop = "// Of all sales.\nlet rate = 0.07\n// A sale.\ntype Sale = { qty: int }\n\
+                // With tax.\nfn total<T>(x: T) { x }\nfn id(x: int) -> int { x }\n";
+    let text = "\
+import \"shop.bgo\" as shop
+import \"near.bgo\"
+let s: sh$op.Sa$le = { qty: ne$ar(1) }
+print(sh$op.ra$te, shop.tot$al(s.qty), map([1], shop.i$d), s)
+";
+    let said = hovers(
+        text,
+        &[
+            ("shop.bgo", shop),
+            ("near.bgo", "// Close.\nfn near(n: int) { n }\n"),
+        ],
+    );
+    let of = |text: &str, said: &str| (text.to_string(), said.to_string());
+    let expected = [
+        of("shop", "import \"shop.bgo\" as shop"),
+        of("Sale", "type Sale = { qty: int }\n\n---\n\nA sale."),
+        of("near", "fn near(n: int) -> int\n\n---\n\nClose."),
+        of("shop", "import \"shop.bgo\" as shop"),
+        of("rate", "rate: float = 0.07\n\n---\n\nOf all sales."),
+        of("total", "fn total<T>(x: T)\n\n---\n\nWith tax."),
+        of("id", "fn id(x: int) -> int"),
+    ];
+    assert_eq!(said, expected);
+}
+
+/// A name that the program gives to something else is not the built-in function.
+#[test]
+fn hover_shows_what_the_reference_says() {
+    let text = "\
+let lower = \"a\"
+print(upp$er(\"a\"), \"a\" |> upper$(), lowe$r, low$er(\"A\"))
+print(from_rows([{ upper: 1 }]) |> where(upp$er > 0))
+";
+    let upper = "All letters in upper case";
+    let expected = [
+        upper,
+        upper,
+        "lower: string = \"a\"",
+        "string",
+        "upper: int",
+    ];
+    assert_eq!(said(text), expected);
 }
 
 #[test]
@@ -357,7 +559,10 @@ fn imports_use_the_open_text_of_a_file() {
             vec!["there is no file `/work/nowhere.bgo`"],
         ),
     ];
-    assert_eq!(reports(&replies), expected);
+    // The errors of `main` are told twice if they are found before its next text comes.
+    let mut reports = reports(&replies);
+    reports.dedup();
+    assert_eq!(reports, expected);
     let in_main = replies.iter().rfind(|reply| reply["params"]["uri"] == main);
     let error = &in_main.unwrap()["params"]["diagnostics"][0];
     assert_eq!(error["range"]["start"]["line"], 2);
@@ -498,6 +703,40 @@ fn completion_works_on_a_half_typed_last_line() {
 }
 
 #[test]
+fn completion_works_in_the_values_of_a_string() {
+    let columns = ["region: string", "units: int", "price: float"];
+    for label in [
+        "f\"{$",
+        "f\"{re$}\")\n",
+        "f\"{region}: {un$}\")\nlet x = 1\n",
+        "f\"{region}: {upper($",
+        "f\"{units} {un$} of {{{price}}}\") |> print()\n",
+        // The `}` is still to be written, or the quotes.
+        "f\"{re$}\nlet x = 1\n",
+        "f\"{re$} \\\nlet x = 1\n",
+        "f\"{re$ § \nlet x = 1\n",
+        "f\"{re$\")\nlet x = 1\n",
+        "f\"{upper(re$\", other = f\"{units}\")\n",
+        "f\"{units}: {re$ is {upper(region)}\", other = \"x\")\n",
+        "f\"{units} {concat(upper(region), un$ + 1\")\n",
+        "f\"\"\"\n  {region}\n  {re$}\n  \"\"\")\n",
+        "f\"\"\"\n  {units} {re$\n  \"\"\")\n",
+        "f\"\"\"\n  {region} {$",
+        "f\"\"\"\n  {region} {upper(re$)} of\nlet x = 1\n",
+        "f\"{upper(f\"{re$",
+        "f\"\"\"\n{f\"{re$\"}\n\"\"\")\n",
+    ] {
+        let items = completions(&format!("{SALES}sales |> derive(label = {label}"));
+        assert_eq!(fields(&items), columns, "{label}");
+    }
+    let program = "let total = 3\nlet first = { id: 7 }\n".to_string();
+    let items = completions(&(program.clone() + "print(f\"{first.$}\")\n"));
+    assert_eq!(fields(&items), ["id: int"]);
+    let items = completions(&(program + "print(f\"{first.id} {to$}\")\n"));
+    assert_eq!(labels(&items, VARIABLE), ["first", "total"]);
+}
+
+#[test]
 fn completion_offers_the_fields_of_a_record() {
     let columns = ["region: string", "units: int", "price: float"];
     for access in [
@@ -517,6 +756,58 @@ fn completion_offers_the_fields_of_a_record() {
     assert_eq!(fields(&items), ["name: string", "city: string"]);
     // Only a record has fields.
     assert!(completions(&format!("{SALES}print(sales.$")).is_empty());
+}
+
+#[test]
+fn completion_works_in_the_arms_of_a_match() {
+    let order = "let order = { id: 7, buyer: { name: \"Ann\", city: \"Bangkok\" } }\n";
+    // The fields of the record that the pattern takes apart.
+    for (pattern, expected) in [
+        (
+            "{ $",
+            &["id: int", "buyer: {name: string, city: string}"][..],
+        ),
+        (
+            "{ i$ } => 1, _ => 2 }",
+            &["id: int", "buyer: {name: string, city: string}"],
+        ),
+        (
+            "{ id: 1 } => 1\n  { buyer: { ci$",
+            &["name: string", "city: string"],
+        ),
+    ] {
+        let items = completions(&format!("{order}print(match order {{ {pattern}"));
+        assert_eq!(fields(&items), expected, "{pattern}");
+        assert_eq!(items.len(), expected.len(), "{pattern}");
+    }
+    // The names that the pattern gives are known in its arm, and nowhere else.
+    for arms in [
+        "{ id, buyer: { name: who } } => $, _ => 2 }",
+        "{ id, buyer: { name: who } } if $",
+        "{ id, buyer: { name: who } } if id > 5 => who + $",
+        "{ id: 1 } => 1, { id, buyer: { name: who } } => id + $",
+    ] {
+        let items = completions(&format!("{order}print(match order {{ {arms}"));
+        assert_eq!(labels(&items, VARIABLE), ["who", "id", "order"], "{arms}");
+    }
+    let items = completions(&format!(
+        "{order}print(match order {{ {{ id }} => id, _ => $"
+    ));
+    assert_eq!(labels(&items, VARIABLE), ["order"]);
+    // They come before the columns, whose table the arm still reads.
+    let items = completions(&format!(
+        "{SALES}print(sales |> derive(c = match units {{ n if n > 5 => $"
+    ));
+    assert_eq!(labels(&items, VARIABLE), ["n", "sales"]);
+    assert_eq!(
+        fields(&items),
+        ["region: string", "units: int", "price: float"]
+    );
+    // A pattern that is no record names what is new.
+    for pattern in ["$", "o$", "o$ => 1 }", "1 | o$ => 1 }"] {
+        let items = completions(&format!("{order}print(match order.id {{ {pattern}"));
+        assert!(items.is_empty(), "{pattern}");
+    }
 }
 
 #[test]
@@ -626,10 +917,120 @@ fn completion_offers_the_names_of_an_imported_file() {
     assert_eq!(labels(items, VARIABLE), ["rate"]);
 }
 
+/// The names for types of a function are types in it, and nowhere else.
+#[test]
+fn completion_works_in_functions_for_any_type() {
+    let top = "type Sale = { region: string, units: int }\nlet limit = 5\n";
+    let last = "\nlet last = first_of([{ a: 1 }])\n";
+    let offered = |line: &str| completions(&format!("{top}{line}{last}"));
+    let in_body = |body: &str| offered(&format!("fn first_of<T>(xs: list<T>) -> T {{ {body} }}"));
+
+    let types = offered("fn first_of<T>(xs: list<$>) -> T { xs[0] }");
+    assert_eq!(labels(&types, TYPE)[..2], ["T", "Sale"]);
+    let types = in_body("let y: $ = xs[0]\ny");
+    assert_eq!(labels(&types, TYPE)[..2], ["T", "Sale"]);
+    let names = in_body("let n = 1\n$\nxs[n]");
+    assert_eq!(labels(&names, VARIABLE), ["n", "xs", "limit"]);
+    let sale = in_body("let s: Sale = { region: \"a\", units: 1 }\nprint(s.$)\nxs[0]");
+    assert_eq!(fields(&sale), ["region: string", "units: int"]);
+
+    let declared = "fn first_of<T>(xs: list<T>, n: int = 0) -> T? { xs[n] }\n";
+    let types = offered(&format!("{declared}let x: $"));
+    assert_eq!(labels(&types, TYPE)[..1], ["Sale"]);
+    // What a call gives has the type that it has there.
+    let given = offered(&format!("{declared}first_of([{{ a: 1 }}]).$"));
+    assert_eq!(fields(&given), ["a: int?"]);
+    for line in ["print($", "[1] |> $"] {
+        let items = offered(&format!("{declared}{line}"));
+        let item = items.iter().find(|item| item["label"] == "first_of");
+        let detail = &item.unwrap()["detail"];
+        assert_eq!(detail, "fn(xs: list<T>, n: int) -> T?", "{line}");
+    }
+}
+
+/// After the name of an imported file comes what that file declares.
+#[test]
+fn completion_offers_the_names_behind_the_name_of_a_file() {
+    let shop = "import \"units.bgo\"\ntype Sale = { qty: int }\ntype Rate = { rate: float }\n\
+                let rate = 0.07\nfn total(qty: int) -> int { qty }\n";
+    let offered = |line: &str| {
+        let text = format!("import \"shop.bgo\" as shop\nlet n = 1\n{line}");
+        let (before, after) = text.split_once('$').unwrap();
+        let at = json!({ "line": 2, "character": before.lines().last().unwrap().len() });
+        let place = json!({
+            "textDocument": { "uri": "file:///work/main.bgo" },
+            "position": at,
+        });
+        let mut replies = exchange(vec![
+            open_as("file:///work/units.bgo", "let unit = 1\n"),
+            open_as("file:///work/shop.bgo", shop),
+            open_as("file:///work/main.bgo", &format!("{before}{after}")),
+            request(1, "textDocument/completion", place),
+        ]);
+        match replies.pop().unwrap()["result"].take() {
+            Value::Array(items) => items,
+            other => panic!("{other}"),
+        }
+    };
+    let names = |items: &[Value]| -> Vec<String> {
+        let label = |item: &Value| item["label"].as_str().unwrap().to_string();
+        items.iter().map(label).collect()
+    };
+    for line in [
+        "print(shop.$",
+        "shop.$",
+        "let m = n + shop.ra$te\n",
+        "print(shop.t$(1))\n",
+    ] {
+        assert_eq!(names(&offered(line)), ["rate", "total", "unit"], "{line}");
+    }
+    for line in [
+        "let s: shop.$",
+        "fn f(s: list<shop.S$>) {}\n",
+        "from_rows<shop.S$>([])\n",
+    ] {
+        assert_eq!(names(&offered(line)), ["Rate", "Sale"], "{line}");
+    }
+    // The name of the file stands among the values, the functions and the types.
+    for line in ["print($", "n |> $", "let s: $"] {
+        assert_eq!(labels(&offered(line), MODULE), ["shop"], "{line}");
+    }
+}
+
+/// What the comment above a declaration says comes with the name, and what a built-in function
+/// does when the editor asks for it.
+#[test]
+fn completion_tells_what_a_name_is_for() {
+    let declared = "// With tax.\nfn total(x: int) { x }\n// Of today.\nlet rate = 1\n\
+                    // One\n// sale.\ntype Sale = { n: int }\n";
+    let items = completions(&format!("{declared}print($"));
+    let named = |name: &str| items.iter().find(|item| item["label"] == name).unwrap();
+    let comment = |name: &str| &named(name)["documentation"]["value"];
+    assert_eq!(comment("total"), "With tax.");
+    assert_eq!(comment("rate"), "Of today.");
+    assert_eq!(comment("Sale"), "One\nsale.");
+    assert_eq!(comment("upper"), &Value::Null);
+
+    let resolve = |id, name| request(id, "completionItem/resolve", named(name).clone());
+    let nothing = request(3, "completionItem/resolve", Value::Null);
+    let replies = exchange(vec![resolve(1, "upper"), resolve(2, "total"), nothing]);
+    let resolved = &replies[0]["result"];
+    assert_eq!(resolved["label"], "upper");
+    let said = "All letters in upper case";
+    assert_eq!(resolved["documentation"]["value"], said);
+    assert_eq!(&replies[1]["result"], named("total"));
+    assert_eq!(replies[2]["result"], Value::Null);
+}
+
 #[test]
 fn completion_offers_nothing_where_no_name_fits() {
     for place in [
         "print(sales |> where(region == \"no$\"))\n",
+        "print(f\"a $\")\n",
+        "print(f\"to$ {1} of {2}\")\n",
+        "print(f\"{1} to$ {2}\")\n",
+        "print(f\"{1} of {2} to$\")\n",
+        "print(\"\"\"\n  to$\n  \"\"\")\n",
         "print(sales) // the sa$\n",
         "print(sales |> take(1$))\n",
         "let to$",
@@ -661,7 +1062,12 @@ fn completion_offers_nothing_where_no_name_fits() {
 #[test]
 fn completion_answers_at_every_position() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/");
-    for file in ["sales.bgo", "core.bgo", "errors/syntax.bgo"] {
+    for file in [
+        "sales.bgo",
+        "core.bgo",
+        "errors/syntax.bgo",
+        "errors/patterns.bgo",
+    ] {
         let program = std::fs::read_to_string(format!("{root}{file}")).unwrap();
         let mut messages = Vec::new();
         let cuts = (0..=program.len()).filter(|cut| program.is_char_boundary(*cut));

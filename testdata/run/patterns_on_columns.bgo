@@ -1,0 +1,209 @@
+// A `match` on a column gives what it gives for each value.
+type Row = {
+  n: int?,
+  x: float?,
+  d: decimal?,
+  s: string?,
+  day: date?,
+  time: datetime?,
+  ok: bool?,
+  id: int,
+}
+let rows: list<Row> = [
+  { n: 0, x: 0.0, d: 0d, s: "", day: @2026-01-01, time: @2026-01-01T00:00, ok: true, id: 1 },
+  { n: 5, x: -0.0, d: 1.5d, s: "b", day: @2026-03-31, time: @2026-01-01T06:00, ok: false, id: 2 },
+  {
+    n: 9,
+    x: 0.0 / 0.0,
+    d: 9.99d,
+    s: "m",
+    day: @2026-04-01,
+    time: @2026-01-02T00:00,
+    ok: true,
+    id: 3,
+  },
+  { n: 10, x: 1e300, d: 10d, s: "z", day: @2025-12-31, time: @2025-12-31T23:59, ok: false, id: 4 },
+  {
+    n: -1,
+    x: -2.5,
+    d: -1d,
+    s: "é",
+    day: @2027-01-01,
+    time: @2026-01-01T06:00:00.000001,
+    ok: true,
+    id: 5,
+  },
+  { n: null, x: null, d: null, s: null, day: null, time: null, ok: null, id: 6 },
+]
+let t = from_rows(rows)
+
+fn ints(n: int?) -> string {
+  match n {
+    null => "null"
+    < 0 => "less"
+    0 | 9 => "0 or 9"
+    n if n > 9 => f"over: {n - 1}"
+    1 to 8 => "1 to 8"
+    _ => "nothing is left"
+  }
+}
+fn floats(x: float?) -> string {
+  match x {
+    0 => "zero"
+    < 0.0 => "less"
+    null => "null"
+    x if x > 1.0 => f"{x}"
+    _ => "up to 1"
+  }
+}
+fn decimals(d: decimal?) -> string {
+  match d {
+    < 0d => "less"
+    0 to 9.99d => "to 9.99"
+    10 => "ten"
+    null => "null"
+    _ => "more"
+  }
+}
+fn strings(s: string?) -> string {
+  match s {
+    "" => "empty"
+    < "m" => "a to l"
+    "m" to "z" => "m to z"
+    null => "null"
+    s => f"after: {upper(s)}"
+  }
+}
+fn season(day: date?) -> string {
+  match day {
+    @2026-01-01 to @2026-03-31 => "first"
+    > @2026-12-31 => "later"
+    null => "null"
+    d => f"{d + days(1)}"
+  }
+}
+fn times(time: datetime?) -> int {
+  match time {
+    < @2026-01-01 => 1
+    @2026-01-01 to @2026-01-01T06:00 => 2
+    >= @2026-01-02 => 3
+    null => 4
+    _ => 5
+  }
+}
+fn bools(ok: bool?) -> string {
+  match ok {
+    true => "yes"
+    false => "no"
+    null => "null"
+  }
+}
+// The remainder is only worked out where the pattern matches, and for no other row.
+fn guarded(n: int?, id: int) -> int? {
+  match n {
+    null => -1
+    0 => 0
+    d if 90 % d == 0 => 90 / d |> to_int()
+    d if d > 5 and id > 1 => id
+    _ => null
+  }
+}
+fn both(s: string?, n: int?) -> string {
+  match { s: s, n: n, long: length(s ?? "") > 1 } {
+    { s: null, n: null } => "neither"
+    { s: "b" | "m", n: > 5 } => "b or m, and more than 5"
+    { s: "b" | "m", n } => f"b or m, and {n ?? 0}"
+    { long: true } => "long"
+    { n: < 0 | 0, s } => s ?? "no string"
+    { n: q } => f"n is {q ?? 0}"
+  }
+}
+let single = map(rows, fn(r) {
+  {
+    a: ints(r.n),
+    b: floats(r.x),
+    c: decimals(r.d),
+    d: strings(r.s),
+    e: season(r.day),
+    f: times(r.time),
+    g: bools(r.ok),
+    h: guarded(r.n, r.id),
+    i: both(r.s, r.n),
+  }
+})
+let columns = t
+  |> select(
+    a = ints(n),
+    b = floats(x),
+    c = decimals(d),
+    d = strings(s),
+    e = season(day),
+    f = times(time),
+    g = bools(ok),
+    h = guarded(n, id),
+    i = both(s, n),
+  )
+assert_eq(to_rows(columns), single)
+print(columns)
+
+// In every operation, and around and inside of an aggregate.
+print(
+  t
+    |> where(
+      match n {
+        null => true
+        n => n >= 9
+      },
+    )
+    |> select(id, n),
+)
+print(
+  t
+    |> group(
+      band = match n {
+        < 5 => "low"
+        5 to 9 => "middle"
+        _ => "none or high"
+      },
+    )
+    |> agg(
+      rows = count(),
+      some = sum(
+        match s {
+          "b" to "m" => 1
+          _ => 0
+        },
+      ),
+      share = match count_if(ok ?? false) {
+        0 => "none"
+        c if c == count() => "all"
+        c => f"{c} of {count()}"
+      },
+    )
+    |> sort(band),
+)
+print(
+  t
+    |> window(
+      order = id,
+      before = lag(n),
+      place = match row_number() {
+        1 => "first"
+        r => f"number {r}"
+      },
+    )
+    |> derive(
+      change = match { n: n, before: before } {
+        { n: null } => "gone"
+        { before: null } => "new"
+        { n, before } => f"{n - before}"
+      },
+    )
+    |> select(id, place, change)
+    |> sort(
+      match id {
+        6 => 0
+        id => id
+      },
+    ),
+)

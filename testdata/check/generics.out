@@ -1,0 +1,297 @@
+error: undefined name `y`
+ --> check/generics.bgo:7:23
+  |
+7 | fn a1<T>(x: T) -> T { y }
+  |                       ^
+
+error: `a2` is declared to return int, but its body has type string
+ --> check/generics.bgo:8:23
+  |
+8 | fn a2<T>(x: T) -> int { "text" }
+  |                       ^^^^^^^^^^
+
+error: `length` expects a string, found int
+ --> check/generics.bgo:9:39
+  |
+9 | fn a3<T>(xs: list<T>) -> int { length(5) + len(xs) }
+  |                                       ^
+
+error: `int` is a type already; between `<` and `>` stand new names, such as `T`, for types that a call decides on
+  --> check/generics.bgo:10:7
+   |
+10 | fn a4<int>(x: int) -> int { x }
+   |       ^^^
+
+error: `T` is declared twice
+  --> check/generics.bgo:11:10
+   |
+11 | fn a5<T, T>(x: T) -> T { x }
+   |          ^
+
+error: `Sale` is a type already; between `<` and `>` stand new names, such as `T`, for types that a call decides on
+  --> check/generics.bgo:12:7
+   |
+12 | fn a6<Sale>(x: Sale) -> Sale { x }
+   |       ^^^^
+
+error: the default of `n` must be int, found string
+  --> check/generics.bgo:13:25
+   |
+13 | fn a7<T>(x: T, n: int = "a") -> lsit<T> { x }
+   |                         ^^^
+
+error: `lsit` takes no type arguments
+  --> check/generics.bgo:13:33
+   |
+13 | fn a7<T>(x: T, n: int = "a") -> lsit<T> { x }
+   |                                 ^^^^^^^
+
+error: the return type of `a8` is not known here; declare it with `-> type`
+  --> check/generics.bgo:14:54
+   |
+14 | fn a8<T>(xs: list<T>) { if len(xs) == 0 { 0 } else { a8(xs) } }
+   |                                                      ^^
+
+error: only a function at the top of a file can have names for types
+  --> check/generics.bgo:16:12
+   |
+16 |   fn inner<T>(y: T) -> T { y }
+   |            ^
+
+error: unknown type `T`; a function that has a name for a type says so first, as in `fn f<T>(x: T)`
+  --> check/generics.bgo:19:10
+   |
+19 | fn b0(x: T) -> int { 1 }
+   |          ^
+
+error: `count` is a built-in function; choose another name
+  --> check/generics.bgo:20:4
+   |
+20 | fn count<T>(x: T) -> int { 1 }
+   |    ^^^^^
+
+error: `a1` is declared twice in this file
+  --> check/generics.bgo:21:4
+   |
+21 | fn a1<T>(x: T) -> T { x }
+   |    ^^
+
+error: `first_of` expects list<T> for `xs`, found int
+  --> check/generics.bgo:31:19
+   |
+31 | let b1 = first_of(5)
+   |                   ^
+
+error: `first_of` expects list<T> for `xs`, found null
+  --> check/generics.bgo:32:19
+   |
+32 | let b2 = first_of(null)
+   |                   ^^^^
+
+error: cannot tell what `T` is here; write it, as in `first_of<int>(...)`
+  --> check/generics.bgo:33:10
+   |
+33 | let b3 = first_of([])
+   |          ^^^^^^^^
+
+error: cannot tell what `T` is here; write it, as in `empty<int>(...)`
+  --> check/generics.bgo:34:10
+   |
+34 | let b4 = empty()
+   |          ^^^^^
+
+error: `first_of<T>` takes one type
+  --> check/generics.bgo:35:19
+   |
+35 | let b5 = first_of<int, int>([])
+   |                   ^^^
+
+error: unknown type `itn`
+  --> check/generics.bgo:36:19
+   |
+36 | let b6 = first_of<itn>([])
+   |                   ^^^
+
+error: `first_of` expects list<string> for `xs`, found list<int>
+  --> check/generics.bgo:37:27
+   |
+37 | let b7 = first_of<string>([1])
+   |                           ^^^
+
+error: `T` is one type in a call of `larger`, but `a` makes it int, and `b` string
+  --> check/generics.bgo:38:20
+   |
+38 | let b8 = larger(1, "a")
+   |                    ^^^
+
+error: `larger` cannot be used with `T` = int?: this condition can be null; say what null means, with the condition in parentheses, for example `(a > b) ?? false`
+  --> check/generics.bgo:39:10
+   |
+39 | let b9 = larger(1, null)
+   |          ^^^^^^
+   = in `larger`, at check/generics.bgo:25: fn larger<T>(a: T, b: T) -> T { if a > b { a } else { b } }
+
+error: missing argument `xs` in call to `first_of`
+  --> check/generics.bgo:40:10
+   |
+40 | let c1 = first_of()
+   |          ^^^^^^^^^^
+
+error: too many arguments: `first_of` takes 1
+  --> check/generics.bgo:41:24
+   |
+41 | let c2 = first_of([1], [2])
+   |                        ^^^
+
+error: `first_of` has no parameter named `ys`; it takes xs
+  --> check/generics.bgo:42:19
+   |
+42 | let c3 = first_of(ys = [1])
+   |                   ^^
+
+error: this function has 2 parameters, but one with 1 parameter is needed here
+  --> check/generics.bgo:43:21
+   |
+43 | let c4 = pairs([1], fn(a, b) { a })
+   |                     ^^^^^^^^^^^^^^
+
+error: cannot tell the type of `x` here; write it, as in `x: int`
+  --> check/generics.bgo:44:23
+   |
+44 | let c5 = pairs([], fn(x) { x })
+   |                       ^
+
+error: cannot apply `+` to int and string; `f"{a} {b}"` puts values of any type into one string, and `to_int(s)` and `to_float(s)` make a number of a string
+  --> check/generics.bgo:45:29
+   |
+45 | let c6 = pairs([1], fn(x) { x + "a" })
+   |                             ^^^^^^^
+
+error: this function has 2 parameters, but one with 1 parameter is needed here
+  --> check/generics.bgo:46:21
+   |
+46 | let c7 = pairs([1], larger)
+   |                     ^^^^^^
+
+error: `region_of` expects { region: T, qty: int } for `row`, found {qty: int}
+  --> check/generics.bgo:47:20
+   |
+47 | let c8 = region_of({ qty: 1 })
+   |                    ^^^^^^^^^^
+
+error: undefined name `oops`
+  --> check/generics.bgo:48:19
+   |
+48 | let c9 = first_of(oops)
+   |                   ^^^^
+
+error: `four` cannot be used with `T` = string: cannot apply `*` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+  --> check/generics.bgo:56:7
+   |
+56 | print(four("a"))
+   |       ^^^^
+   = in `twice`, at check/generics.bgo:51: fn twice<T>(x: T) { x * 2 }
+   = in `four`, at check/generics.bgo:52: fn four<T>(x: T) { twice(twice(x)) }
+
+error: `share` cannot be used with `T` = {units: int}: there is no column or variable `qty`; the table has units
+  --> check/generics.bgo:57:36
+   |
+57 | print(from_rows([{ units: 1 }]) |> share())
+   |                                    ^^^^^
+   = in `share`, at check/generics.bgo:53: fn share<T>(t: table<T>) { t |> derive(share = qty / 100) }
+
+error: there is no column or variable `string`; the table has units
+  --> check/generics.bgo:58:58
+   |
+58 | print(from_rows([{ units: 1 }]) |> derive(double = twice(string)))
+   |                                                          ^^^^^^
+
+error: `twice` cannot be used with `T` = string: cannot apply `*` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+  --> check/generics.bgo:59:54
+   |
+59 | print(from_rows([{ units: "a" }]) |> derive(double = twice(units)))
+   |                                                      ^^^^^
+   = in `twice`, at check/generics.bgo:51: fn twice<T>(x: T) { x * 2 }
+
+error: `twice` cannot be used with `T` = string: cannot apply `*` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+  --> check/generics.bgo:60:18
+   |
+60 | print(map(["a"], twice), pairs(["a"], twice))
+   |                  ^^^^^
+   = in `twice`, at check/generics.bgo:51: fn twice<T>(x: T) { x * 2 }
+
+error: `twice` cannot be used with `T` = string: cannot apply `*` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+  --> check/generics.bgo:60:39
+   |
+60 | print(map(["a"], twice), pairs(["a"], twice))
+   |                                       ^^^^^
+   = in `twice`, at check/generics.bgo:51: fn twice<T>(x: T) { x * 2 }
+
+error: `grow` cannot be used with `T` = int: more than 64 functions need one another here, each for new types, which may never end
+  --> check/generics.bgo:61:7
+   |
+61 | print(grow(1))
+   |       ^^^^
+   = in `grow`, at check/generics.bgo:54: fn grow<T>(x: T) -> int { grow([x]) }
+
+error: `rows` cannot be used with `T` = int: expected a row type such as `{id: int}`, found int
+  --> check/generics.bgo:62:7
+   |
+62 | print(rows<int>("a.csv"))
+   |       ^^^^
+   = in `rows`, at check/generics.bgo:55: fn rows<T>(path: string) { read_csv<T>(path) }
+
+error: this record has no field `b`; its fields are a
+  --> check/generics.bgo:63:33
+   |
+63 | print(lists.nth<{ a: int }>([]).b, lists.nth(1), lists.nth)
+   |                                 ^
+
+error: `lists.nth` expects list<T> for `xs`, found int
+  --> check/generics.bgo:63:46
+   |
+63 | print(lists.nth<{ a: int }>([]).b, lists.nth(1), lists.nth)
+   |                                              ^
+
+error: `lists.nth` is a function for values of many types, and nothing here says which; to pass it along, wrap it in one that does, as in `fn(x: int) { lists.nth(x) }`
+  --> check/generics.bgo:63:50
+   |
+63 | print(lists.nth<{ a: int }>([]).b, lists.nth(1), lists.nth)
+   |                                                  ^^^^^^^^^
+
+error: positional arguments must come before named arguments
+  --> check/generics.bgo:64:37
+   |
+64 | print(lists.every_other(xs = ["a"], 1))
+   |                                     ^
+
+error: `twice` is a function for values of many types, and nothing here says which; to pass it along, wrap it in one that does, as in `fn(x: int) { twice(x) }`
+  --> check/generics.bgo:67:10
+   |
+67 | let d1 = twice
+   |          ^^^^^
+
+error: `twice` is a function for values of many types, and nothing here says which; to pass it along, wrap it in one that does, as in `fn(x: int) { twice(x) }`
+  --> check/generics.bgo:68:11
+   |
+68 | let d2 = [twice]
+   |           ^^^^^
+
+error: expected fn(int) -> string, found fn(x: int) -> int
+  --> check/generics.bgo:69:29
+   |
+69 | let d3: fn(int) -> string = twice
+   |                             ^^^^^
+
+error: `twice` cannot be used with `T` = string: cannot apply `*` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+  --> check/generics.bgo:70:32
+   |
+70 | let d4: fn(string) -> string = twice
+   |                                ^^^^^
+   = in `twice`, at check/generics.bgo:51: fn twice<T>(x: T) { x * 2 }
+
+error: a function that takes (int) and returns int? is needed here, and `first_of` is fn(xs: list<T>) -> T?
+  --> check/generics.bgo:71:27
+   |
+71 | let d5: fn(int) -> int? = first_of
+   |                           ^^^^^^^^

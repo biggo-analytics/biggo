@@ -1,0 +1,71 @@
+// Mistakes with names for types, in declarations and in calls.
+import "../run/lib/lists.bgo" as lists
+
+type Sale = { region: string, qty: int }
+
+// Whatever `T` is, and though nothing calls them.
+fn a1<T>(x: T) -> T { y }
+fn a2<T>(x: T) -> int { "text" }
+fn a3<T>(xs: list<T>) -> int { length(5) + len(xs) }
+fn a4<int>(x: int) -> int { x }
+fn a5<T, T>(x: T) -> T { x }
+fn a6<Sale>(x: Sale) -> Sale { x }
+fn a7<T>(x: T, n: int = "a") -> lsit<T> { x }
+fn a8<T>(xs: list<T>) { if len(xs) == 0 { 0 } else { a8(xs) } }
+fn a9(x: int) -> int {
+  fn inner<T>(y: T) -> T { y }
+  inner(x) + inner("a")
+}
+fn b0(x: T) -> int { 1 }
+fn count<T>(x: T) -> int { 1 }
+fn a1<T>(x: T) -> T { x }
+
+// In what they are called with.
+fn first_of<T>(xs: list<T>) -> T? { if len(xs) == 0 { null } else { xs[0] } }
+fn larger<T>(a: T, b: T) -> T { if a > b { a } else { b } }
+fn pairs<A, B>(xs: list<A>, f: fn(A) -> B) -> list<{ from: A, to: B }> {
+  map(xs, fn(x) { { from: x, to: f(x) } })
+}
+fn empty<T>() -> list<T> { [] }
+fn region_of<T>(row: { region: T, qty: int }) -> T { row.region }
+let b1 = first_of(5)
+let b2 = first_of(null)
+let b3 = first_of([])
+let b4 = empty()
+let b5 = first_of<int, int>([])
+let b6 = first_of<itn>([])
+let b7 = first_of<string>([1])
+let b8 = larger(1, "a")
+let b9 = larger(1, null)
+let c1 = first_of()
+let c2 = first_of([1], [2])
+let c3 = first_of(ys = [1])
+let c4 = pairs([1], fn(a, b) { a })
+let c5 = pairs([], fn(x) { x })
+let c6 = pairs([1], fn(x) { x + "a" })
+let c7 = pairs([1], larger)
+let c8 = region_of({ qty: 1 })
+let c9 = first_of(oops)
+
+// In what they do with it.
+fn twice<T>(x: T) { x * 2 }
+fn four<T>(x: T) { twice(twice(x)) }
+fn share<T>(t: table<T>) { t |> derive(share = qty / 100) }
+fn grow<T>(x: T) -> int { grow([x]) }
+fn rows<T>(path: string) { read_csv<T>(path) }
+print(four("a"))
+print(from_rows([{ units: 1 }]) |> share())
+print(from_rows([{ units: 1 }]) |> derive(double = twice(string)))
+print(from_rows([{ units: "a" }]) |> derive(double = twice(units)))
+print(map(["a"], twice), pairs(["a"], twice))
+print(grow(1))
+print(rows<int>("a.csv"))
+print(lists.nth<{ a: int }>([]).b, lists.nth(1), lists.nth)
+print(lists.every_other(xs = ["a"], 1))
+
+// As a value.
+let d1 = twice
+let d2 = [twice]
+let d3: fn(int) -> string = twice
+let d4: fn(string) -> string = twice
+let d5: fn(int) -> int? = first_of

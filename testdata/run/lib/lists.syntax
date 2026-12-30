@@ -1,0 +1,16 @@
+(let step 2)
+(fn every_other<T>(xs: list<T>) -> list<T>
+  (block
+    (call map
+      (call filter
+        (call range (call len xs))
+        (lambda (i) (block (== (% i step) 0))))
+      (lambda (i) (block (index xs i))))))
+(fn nth<T>(xs: list<T>, n: int) -> T
+  (default n 0)
+  (block
+    (if
+      (>= n (call len xs))
+      (block (call fail (text "there is no item " n ""))))
+    (index xs n)))
+(fn load<T>(name: string) (block (call read_csv <T> (+ "../data/" name))))

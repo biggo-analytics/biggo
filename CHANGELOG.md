@@ -6,6 +6,23 @@ What is new in each version, and what a program that was written for the one bef
 
 ### New
 
+- [Strings with values in them](docs/02-language.md#strings): `f"{region}: {qty} pieces"`, which works on
+  columns too. A value that can be null is an error before the program runs.
+- [Strings of several lines](docs/02-language.md#strings), between `"""`, such as the text of a query. The
+  space that sets them in with the program does not belong to them.
+- [Patterns](docs/02-language.md#match) of a `match` can be ranges (`1 to 9`), comparisons (`> 9`),
+  names (`n => n * 2`) and records (`{ region: "north", qty }`), and an arm can have a condition
+  (`n if n % 2 == 0 => ...`). They work on columns too. The checker knows which values are left: a
+  `_` is only needed for those, and the message names one of them.
+- [`import "lib/shop.bgo" as shop`](docs/02-language.md#a-name-for-the-file) keeps the names of a
+  file apart from those of the program, which writes `shop.total(x)`, `shop.rate` and `shop.Sale`.
+- [Functions for values of any type](docs/02-language.md#functions-for-values-of-any-type):
+  `fn first_of<T>(xs: list<T>) -> T?` works for a list of anything, and
+  `fn with_share<T>(t: table<T>)` for every table that has the columns it names, and keeps the
+  others.
+- [The comment above a declaration](docs/02-language.md#comment) says what it is for: an editor
+  shows it with the declaration wherever the name is used, and `:help name` prints both at the
+  prompt. For a built-in function an editor shows what the reference says.
 - [Numbers and dates in the form a file has them](docs/05-data-sources.md#numbers-and-dates-in-another-form):
   `read_csv<Invoice>("invoices.csv", decimal = ",", date_format = "%d/%m/%Y")` reads `1.234,50 €` and
   `31/12/2026` straight into `decimal` and `date` columns. `datetime_format` does the same for times,
@@ -42,6 +59,7 @@ What is new in each version, and what a program that was written for the one bef
 - [`json_get(s, "user.name")`](docs/05-data-sources.md#json-inside-a-column) takes a value out of JSON that
   stands in a column of strings. `try_json_get` gives null for a text that is not JSON.
 - `mode(x)`, the value that occurs most often in a group.
+- `is_null(x)` takes a list, a record and a map too.
 - `print(t, decimals = 2)` shows every number with a fraction with two digits after the point. `to_markdown`,
   `to_html`, `write_markdown` and `write_html` take `decimals` too.
 - [`assert_unique` and `assert_no_nulls`](docs/04-tables.md#checking-a-table) say in the program what it
@@ -53,12 +71,16 @@ What is new in each version, and what a program that was written for the one bef
 - The new functions take their names away from a program that declares a function called
   `assert_no_nulls`, `assert_unique`, `complete`, `cut`, `date_range`, `exists`, `json_get`, `list_files`,
   `mode`, `moving_count`, `moving_stddev`, `read_text`, `recode`, `scalar`, `try_json_get` or `write_text`.
+- A pattern of a `match` for which the ones above it leave no value, such as the second `1` of
+  `match n { 1 => "a", 1 => "b", _ => "c" }`, is an error. Until now it was passed over in silence.
+- A `match` can have at most 10,000 patterns.
 - An argument of a built-in function that is given twice, as in `join(b, on = id, how = "left", how = "inner")`,
   is an error before the program runs. The second one used to win. So is a column that `rename` gives two
   new names.
 - A pattern that cannot read any date, such as `"dd/mm/yyyy"` or `"%d/%m"`, is an error in `parse_date` and
   its like before the program runs. It used to be one for each value, or null in `try_parse_date`.
 - `%y` with `era = "buddhist"` reads two digits as a year from 2500 to 2599: `69` is 2569, which is 2026.
+- `print(0.00005)` shows `0.00005`, as a table and `to_string` do. It used to show `5e-5`.
 - `write_csv` and `write_json` work on all cores, and write a large table more than twice as fast.
 - `biggo infer` names the few values of a column that do not fit its type, and their place.
 

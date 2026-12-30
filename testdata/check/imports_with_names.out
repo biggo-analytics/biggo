@@ -1,0 +1,137 @@
+error: `shop` is already the name of an imported file
+ --> check/imports_with_names.bgo:2:34
+  |
+2 | import "../run/lib/units.bgo" as shop
+  |                                  ^^^^
+
+error: `shop` is already the name of an imported file
+ --> check/imports_with_names.bgo:7:5
+  |
+7 | let shop = 5
+  |     ^^^^
+
+error: `units` is already the name of an imported file
+ --> check/imports_with_names.bgo:8:4
+  |
+8 | fn units() { print(1) }
+  |    ^^^^^
+
+error: `shop` has no `aera`; did you mean `area`?
+  --> check/imports_with_names.bgo:11:15
+   |
+11 | let _1 = shop.aera({ region: "north", price: 1.0, qty: 1 })
+   |               ^^^^
+
+error: `units` has no `foot`; it has with_unit, unit
+  --> check/imports_with_names.bgo:12:16
+   |
+12 | let _2 = units.foot
+   |                ^^^^
+
+error: undefined name `rate`; did you mean `shop.rate`?
+  --> check/imports_with_names.bgo:13:10
+   |
+13 | let _3 = rate + 1
+   |          ^^^^
+
+error: undefined function `total`; did you mean `shop.total`?
+  --> check/imports_with_names.bgo:14:10
+   |
+14 | let _4 = total(1.0, 2)
+   |          ^^^^^
+
+error: unknown type `Sale`; did you mean `shop.Sale`?
+  --> check/imports_with_names.bgo:15:9
+   |
+15 | let _5: Sale = { region: "north", price: 1.0, qty: 1 }
+   |         ^^^^
+
+error: `shop` has no type `Sail`; its types are Sale
+  --> check/imports_with_names.bgo:16:14
+   |
+16 | let _6: shop.Sail = 1
+   |              ^^^^
+
+error: `units` has no type `Unit`
+  --> check/imports_with_names.bgo:17:15
+   |
+17 | let _7: units.Unit = 1
+   |               ^^^^
+
+error: there is no imported file `shapes`; `import "..." as shapes` gives a file this name
+  --> check/imports_with_names.bgo:18:9
+   |
+18 | let _8: shapes.Rect = unit_square
+   |         ^^^^^^
+
+error: `shop` has no `units`; did you mean `unit`?
+  --> check/imports_with_names.bgo:19:15
+   |
+19 | let _9 = shop.units
+   |               ^^^^^
+
+error: undefined name `rate`; did you mean `shop.rate`?
+  --> check/imports_with_names.bgo:20:49
+   |
+20 | let _10 = from_rows([{ rat: 1 }]) |> derive(b = rate)
+   |                                                 ^^^^
+
+error: `shop` is an imported file, not a value; what it declares is written `shop.taxed`
+  --> check/imports_with_names.bgo:23:11
+   |
+23 | let _11 = shop
+   |           ^^^^
+
+error: unknown type `shop`; this is an imported file, whose types are written `shop.Sale`
+  --> check/imports_with_names.bgo:24:10
+   |
+24 | let _12: shop = 1
+   |          ^^^^
+
+error: `shop` is an imported file, not a value; what it declares is written `shop.taxed`
+  --> check/imports_with_names.bgo:25:11
+   |
+25 | let _13 = shop(5)
+   |           ^^^^
+
+error: `Sale` is a type of `shop`, not a value
+  --> check/imports_with_names.bgo:26:16
+   |
+26 | let _14 = shop.Sale
+   |                ^^^^
+
+error: cannot call a value of type float
+  --> check/imports_with_names.bgo:27:11
+   |
+27 | let _15 = shop.rate(5)
+   |           ^^^^^^^^^
+
+error: `shop.total` expects float for `price`, found string
+  --> check/imports_with_names.bgo:28:22
+   |
+28 | let _16 = shop.total("a", 2)
+   |                      ^^^
+
+error: missing argument `qty` in call to `shop.total`
+  --> check/imports_with_names.bgo:29:11
+   |
+29 | let _17 = shop.total(1.0)
+   |           ^^^^^^^^^^^^^^^
+
+error: `Sale` takes no type arguments
+  --> check/imports_with_names.bgo:30:20
+   |
+30 | let _18: shop.Sale<int> = _5
+   |                    ^^^
+
+error: cannot call a value of type float
+  --> check/imports_with_names.bgo:31:17
+   |
+31 | let _19 = _5 |> shop.rate()
+   |                 ^^^^^^^^^
+
+error: a value of type int has no field `rate`
+  --> check/imports_with_names.bgo:32:31
+   |
+32 | fn f(shop: int) -> int { shop.rate }
+   |                               ^^^^

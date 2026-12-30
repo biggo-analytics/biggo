@@ -1,0 +1,14 @@
+// Prices for imports_with_names.bgo, with names that are common in other files too.
+import "units.bgo"
+
+type Sale = { region: string, price: float, qty: int }
+
+let rate = 0.07
+let regions = ["north", "south"]
+fn area(sale: Sale) -> string { f"{sale.region} ({unit})" }
+fn total(price: float, qty: int, discount: float = 0.0) -> float { price * qty * (1 - discount) }
+fn sales() -> table<Sale> {
+  from_rows([{ region: "north", price: 2.0, qty: 3 }, { region: "south", price: 4.0, qty: 5 }])
+}
+let taxed = fn(value: float) { value * (1 + rate) }
+print("shop loaded")

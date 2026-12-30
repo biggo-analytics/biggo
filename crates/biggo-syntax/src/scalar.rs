@@ -238,6 +238,14 @@ pub fn float_cmp(a: f64, b: f64) -> std::cmp::Ordering {
     float_key(a).total_cmp(&float_key(b))
 }
 
+/// A float as it is written wherever a program shows one: with the fewest digits that no other
+/// float has, a point, and an exponent where it would have many zeros. Arrow writes the floats
+/// of a column with the same library. `{:?}` takes the other one of two texts of the same
+/// length where the float is just between them.
+pub fn format_float(value: f64) -> String {
+    ryu::Buffer::new().format(float_key(value)).to_string()
+}
+
 /// -1, 0 or 1 for a float, where the library gives 1 for zero. Not a number stays so.
 pub fn float_sign(value: f64) -> f64 {
     if value == 0.0 { 0.0 } else { value.signum() }

@@ -1,0 +1,31 @@
+// Strings that are not what they should be. Each mistake has one message.
+let a = f"{qty of {total}"
+let b = f"qty {"
+let c = f"{} pieces"
+let d = f"{a b}"
+let e = f"a } b"
+let f = f"{a +}"
+let g = "\q"
+let gg = f"\{a} {b}"
+let h = f"{upper(x} and {y}"
+let i = f"{x:.1f} {n:,} {r:.2%} {day:%d/%m/%Y} {x!r} {x:>10}"
+let j = """abc"""
+let k = """
+  abc"""
+let l = """
+    abc
+  def
+    """
+let m = f"""
+  {a}
+	{b}
+  """
+let n = f"{f"{x"} {y}"
+let ok = f"{1}"
+let o = """
+  a \
+  \u
+  """
+let p = f"""
+  {f(x
+  """

@@ -80,7 +80,7 @@ impl fmt::Display for ColType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub name: Arc<str>,
     pub ty: ColType,
@@ -96,7 +96,7 @@ impl Field {
 }
 
 /// The columns of a table, in order. Column names are unique.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Schema {
     pub fields: Vec<Field>,
 }
@@ -160,7 +160,7 @@ impl fmt::Display for Scalar {
             Scalar::Null => f.write_str("null"),
             Scalar::Bool(value) => write!(f, "{value}"),
             Scalar::Int(value) => write!(f, "{value}"),
-            Scalar::Float(value) => write!(f, "{value:?}"),
+            Scalar::Float(value) => f.write_str(&scalar::format_float(*value)),
             Scalar::Str(value) => write!(f, "{}", Quoted(value)),
             Scalar::Date(days) => match Date::from_days(*days) {
                 Some(date) => write!(f, "{date}"),

@@ -17,11 +17,12 @@ use std::io::{self, Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
-use biggo_syntax::ast::{Ast, StmtKind};
-use biggo_syntax::{Diagnostic, Interner, SourceFile, Span, shown_path};
+use biggo_syntax::ast::{Stmt, StmtKind};
+use biggo_syntax::{Diagnostic, Interner, Parsed, SourceFile, Span, shown_path};
 use biggo_types::hir::{Builtin, Expr, ExprKind, Program};
-use biggo_types::{Checked, Checker, Names, Type};
+use biggo_types::{Checked, Checker, Index, Input, Mark, Modules, Names, Namespace, Type, Use};
 
 pub use value::{Closure, Decimal, Key, Map, Record, Repr, Value};
 pub use vm::{Module, RuntimeError, Vm};
@@ -90,6 +91,33 @@ struct Ready {
     path: Option<PathBuf>,
 }
 
+/// A source that has passed the checker.
+struct Prepared {
+    checked: Checked,
+    /// What the session held before it, and after the files that it imports.
+    before: Mark,
+    /// The files whose names it uses as if they were its own.
+    joined: Vec<PathBuf>,
+}
+
+/// An imported file that has passed the checker.
+struct File {
+    /// The names that it declares itself.
+    own: Namespace,
+    /// The files whose names it uses as if they were its own, and gives to others, in the
+    /// order of the imports.
+    joined: Vec<PathBuf>,
+}
+
+/// The files that a session has imported.
+#[derive(Clone, Default)]
+struct Files {
+    /// A file is loaded once, however often it is imported.
+    loaded: HashMap<PathBuf, Rc<File>>,
+    /// Those whose names are in the scope at hand.
+    joined: HashSet<PathBuf>,
+}
+
 /// A sequence of source texts that are checked and run one after another, each seeing the
 /// top-level definitions of those before it: the entries of a REPL, or a file and the files
 /// it imports. A session either only checks its sources or runs every one of them.
@@ -97,8 +125,7 @@ pub struct Session<W> {
     interner: Interner,
     checker: Checker,
     vm: Vm<W>,
-    /// The files imported so far. A file is loaded once, however often it is imported.
-    imported: HashSet<PathBuf>,
+    files: Files,
     /// The files whose own imports are being loaded, outermost first.
     importing: Vec<PathBuf>,
     /// The files that any source asked for, those too that could not be imported.
@@ -137,6 +164,17 @@ impl Source<'_> {
     }
 }
 
+/// A source text for the checker, which can need it again when the text has been checked: for
+/// the functions with names for types that it declares.
+fn input(name: &str, text: &str, parsed: Parsed) -> Arc<Input> {
+    Arc::new(Input {
+        name: name.into(),
+        text: text.into(),
+        ast: parsed.ast,
+        comments: parsed.comments,
+    })
+}
+
 /// Removes the `.` and `..` steps of a path without looking at the file system, so that one
 /// file has one path however the imports that lead to it are written.
 pub fn normalize(path: &Path) -> PathBuf {
@@ -163,7 +201,7 @@ impl<W: Write> Session<W> {
             interner: Interner::new(),
             checker: Checker::new(),
             vm: Vm::new(out),
-            imported: HashSet::new(),
+            files: Files::default(),
             importing: Vec::new(),
             asked_for: HashSet::new(),
             provided: HashMap::new(),
@@ -181,7 +219,7 @@ impl<W: Write> Session<W> {
 
     /// The files the session has imported, in no particular order.
     pub fn imported(&self) -> impl Iterator<Item = &Path> {
-        self.imported.iter().map(PathBuf::as_path)
+        self.files.loaded.keys().map(PathBuf::as_path)
     }
 
     /// The files that the sources so far depend on: if one of them changes, or comes into being,
@@ -206,7 +244,8 @@ impl<W: Write> Session<W> {
             dir: &dir,
             import: None,
         };
-        self.prepare(source, Outcome::Unused, &mut Vec::new())
+        let prepared = self.prepare(source, Outcome::Unused, &mut Vec::new())?;
+        Ok(prepared.checked)
     }
 
     /// The type of `source`, written out, if it is one expression. Nothing runs, and nothing
@@ -222,8 +261,9 @@ impl<W: Write> Session<W> {
         if !parsed.diagnostics.is_empty() {
             return Err(errors(parsed.diagnostics));
         }
-        let ty = self.checker.type_of(&parsed.ast, &mut self.interner);
-        Ok(ty.map_err(errors)?.map(|ty| ty.to_string()))
+        let input = input(name, source, parsed);
+        let ty = self.checker.type_of(&input, &mut self.interner);
+        ty.map_err(errors)
     }
 
     /// The names that can be written at byte `offset` of `source`, as `Checker::names_at` gives
@@ -231,21 +271,28 @@ impl<W: Write> Session<W> {
     /// its statements with syntax errors are left out, and so is a file that cannot be
     /// imported.
     pub fn names_at(&mut self, source: &str, offset: u32) -> Option<Names> {
-        let ast = self.parse_leniently(source);
-        self.checker.names_at(&ast, &mut self.interner, offset)
+        let (input, modules) = self.parse_leniently(source);
+        self.checker
+            .names_at(&input, &mut self.interner, modules, offset)
     }
 
-    /// The expressions of `source` with their types, as `Checker::types_in` gives them. `source`
-    /// need not pass, as for `names_at`.
-    pub fn types_in(&mut self, source: &str) -> (Ast, Vec<Option<Type>>) {
-        let ast = self.parse_leniently(source);
-        let types = self.checker.types_in(&ast, &mut self.interner);
-        (ast, types)
+    /// What there is to know about the expressions and the names of `source`, as
+    /// `Checker::index` gives it. `source` need not pass, as for `names_at`.
+    pub fn index(&mut self, source: &str) -> Index {
+        let (input, modules) = self.parse_leniently(source);
+        self.checker.index(&input, &mut self.interner, modules)
+    }
+
+    /// What `path` stands for in the session, as in `total` or `shop.total`: something that
+    /// one of its sources declares.
+    pub fn look_up(&mut self, path: &str) -> Option<Use> {
+        self.checker.look_up(path, &mut self.interner)
     }
 
     /// The statements of `source` that have no syntax errors, with the definitions of the files
-    /// that it imports in reach, except those of a file that has errors.
-    fn parse_leniently(&mut self, source: &str) -> Ast {
+    /// that it imports in reach, except those of a file that has errors. The files that have a
+    /// name in `source` are returned.
+    fn parse_leniently(&mut self, source: &str) -> (Arc<Input>, Modules) {
         let dir = self.vm.base_dir().to_path_buf();
         let from = Source {
             name: "",
@@ -254,12 +301,12 @@ impl<W: Write> Session<W> {
             import: None,
         };
         let parsed = biggo_syntax::parse(source, &mut self.interner);
+        let (mut joined, mut modules) = (Vec::new(), Vec::new());
         for stmt in &parsed.ast.stmts {
-            if let StmtKind::Import { path } = &stmt.kind {
-                self.import(from, path, stmt.span, &mut Vec::new()).ok();
-            }
+            self.import(from, stmt, &mut joined, &mut modules, &mut Vec::new())
+                .ok();
         }
-        parsed.ast
+        (input("", source, parsed), modules)
     }
 
     /// Checks `source` and the files it imports, then runs them, the imported files first.
@@ -273,16 +320,16 @@ impl<W: Write> Session<W> {
             import: None,
         };
         let mut ready = Vec::new();
-        let (mark, imported) = (self.checker.mark(), self.imported.clone());
+        let (mark, files) = (self.checker.mark(), self.files.clone());
         let prepare = AssertUnwindSafe(|| self.prepare(source, outcome, &mut ready));
-        let checked = panic::catch_unwind(prepare).unwrap_or_else(|panic| {
+        let prepared = panic::catch_unwind(prepare).unwrap_or_else(|panic| {
             // Whoever goes on after a mistake of biggo itself has the session as it was.
             self.checker.rewind(mark);
-            self.imported = imported;
+            self.files = files;
             self.importing.clear();
             panic::resume_unwind(panic)
         });
-        let mut program = checked.map_err(Failure::Static)?.program;
+        let mut program = prepared.map_err(Failure::Static)?.checked.program;
         if outcome == Outcome::Shown {
             show_value(&mut program);
         }
@@ -303,8 +350,12 @@ impl<W: Write> Session<W> {
                 Ok(result) => value = result,
                 Err(error) => {
                     // The files that did not run to their end are not here to be used.
-                    for ready in &ready[index..] {
-                        ready.path.as_ref().map(|path| self.imported.remove(path));
+                    for path in ready[index..]
+                        .iter()
+                        .filter_map(|ready| ready.path.as_ref())
+                    {
+                        self.files.loaded.remove(path);
+                        self.files.joined.remove(path);
                     }
                     return Err(Failure::Runtime(error));
                 }
@@ -321,43 +372,107 @@ impl<W: Write> Session<W> {
         source: Source,
         outcome: Outcome,
         ready: &mut Vec<Ready>,
-    ) -> Result<Checked, StaticErrors> {
+    ) -> Result<Prepared, StaticErrors> {
         let parsed = biggo_syntax::parse(source.text, &mut self.interner);
         if !parsed.diagnostics.is_empty() {
             return Err(source.errors(parsed.diagnostics));
         }
-        let (mark, imported) = (self.checker.mark(), self.imported.clone());
-        let mut imports = || {
-            for stmt in &parsed.ast.stmts {
-                if let StmtKind::Import { path } = &stmt.kind {
-                    self.import(source, path, stmt.span, ready)?;
-                }
+        let (mark, files) = (self.checker.mark(), self.files.clone());
+        let input = input(source.name, source.text, parsed);
+        let mut prepare = || {
+            let (mut joined, mut modules) = (Vec::new(), Vec::new());
+            for stmt in &input.ast.stmts {
+                self.import(source, stmt, &mut joined, &mut modules, ready)?;
             }
+            let before = self.checker.mark();
             let used = outcome != Outcome::Unused;
-            let checked = self.checker.check(&parsed.ast, &mut self.interner, used);
-            checked.map_err(|diagnostics| source.errors(diagnostics))
+            let checked = self
+                .checker
+                .check(&input, &mut self.interner, modules, used);
+            Ok(Prepared {
+                checked: checked.map_err(|diagnostics| source.errors(diagnostics))?,
+                before,
+                joined,
+            })
         };
-        let checked = imports();
-        if checked.is_err() {
+        let prepared = prepare();
+        if prepared.is_err() {
             self.checker.rewind(mark);
-            self.imported = imported;
+            self.files = files;
         }
-        checked
+        prepared
+    }
+
+    /// Loads the file that `stmt` of the source `from` imports, if it is an import. The names of
+    /// the file join the scope, and the file is added to `joined`, or it is added to `modules`
+    /// with the name that the import gives it.
+    fn import(
+        &mut self,
+        from: Source,
+        stmt: &Stmt,
+        joined: &mut Vec<PathBuf>,
+        modules: &mut Modules,
+        ready: &mut Vec<Ready>,
+    ) -> Result<(), StaticErrors> {
+        let StmtKind::Import { path, alias, .. } = &stmt.kind else {
+            return Ok(());
+        };
+        let path = self.load(from, path, stmt.span, alias.is_some(), ready)?;
+        match alias {
+            None => {
+                self.join(&path);
+                joined.push(path);
+            }
+            Some(name) => {
+                let outside = self.enter();
+                self.join(&path);
+                modules.push((*name, Arc::new(self.leave(outside))));
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens an empty scope. Returns the files whose names are in the one before.
+    fn enter(&mut self) -> HashSet<PathBuf> {
+        self.checker.enter();
+        std::mem::take(&mut self.files.joined)
+    }
+
+    /// Goes back to the scope from before `enter`, which returned `joined`. Returns the names
+    /// in the one that ends.
+    fn leave(&mut self, joined: HashSet<PathBuf>) -> Namespace {
+        self.files.joined = joined;
+        self.checker.leave()
+    }
+
+    /// Puts the names of a loaded file into the scope at hand, after those of the files whose
+    /// names it uses as if they were its own.
+    fn join(&mut self, path: &Path) {
+        if !self.files.joined.insert(path.to_path_buf()) {
+            return;
+        }
+        let file = self.files.loaded[path].clone();
+        for path in &file.joined {
+            self.join(path);
+        }
+        self.checker.join(&file.own);
     }
 
     /// Loads the file that `from` imports as `target`, unless the session has it already, and
-    /// adds it to `ready`, after the files that it imports itself.
-    fn import(
+    /// adds it to `ready`, after the files that it imports itself. With `alone` it is checked
+    /// in a scope of its own, otherwise in that of `from`, which has its names afterwards.
+    fn load(
         &mut self,
         from: Source,
         target: &str,
         span: Span,
+        alone: bool,
         ready: &mut Vec<Ready>,
-    ) -> Result<(), StaticErrors> {
+    ) -> Result<PathBuf, StaticErrors> {
         let path = normalize(&from.dir.join(target));
         self.asked_for.insert(path.clone());
-        if self.imported.contains(&path) {
-            return Ok(());
+        if self.files.loaded.contains_key(&path) {
+            return Ok(path);
         }
         let fail = |message: String| Err(from.errors(vec![Diagnostic::new(span, message)]));
         if self.importing.contains(&path) {
@@ -385,15 +500,28 @@ impl<W: Write> Session<W> {
             import: from.import.or(Some(span)),
         };
         self.importing.push(path.clone());
-        let checked = self.prepare(source, Outcome::Unused, ready);
+        let outside = alone.then(|| self.enter());
+        let prepared = self.prepare(source, Outcome::Unused, ready);
+        let own = prepared.as_ref().ok();
+        let own = own.map(|prepared| self.checker.declared(prepared.before));
+        if let Some(outside) = outside {
+            self.leave(outside);
+        } else if own.is_some() {
+            self.files.joined.insert(path.clone());
+        }
         self.importing.pop();
+        let prepared = prepared?;
         ready.push(Ready {
             module: source.module(),
-            program: checked?.program,
+            program: prepared.checked.program,
             path: Some(path.clone()),
         });
-        self.imported.insert(path);
-        Ok(())
+        let file = File {
+            own: own.unwrap_or_default(),
+            joined: prepared.joined,
+        };
+        self.files.loaded.insert(path.clone(), Rc::new(file));
+        Ok(path)
     }
 }
 

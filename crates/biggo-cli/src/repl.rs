@@ -3,6 +3,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
 use biggo_eval::{Outcome, Session};
+use biggo_types::Use;
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
@@ -12,7 +13,8 @@ const NAME: &str = "<repl>";
 
 const COMMANDS: &str = "\
 :help            this list
-:help <name>     what a built-in function, a keyword or an operator does
+:help <name>     what a built-in function, a keyword or an operator does, or how the program
+                 declares the name, with the comment above it
 :type <expr>     the type of an expression, without running it; for a table, its columns
 :reset           forget every variable, function and type, as in a new session
 :quit            leave (also Ctrl-D)
@@ -102,6 +104,24 @@ fn meant(session: &mut Session<io::Stdout>, line: &str) -> Option<&'static str> 
     session.type_of(NAME, line).is_err().then_some(command)
 }
 
+/// How a name is declared, with the comment above it and the place, if that is in a file.
+fn declaration(name: &Use) -> String {
+    let mut text = format!("{}\n", name.head().unwrap_or_default());
+    let comment = name.comment().unwrap_or_default();
+    for line in comment.lines() {
+        text.push_str(format!("  {line}").trim_end());
+        text.push('\n');
+    }
+    if let Some(declared) = name.declared.as_ref().filter(|at| &*at.input.name != NAME) {
+        text.push_str(&format!(
+            "  ({}:{})\n",
+            declared.input.name,
+            declared.line()
+        ));
+    }
+    text
+}
+
 /// Runs a line that starts with `:`, which is for the REPL itself and not biggo code.
 /// Returns whether the session goes on.
 fn command(session: &mut Session<io::Stdout>, line: &str) -> bool {
@@ -112,9 +132,14 @@ fn command(session: &mut Session<io::Stdout>, line: &str) -> bool {
     match (word, rest) {
         (":quit" | ":q", "") => return false,
         (":help", "") => print!("{COMMANDS}"),
-        (":help", name) => match help::entry(name) {
-            Some(entry) => print!("{entry}"),
-            None => eprintln!("{}", help::unknown(name)),
+        (":help", name) => match (session.look_up(name), help::entry(name)) {
+            (None, None) => eprintln!("{}", help::unknown(name)),
+            (own, entry) => {
+                if let Some(own) = own {
+                    print!("{}", declaration(&own));
+                }
+                print!("{}", entry.unwrap_or_default());
+            }
         },
         (":reset", "") => *session = new_session(),
         (":type", "") => eprintln!("`:type` takes an expression, as in `:type 1 + 2`"),
@@ -187,7 +212,9 @@ pub fn repl() -> u8 {
         }
 
         if !entry.trim().is_empty() {
-            if may_continue && session.incomplete(&entry) {
+            // In a string of several lines, a blank one belongs to its text.
+            let in_string = line.is_some() && biggo_syntax::lex(&entry).unfinished;
+            if in_string || may_continue && session.incomplete(&entry) {
                 continue;
             }
             input.remember(&entry);

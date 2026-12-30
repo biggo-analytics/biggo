@@ -1475,10 +1475,34 @@ print(units(sales), units(returns), sales |> where(region == "north") |> units()
 
 - The columns are matched by name, in any order. Their types must be the same, except that a
   column that cannot be null fits where one that can is wanted.
-- The result of the function has the columns its return type says. A function cannot pass
-  through columns that it does not know of: to keep them, join its result back, or compute the
-  new column in place with [a function on columns](#your-own-functions-on-columns).
+- The result of the function has the columns its return type says.
 - The same holds wherever a table type is written, as in `let slim: table<{ qty: int }> = sales`.
+
+To keep the columns that it does not know of, a function takes a
+[table of any kind of row](02-language.md#functions-for-values-of-any-type). It can name every
+column that the tables have with which it is called:
+
+```biggo
+fn with_revenue<T>(t: table<T>) {
+  t |> derive(revenue = qty * (price ?? 0.0))
+}
+
+print(sales |> where(region == "south") |> with_revenue())
+```
+
+```text output
++------------+--------+---------+-----+-------+---------+
+| date       | region | product | qty | price | revenue |
++------------+--------+---------+-----+-------+---------+
+| 2026-01-20 | south  | widget  |   0 |   2.5 |     0.0 |
+| 2026-02-02 | south  | gadget  |   5 |  null |     0.0 |
+| 2026-03-01 | south  | widget  |  12 |   2.5 |    30.0 |
++------------+--------+---------+-----+-------+---------+
+```
+
+A function that adds or drops columns leaves out `-> type`, as this one does: the checker knows
+which columns come out. One that only picks or sorts rows can say that the columns stay as they are:
+`fn latest<T>(t: table<T>) -> table<T>`.
 
 ## Row order and reproducible results
 

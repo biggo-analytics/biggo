@@ -194,7 +194,8 @@ error: cannot apply `>` to int and string
   literal form (strings have `"`).
 - A `let`, `fn`, `type`, or `import` that you enter stays available until the session ends.
 - An entry that is not finished (an unclosed bracket, a trailing operator) shows the `..` prompt
-  and waits for the next line. Enter a blank line to submit it even though it is not finished.
+  and waits for the next line. Enter a blank line to submit it even though it is not finished. In a string of several lines, a
+  blank one belongs to the text.
 - An error does not end the session. What you declared earlier is still there.
 - File paths are relative to the folder where you started the REPL.
 - It accepts input from a pipe: `echo 'print(1 + 1)' | biggo repl` (no prompt).
@@ -210,7 +211,7 @@ A line that starts with `:` is a command to the REPL itself:
 | Command | What it does |
 | --- | --- |
 | `:help` | Lists these commands |
-| `:help <name>` | What a built-in function, a keyword or an operator does, as [`biggo help`](#biggo-help) prints it |
+| `:help <name>` | What a built-in function, a keyword or an operator does, as [`biggo help`](#biggo-help) prints it. For a function, a variable or a type of the session, also `shop.total`, how it is declared and the [comment](02-language.md#comment) above it |
 | `:type <expr>` | The type of an expression, without running it; for a table, its columns |
 | `:reset` | Forgets every variable, function and type, as in a new session |
 | `:quit` | Leaves, as Ctrl-D does |
@@ -266,7 +267,9 @@ The style rules:
   into one).
 - Unnecessary parentheses are removed, except those the author put around a compound expression
   for clarity.
-- Literals are kept as written (`1_000`, `1.50d`).
+- Literals are kept as written (`1_000`, `1.50d`), and so is what stands in the braces of a string.
+- The lines of a string in `"""` stand one level further in than the line it begins in. Its closing
+  quotes go with them, so that the text stays the same.
 
 The formatter guarantees two things, which are tested against every example program in the
 project: the meaning of the program does not change (the syntax tree and the comments stay the
@@ -581,8 +584,8 @@ input/output. Any editor that supports LSP can use it. Features:
 | Feature | Details |
 | --- | --- |
 | diagnostics | syntax and type errors as you type, from the same checker as `biggo check` |
-| hover | the type of the expression under the cursor (for a table, the list of columns at that point in the pipeline), in a file with errors too |
-| completion | the names that can be written at the cursor: the columns of the table at that point in the pipeline, the fields of a record, the variables, functions and types in scope, the built-in functions, and the keywords |
+| hover | what stands under the cursor, in a file with errors too: how a name is declared, with its type and the [comment](02-language.md#comment) above the declaration; what the [reference](06-builtins.md) says about a built-in function; the type of any other expression. The type of a table is the list of its columns at that point in the pipeline |
+| completion | the names that can be written at the cursor: the columns of the table at that point in the pipeline, the fields of a record, the variables, functions and types in scope, the built-in functions, and the keywords. The comment above a declaration, or the entry of the reference, comes with the name |
 | formatting | formats the whole file with the same formatter as `biggo fmt` |
 
 A file that you `import` is read first from the content that is open in the editor (even if it is
@@ -624,9 +627,10 @@ whatever is still open there is closed: brackets, an `if` that has no block yet,
 no value yet. A statement elsewhere in the file that does not parse is left out, so only the
 names it would declare are missing.
 
-The server offers nothing where no name can be completed: inside a string or a comment, at the
-name of something that is being declared, and in a statement that still does not parse with the
-cursor filled in.
+In the braces of a string such as `f"{region}: {`, the server offers what it does outside of one. It
+offers nothing where no name can be completed: in the text of a string or in a comment, at the name of
+something that is being declared, and in a statement that still does not parse with the cursor filled
+in.
 
 ### VS Code
 

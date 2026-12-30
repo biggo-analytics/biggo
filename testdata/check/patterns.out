@@ -1,0 +1,245 @@
+error: a name in a pattern stands for any value, and `limit` is a variable already; to compare with it write `x if x == limit`
+  --> check/patterns.bgo:10:20
+   |
+10 | let _1 = match n { limit => 1, _ => 2 }
+   |                    ^^^^^
+
+error: this arm is never reached; the `x` arm above takes everything, as a name in a pattern stands for any value
+  --> check/patterns.bgo:11:36
+   |
+11 | let _2 = match n { 1 => 1, x => x, _ => 2 }
+   |                                    ^
+
+error: this arm is never reached; the `open` arm above takes everything, as a name in a pattern stands for any value; a string is in quotes
+  --> check/patterns.bgo:12:34
+   |
+12 | let _3 = match text { open => 1, closed => 2 }
+   |                                  ^^^^^^
+
+error: a name in a pattern stands for any value, and `b` is a column already; to compare with it write `x if x == b`
+  --> check/patterns.bgo:13:62
+   |
+13 | let _4 = from_rows([{ a: 1, b: 2 }]) |> derive(c = match a { b => 1, _ => 2 })
+   |                                                              ^
+
+error: a name cannot stand beside a `|`, as the other patterns do not say what it stands for
+  --> check/patterns.bgo:14:20
+   |
+14 | let _5 = match n { x | 2 => 1, _ => 2 }
+   |                    ^
+
+error: `a` would stand for two values here
+  --> check/patterns.bgo:15:33
+   |
+15 | let _6 = match p { { x: a, z: { a } } => a, _ => false }
+   |                                 ^
+
+error: this is never reached; the patterns before it take every value that it matches
+  --> check/patterns.bgo:20:32
+   |
+20 | let _8 = match n { 1 => 1, 2 | 1 => 2, _ => 3 }
+   |                                ^
+
+error: this is never reached; the patterns before it take every value that it matches
+  --> check/patterns.bgo:21:33
+   |
+21 | let _9 = match n { 1 to 5 => 1, 3 => 2, 5 to 7 => 3, 2 to 6 => 4, _ => 5 }
+   |                                 ^
+
+error: this is never reached; the patterns before it take every value that it matches
+  --> check/patterns.bgo:21:54
+   |
+21 | let _9 = match n { 1 to 5 => 1, 3 => 2, 5 to 7 => 3, 2 to 6 => 4, _ => 5 }
+   |                                                      ^^^^^^
+
+error: this is never reached; the patterns before it take every value that it matches
+  --> check/patterns.bgo:22:42
+   |
+22 | let _10 = match n { < 0 => 1, >= 0 => 2, 7 => 3 }
+   |                                          ^
+
+error: this is never reached; the patterns before it take every value that it matches
+  --> check/patterns.bgo:23:53
+   |
+23 | let _11 = match p { { x: 1 } => 1, { x: > 1 } => 2, { x: 1 to 9, z: { a: true } } => 3, _ => 4 }
+   |                                                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: this is never reached; the patterns before it take every value that it matches
+  --> check/patterns.bgo:24:50
+   |
+24 | let _12 = match n { 1 if n > limit => 1, 1 => 2, 1 if n < limit => 3, _ => 4 }
+   |                                                  ^
+
+error: this `match` does not cover every value, such as `10`; add a `_ => ...` arm
+  --> check/patterns.bgo:27:17
+   |
+27 | let _13 = match n { < 0 => 1, 0 => 2, 1 to 9 => 3, > 10 => 4 }
+   |                 ^
+
+error: this `match` does not cover every value, such as `null`; add a `_ => ...` arm
+  --> check/patterns.bgo:28:17
+   |
+28 | let _14 = match maybe { < 0 => 1, >= 0 => 2 }
+   |                 ^^^^^
+
+error: this `match` does not cover every value, such as `3`; add a `_ => ...` arm
+  --> check/patterns.bgo:29:17
+   |
+29 | let _15 = match n { 1 => 1, 2 => 2 }
+   |                 ^
+
+error: this `match` does not cover every value, such as `"a"`; add a `_ => ...` arm
+  --> check/patterns.bgo:30:17
+   |
+30 | let _16 = match text { "a" if n > 1 => 1, < "a" => 1, > "a" => 2 }
+   |                 ^^^^
+
+error: this `match` does not cover every value; add a `_ => ...` arm
+  --> check/patterns.bgo:31:17
+   |
+31 | let _17 = match text { "a" => 1, "b" => 2 }
+   |                 ^^^^
+
+error: this `match` does not cover every value, such as `2.0`; add a `_ => ...` arm
+  --> check/patterns.bgo:32:17
+   |
+32 | let _18 = match 1.5 { < 0 => 1, 0 to 1.5 => 2 }
+   |                 ^^^
+
+error: this `match` does not cover every value, such as `2d`; add a `_ => ...` arm
+  --> check/patterns.bgo:33:17
+   |
+33 | let _19 = match 1.5d { < 1.5d => 1, > 2.25d => 2 }
+   |                 ^^^^
+
+error: this `match` does not cover every value, such as `@2026-01-01T00:00:00`; add a `_ => ...` arm
+  --> check/patterns.bgo:34:17
+   |
+34 | let _20 = match time { < @2026-01-01 => 1, > @2026-01-01 => 2 }
+   |                 ^^^^
+
+error: this `match` does not cover every value, such as `@2026-02-01`; add a `_ => ...` arm
+  --> check/patterns.bgo:35:17
+   |
+35 | let _21 = match @2026-01-01 { <= @2026-01-31 => 1, >= @2026-02-02 => 2 }
+   |                 ^^^^^^^^^^^
+
+error: this `match` does not cover every value, such as `{ x: 0, y: null }`; add a `_ => ...` arm
+  --> check/patterns.bgo:36:17
+   |
+36 | let _22 = match p { { x: 1 } => 1, { y: "a" } => 2, { x: > 1 } => 3 }
+   |                 ^
+
+error: this `match` does not cover every value, such as `{ z: { a: false } }`; add a `_ => ...` arm
+  --> check/patterns.bgo:37:17
+   |
+37 | let _23 = match p { { y: null } => 1, { z: { a: true } } => 2 }
+   |                 ^
+
+error: this `match` does not cover every value; add a `_ => ...` arm
+  --> check/patterns.bgo:38:17
+   |
+38 | let _24 = match n { x if x > 1 => 1 }
+   |                 ^
+
+error: a value of type int is never null
+  --> check/patterns.bgo:41:21
+   |
+41 | let _25 = match n { null => 1, "a" => 2, 1.5 => 3, _ => 4 }
+   |                     ^^^^
+
+error: cannot apply `==` to int and string; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+  --> check/patterns.bgo:41:32
+   |
+41 | let _25 = match n { null => 1, "a" => 2, 1.5 => 3, _ => 4 }
+   |                                ^^^
+
+error: no value of type int matches this
+  --> check/patterns.bgo:41:42
+   |
+41 | let _25 = match n { null => 1, "a" => 2, 1.5 => 3, _ => 4 }
+   |                                          ^^^
+
+error: no value of type int is in this range; the lower end comes first, as in `1 to 5`
+  --> check/patterns.bgo:42:21
+   |
+42 | let _26 = match n { 5 to 1 => 1, > "a" => 2, _ => 4 }
+   |                     ^^^^^^
+
+error: cannot apply `>` to int and string; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+  --> check/patterns.bgo:42:34
+   |
+42 | let _26 = match n { 5 to 1 => 1, > "a" => 2, _ => 4 }
+   |                                  ^^^^^
+
+error: cannot apply `>` to bool and bool
+  --> check/patterns.bgo:43:24
+   |
+43 | let _27 = match true { > false => 1, _ => 2 }
+   |                        ^^^^^^^
+
+error: a value of type int has no fields
+  --> check/patterns.bgo:44:21
+   |
+44 | let _28 = match n { { x: 1 } => 1, _ => 2 }
+   |                     ^^^^^^^^
+
+error: this record has no field `q`; its fields are x, y, z
+  --> check/patterns.bgo:45:23
+   |
+45 | let _29 = match p { { q: 1 } => 1, { x: 1, x: 2 } => 2, { z: { a: 1 } } => 3, _ => 4 }
+   |                       ^
+
+error: `x` stands in this pattern twice
+  --> check/patterns.bgo:45:44
+   |
+45 | let _29 = match p { { q: 1 } => 1, { x: 1, x: 2 } => 2, { z: { a: 1 } } => 3, _ => 4 }
+   |                                            ^
+
+error: cannot apply `==` to bool and int
+  --> check/patterns.bgo:45:67
+   |
+45 | let _29 = match p { { q: 1 } => 1, { x: 1, x: 2 } => 2, { z: { a: 1 } } => 3, _ => 4 }
+   |                                                                   ^
+
+error: `@2026-01-31` is the midnight at the start of the day, so that the range leaves the day out; match on `to_date(...)` of the value, or write the time as well
+  --> check/patterns.bgo:46:39
+   |
+46 | let _30 = match time { @2026-01-01 to @2026-01-31 => 1, _ => 2 }
+   |                                       ^^^^^^^^^^^
+
+error: cannot match on a value of type list<int>
+  --> check/patterns.bgo:47:17
+   |
+47 | let _31 = match [1] { _ => 1 }
+   |                 ^^^
+
+error: a condition must be a bool, found int
+  --> check/patterns.bgo:50:26
+   |
+50 | let _32 = match n { x if x + 1 => 1, _ => 2 }
+   |                          ^^^^^
+
+error: this condition can be null; say what null means, with the condition in parentheses, for example `(a > b) ?? false`
+  --> check/patterns.bgo:51:30
+   |
+51 | let _33 = match maybe { x if x > 1 => 1, _ => 2 }
+   |                              ^^^^^
+
+error: undefined name `x`
+  --> check/patterns.bgo:52:26
+   |
+52 | let _34 = match n { 1 => x, x if y => x, _ => x }
+   |                          ^
+
+error: undefined name `y`
+  --> check/patterns.bgo:52:34
+   |
+52 | let _34 = match n { 1 => x, x if y => x, _ => x }
+   |                                  ^
+
+error: undefined name `x`
+  --> check/patterns.bgo:52:47
+   |
+52 | let _34 = match n { 1 => x, x if y => x, _ => x }
+   |                                               ^

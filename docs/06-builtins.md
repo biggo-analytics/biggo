@@ -19,7 +19,7 @@ These work both on ordinary values and in column expressions (which compute a wh
 
 | Function | Result |
 | --- | --- |
-| `is_null(x)` | `true` if `x` is null; always returns a non-null `bool` |
+| `is_null(x)` | `true` if `x`, which can also be a list, a record or a map, is null; always returns a non-null `bool` |
 | `a ?? b` | (operator) `a` if it is not null, otherwise `b` |
 
 ### Numbers
@@ -1064,13 +1064,18 @@ that `biggo help match` and `biggo help '??'` find them.
 | --- | --- |
 | `let name = value`, `let name: int = value` | Gives a value a [name](02-language.md#variables) |
 | `fn name(x: int) -> int { ... }` | Declares a [function](02-language.md#functions) |
+| `fn name<T>(xs: list<T>) -> T { ... }` | Declares one [for values of any type](02-language.md#functions-for-values-of-any-type). `name<int>(xs)` says which, where the arguments do not |
 | `fn(x) { ... }` | A function without a name, to pass to [another one](02-language.md#lambda-and-functions-as-values) |
 | `type Name = { column: type, ... }` | Names a [record type](03-types.md), such as that of the rows of a file |
 | `{ ...record, field: value }` | A [record](02-language.md#record) made from another one, with the fields that are written out new or replaced |
 | `import "file.bgo"` | Brings in the functions, variables and types of [another file](02-language.md#import) |
+| `import "file.bgo" as name` | Brings them in under a [name for the file](02-language.md#a-name-for-the-file), as in `name.total(x)` and `name.Sale` |
 | `if condition { a } else { b }` | `a` or `b`, by a [condition](02-language.md#if). It works on columns too |
-| `match value { 1 => a, 2 \| 3 => b, _ => c }` | The arm of the first [pattern](02-language.md#match) that the value fits. It works on columns too |
+| `match value { 1 \| 2 => a, 3 to 9 => b, > 99 => c, n if n % 2 == 0 => d, _ => e }` | The arm of the first [pattern](02-language.md#match) that the value fits: a value, a range, a comparison, a name with or without a condition, or the fields of a [record](02-language.md#records-in-patterns). It works on columns too |
 | `true`, `false`, `null` | The truth values, and a [value that is missing](02-language.md#null) |
+| `f"{x} of {y}"` | A [string with values](02-language.md#strings) in it. A brace of the text is written twice: `{{` |
+| `r"\d+"` | A [raw string](02-language.md#strings): a backslash is only a backslash |
+| `"""`, `f"""`, `r"""` | Open and close a [string of several lines](02-language.md#strings). With the `f` it has values in it, and with the `r` a backslash is only a backslash |
 | `a and b`, `a or b`, `not a` | Whether both, one or none of the conditions hold |
 | `x in list`, `x not in list` | Whether a list has the value |
 | `a == b`, `a != b`, `a < b`, `a <= b`, `a > b`, `a >= b` | Comparisons. Compared with null, a value gives null: use `is_null(x)` |

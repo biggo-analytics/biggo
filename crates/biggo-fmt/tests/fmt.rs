@@ -120,6 +120,10 @@ fn functions_and_blocks() {
         "fn f(a: int) -> int {\n  let b = a\n\n  b + 1\n}\n",
     );
     check(
+        "fn f <A,\nB , >( a:A )->list<B>{g<A , B>( a )}",
+        "fn f<A, B>(a: A) -> list<B> { g<A, B>(a) }\n",
+    );
+    check(
         "let x = if a { 1 } else if b {\n 2 } else { 3 }",
         "let x = if a { 1 } else if b {\n  2\n} else { 3 }\n",
     );
@@ -234,6 +238,46 @@ fn match_records_and_maps() {
         "import    \"lib/x.bgo\"   // shared\nlet d = 1.50d\nlet t = @2026-01-02T03:04:05",
         "import \"lib/x.bgo\"  // shared\nlet d = 1.50d\nlet t = @2026-01-02T03:04:05\n",
     );
+    check(
+        "import \"x.bgo\"   as  x // shared\nlet p:x . Point=x . origin\nlet q:list<x.`a b` >=[]",
+        "import \"x.bgo\" as x  // shared\nlet p: x.Point = x.origin\nlet q: list<x.`a b`> = []\n",
+    );
+}
+
+#[test]
+fn patterns_of_a_match() {
+    check(
+        "match n{1 to 5=>1,-3   to-1=>2,<  0| >=100=>3,x if x>50   and x<60=>x,_=>4}",
+        "match n {\n  1 to 5 => 1\n  -3 to -1 => 2\n  < 0 | >= 100 => 3\n  \
+         x if x > 50 and x < 60 => x\n  _ => 4\n}\n",
+    );
+    check(
+        "match r{{a:1|2,b}=>b,{ a:{c:null},}=>2,{`d e`:n}if n>1=>n,_=>3}",
+        "match r {\n  { a: 1 | 2, b } => b\n  { a: { c: null } } => 2\n  \
+         { `d e`: n } if n > 1 => n\n  _ => 3\n}\n",
+    );
+    // Patterns that do not fit on a line stand below one another.
+    let long =
+        ["north", "south", "east", "west", "centre"].map(|name| format!("\"{name} region\""));
+    check(
+        &format!("match s {{ {} => 1, _ => 2 }}", long.join("|")),
+        &format!("match s {{\n  {} => 1\n  _ => 2\n}}\n", long.join(" | ")),
+    );
+    let longer = [&long[..], &long[..]].concat();
+    check(
+        &format!("match s {{ {} => 1, _ => 2 }}", longer.join("|")),
+        &format!(
+            "match s {{\n  {} => 1\n  _ => 2\n}}\n",
+            longer.join("\n    | ")
+        ),
+    );
+    // Comments stay where they are.
+    check(
+        "match s {\n  // the first\n  \"a\" // one\n  | \"b\" => 1 // two\n  \
+         // the rest\n  _ => 2 }",
+        "match s {\n  // the first\n  \"a\"  // one\n    | \"b\" => 1  // two\n  \
+         // the rest\n  _ => 2\n}\n",
+    );
 }
 
 #[test]
@@ -257,4 +301,55 @@ fn membership_and_raw_strings_keep_their_form() {
         "let a = 1 in [1, 2]\nlet b = 3 not in [1, 2] and \"x\" in [\"x\"]\nlet c = r\"\\d+\"\n"
     );
     assert_eq!(biggo_fmt::format(&formatted).unwrap(), formatted);
+}
+
+#[test]
+fn strings_with_values_and_of_several_lines() {
+    check(
+        "let s=f\"{a+1} of {f(x,y)}\"",
+        "let s = f\"{a+1} of {f(x,y)}\"\n",
+    );
+    // The lines of a string go with the program around it, and its text stays what it is.
+    check(
+        "let q=\"\"\"\nselect a\n  from t\n\n\"\"\"",
+        "let q = \"\"\"\n  select a\n    from t\n\n  \"\"\"\n",
+    );
+    check(
+        "let t=read(db,\"\"\"\n      select 1\n      \"\"\",timeout=5) |> take(1)",
+        "let t = read(db, \"\"\"\n  select 1\n  \"\"\", timeout = 5)\n  |> take(1)\n",
+    );
+    check(
+        "fn f() -> string { \"\"\"\n\ta\n\t\"\"\" }",
+        "fn f() -> string {\n  \"\"\"\n    a\n    \"\"\"\n}\n",
+    );
+    check(
+        "f([\"\"\"\na\n\"\"\", \"b\"],\n)",
+        "f(\n  [\n    \"\"\"\n      a\n      \"\"\",\n    \"b\",\n  ],\n)\n",
+    );
+    // Values can go over lines, with comments, which stay where they are.
+    check(
+        "print(f\"\"\"\n  {\n    a // why\n  }\n  \"\"\") // done\n// end",
+        "print(f\"\"\"\n  {\n    a // why\n  }\n  \"\"\")  // done\n// end\n",
+    );
+    // A line of a value may have less space than the text; then nothing is moved.
+    check(
+        "let s = f\"\"\"\n    {a +\n  b}\n    \"\"\"",
+        "let s = f\"\"\"\n    {a +\n  b}\n    \"\"\"\n",
+    );
+    // Spaces at the end of a line are part of the text, and so is what a string in it has.
+    check(
+        "let s = f\"\"\"\n a  \n   \n {\"\"\"\n   b\n  \"\"\"}\n \"\"\"",
+        "let s = f\"\"\"\n  a  \n    \n  {\"\"\"\n    b\n   \"\"\"}\n  \"\"\"\n",
+    );
+    for source in [
+        "x(\"\"\"\r\n  a\r\n    b\r\n  \"\"\", r\"\\d\")",
+        "g(\"\"\"\na\n\"\"\", \"\"\"\n  b\n\"\"\")",
+        "h( // first\n  \"\"\"\n  a\n  \"\"\", // second\n  b)",
+        "let r = { a: \"\"\"\n\n x\n \"\"\", b: f\"{x}\" }",
+        "t |> f(\"\"\"\n    a {{\n    \"\"\") |> g(f\"\"\"\n{x}}}\n\"\"\", 1)",
+    ] {
+        let formatted = format(source).unwrap();
+        assert_eq!(meaning(source), meaning(&formatted), "{formatted}");
+        assert_eq!(format(&formatted).unwrap(), formatted);
+    }
 }

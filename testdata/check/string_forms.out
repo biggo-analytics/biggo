@@ -1,0 +1,149 @@
+error: this value can be null; say what stands in the string then, as in `{name ?? "-"}`
+ --> check/string_forms.bgo:7:10
+  |
+7 | print(f"{name} {qty} {person.city} {qty + 1}")
+  |          ^^^^
+
+error: this value can be null; say what stands in the string then, as in `{to_string(qty) ?? "-"}`
+ --> check/string_forms.bgo:7:17
+  |
+7 | print(f"{name} {qty} {person.city} {qty + 1}")
+  |                 ^^^
+
+error: this value can be null; say what stands in the string then, as in `{person.city ?? "-"}`
+ --> check/string_forms.bgo:7:23
+  |
+7 | print(f"{name} {qty} {person.city} {qty + 1}")
+  |                       ^^^^^^^^^^^
+
+error: this value can be null; say what stands in the string then, as in `{to_string(x) ?? "-"}`
+ --> check/string_forms.bgo:7:37
+  |
+7 | print(f"{name} {qty} {person.city} {qty + 1}")
+  |                                     ^^^^^^^
+
+error: a list cannot stand in a string; its items are put together as in `{join(xs, ", ")}`
+ --> check/string_forms.bgo:8:10
+  |
+8 | print(f"{xs} {[1]} {person} {t} {print(1)} {null}")
+  |          ^^
+
+error: a value of type list<int> cannot stand in a string
+ --> check/string_forms.bgo:8:15
+  |
+8 | print(f"{xs} {[1]} {person} {t} {print(1)} {null}")
+  |               ^^^
+
+error: a value of type {city: string?} cannot stand in a string
+ --> check/string_forms.bgo:8:21
+  |
+8 | print(f"{xs} {[1]} {person} {t} {print(1)} {null}")
+  |                     ^^^^^^
+
+error: a table cannot stand in a string; `to_markdown(t)` gives it as a text
+ --> check/string_forms.bgo:8:30
+  |
+8 | print(f"{xs} {[1]} {person} {t} {print(1)} {null}")
+  |                              ^
+
+error: this has no value that could stand in the string
+ --> check/string_forms.bgo:8:34
+  |
+8 | print(f"{xs} {[1]} {person} {t} {print(1)} {null}")
+  |                                  ^^^^^^^^
+
+error: this is null, which cannot stand in a string
+ --> check/string_forms.bgo:8:45
+  |
+8 | print(f"{xs} {[1]} {person} {t} {print(1)} {null}")
+  |                                             ^^^^
+
+error: undefined name `nam`; did you mean `name`?
+ --> check/string_forms.bgo:9:10
+  |
+9 | print(f"{nam} {1 + "a"}")
+  |          ^^^
+
+error: cannot apply `+` to int and string; `f"{a} {b}"` puts values of any type into one string, and `to_int(s)` and `to_float(s)` make a number of a string
+ --> check/string_forms.bgo:9:16
+  |
+9 | print(f"{nam} {1 + "a"}")
+  |                ^^^^^^^
+
+error: this value can be null; say what stands in the string then, as in `{to_string(a) ?? "-"}`
+  --> check/string_forms.bgo:10:20
+   |
+10 | t |> derive(c = f"{a}{b}{d}") |> print()
+   |                    ^
+
+error: this value can be null; say what stands in the string then, as in `{b ?? "-"}`
+  --> check/string_forms.bgo:10:23
+   |
+10 | t |> derive(c = f"{a}{b}{d}") |> print()
+   |                       ^
+
+error: there is no column or variable `d`; the table has a, b
+  --> check/string_forms.bgo:10:26
+   |
+10 | t |> derive(c = f"{a}{b}{d}") |> print()
+   |                          ^
+
+error: cannot apply `+` to string and int; `f"{a} {b}"` puts values of any type into one string, and `to_int(s)` and `to_float(s)` make a number of a string
+  --> check/string_forms.bgo:11:7
+   |
+11 | print("total: " + 5, 5 + " pieces", "as of " + @2026-01-31, "x" + true, "2026-01-01" + days(1))
+   |       ^^^^^^^^^^^^^
+
+error: cannot apply `+` to int and string; `f"{a} {b}"` puts values of any type into one string, and `to_int(s)` and `to_float(s)` make a number of a string
+  --> check/string_forms.bgo:11:22
+   |
+11 | print("total: " + 5, 5 + " pieces", "as of " + @2026-01-31, "x" + true, "2026-01-01" + days(1))
+   |                      ^^^^^^^^^^^^^
+
+error: cannot apply `+` to string and date; `f"{a} {b}"` puts values of any type into one string
+  --> check/string_forms.bgo:11:37
+   |
+11 | print("total: " + 5, 5 + " pieces", "as of " + @2026-01-31, "x" + true, "2026-01-01" + days(1))
+   |                                     ^^^^^^^^^^^^^^^^^^^^^^
+
+error: cannot apply `+` to string and bool; `f"{a} {b}"` puts values of any type into one string
+  --> check/string_forms.bgo:11:61
+   |
+11 | print("total: " + 5, 5 + " pieces", "as of " + @2026-01-31, "x" + true, "2026-01-01" + days(1))
+   |                                                             ^^^^^^^^^^
+
+error: cannot apply `+` to string and duration; a date is written without quotes, as in `@2026-01-01`
+  --> check/string_forms.bgo:11:73
+   |
+11 | print("total: " + 5, 5 + " pieces", "as of " + @2026-01-31, "x" + true, "2026-01-01" + days(1))
+   |                                                                         ^^^^^^^^^^^^^^^^^^^^^^
+
+error: cannot apply `+` to string and int; a number is written without quotes: `5`
+  --> check/string_forms.bgo:12:7
+   |
+12 | print("5" + 1, "5" == 1)
+   |       ^^^^^^^
+
+error: cannot apply `==` to string and int; a number is written without quotes: `5`
+  --> check/string_forms.bgo:12:16
+   |
+12 | print("5" + 1, "5" == 1)
+   |                ^^^^^^^^
+
+error: this value is not used; to show it, give it to `print`
+  --> check/string_forms.bgo:13:1
+   |
+13 | f"{1}"
+   | ^^^^^^
+
+error: expected int, found string
+  --> check/string_forms.bgo:14:14
+   |
+14 | let n: int = f"{1}"
+   |              ^^^^^^
+
+error: cannot apply `+` to int and string; `f"{a} {b}"` puts values of any type into one string, and `to_int(s)` and `to_float(s)` make a number of a string
+  --> check/string_forms.bgo:15:7
+   |
+15 | print(length(f"{1}") + f"{1}")
+   |       ^^^^^^^^^^^^^^^^^^^^^^^

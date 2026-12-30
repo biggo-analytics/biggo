@@ -3,7 +3,7 @@
 use biggo_plan::ScalarFn;
 use biggo_syntax::ast::{BinaryOp, ExprId};
 
-use crate::check::{Call, Cx, FnHint, coerce, storable, unify};
+use crate::check::{Call, Cx, FnHint, coerce, same, storable, unify};
 use crate::hir::{Builtin, Expr, ExprKind};
 use crate::ty::Type;
 
@@ -100,7 +100,7 @@ impl Cx<'_> {
         ret: Option<&Type>,
     ) -> Option<(Expr, Type)> {
         let hint = FnHint {
-            params: params.to_vec(),
+            params: params.iter().cloned().map(Some).collect(),
             ret: ret.cloned(),
         };
         let function = self.plain_hinted(value, Some(hint));
@@ -113,8 +113,9 @@ impl Cx<'_> {
                 return None;
             }
         };
-        let takes = found.params.iter().map(|param| &param.ty);
-        if !takes.eq(params.iter()) {
+        let mut takes = found.params.iter().zip(params);
+        let fits = found.params.len() == params.len() && takes.all(|(own, ty)| same(&own.ty, ty));
+        if !fits {
             let wanted: Vec<String> = params.iter().map(|param| param.to_string()).collect();
             let message = format!(
                 "`{}` calls this function with ({}), but it is {}",
@@ -125,7 +126,7 @@ impl Cx<'_> {
             self.error(function.span, message);
             return None;
         }
-        if let Some(ret) = ret.filter(|ret| **ret != found.ret) {
+        if let Some(ret) = ret.filter(|ret| !same(ret, &found.ret)) {
             let message = format!(
                 "`{}` needs a function that returns {ret}, but this one returns {}",
                 call.name, found.ret
@@ -133,7 +134,9 @@ impl Cx<'_> {
             self.error(function.span, message);
             return None;
         }
-        Some((function, found.ret.clone()))
+        // The mistake in its body has been reported.
+        let ret = Some(found.ret.clone()).filter(|ret| !ret.is_error())?;
+        Some((function, ret))
     }
 
     fn builtin(&self, call: &Call, builtin: Builtin, args: Vec<Expr>, ty: Type) -> Option<Expr> {

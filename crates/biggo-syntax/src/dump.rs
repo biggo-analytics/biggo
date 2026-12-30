@@ -1,4 +1,6 @@
-use crate::ast::{Ast, Expr, ExprId, Pattern, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp};
+use crate::ast::{
+    Ast, Expr, ExprId, Pattern, PatternKind, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp,
+};
 use crate::intern::{Interner, Symbol};
 use crate::scalar;
 
@@ -106,6 +108,7 @@ impl Dumper<'_> {
             }
             StmtKind::Fn {
                 name,
+                type_params,
                 params,
                 ret,
                 body,
@@ -114,7 +117,13 @@ impl Dumper<'_> {
                     .iter()
                     .map(|p| format!("{}: {}", self.name(p.name.name), self.ty(&p.ty)))
                     .collect();
-                let mut signature = format!("{}({})", self.name(name.name), shown.join(", "));
+                let mut head = self.name(name.name).to_string();
+                if !type_params.is_empty() {
+                    let names = type_params.iter().map(|param| self.name(param.name));
+                    let names: Vec<String> = names.map(|name| name.to_string()).collect();
+                    head = format!("{head}<{}>", names.join(", "));
+                }
+                let mut signature = format!("{head}({})", shown.join(", "));
                 if let Some(ret) = ret {
                     signature = format!("{signature} -> {}", self.ty(ret));
                 }
@@ -127,7 +136,11 @@ impl Dumper<'_> {
                 parts.push(self.expr(*body));
                 list("fn", parts)
             }
-            StmtKind::Import { path } => list("import", [atom(format!("{path:?}"))]),
+            StmtKind::Import { path, alias, .. } => {
+                let alias = alias.map(|alias| atom(self.name(alias.name)));
+                let path = atom(format!("{path:?}"));
+                list("import", [path].into_iter().chain(alias))
+            }
             StmtKind::Expr(expr) => self.expr(*expr),
         }
     }
@@ -137,6 +150,14 @@ impl Dumper<'_> {
             Expr::Int(value) => atom(value.to_string()),
             Expr::Float(value) => atom(format!("{value:?}")),
             Expr::Str(value) => atom(format!("{value:?}")),
+            Expr::Interpolated { texts, values } => {
+                let text = |text: &str| atom(format!("{text:?}"));
+                let mut parts = vec![text(&texts[0])];
+                for (value, after) in values.iter().zip(&texts[1..]) {
+                    parts.extend([self.expr(*value), text(after)]);
+                }
+                list("text", parts)
+            }
             Expr::Bool(value) => atom(value.to_string()),
             Expr::Null => atom("null"),
             Expr::Date(date) => atom(format!("@{date}")),
@@ -230,14 +251,9 @@ impl Dumper<'_> {
             }
             Expr::Match { scrutinee, arms } => {
                 let arms = arms.iter().map(|arm| {
-                    let patterns = arm.patterns.iter().map(|pattern| match pattern {
-                        Pattern::Wildcard(_) => atom("_"),
-                        Pattern::Value(value) => self.expr(*value),
-                    });
-                    list(
-                        "arm",
-                        patterns.chain([self.expr(arm.body)]).collect::<Vec<_>>(),
-                    )
+                    let guard = arm.guard.map(|guard| list("if", [self.expr(guard)]));
+                    let patterns = arm.patterns.iter().map(|pattern| self.pattern(pattern));
+                    list("arm", patterns.chain(guard).chain([self.expr(arm.body)]))
                 });
                 list(
                     "match",
@@ -249,11 +265,35 @@ impl Dumper<'_> {
         }
     }
 
+    fn pattern(&self, pattern: &Pattern) -> Sexp {
+        match &pattern.kind {
+            PatternKind::Wildcard => atom("_"),
+            PatternKind::Name(name) => atom(self.name(*name)),
+            PatternKind::Value(value) => self.expr(*value),
+            PatternKind::Range(low, high) => list("to", [self.expr(*low), self.expr(*high)]),
+            PatternKind::Compare(op, value) => list(op.symbol(), [self.expr(*value)]),
+            PatternKind::Record(fields) => {
+                let fields = fields.iter().map(|field| {
+                    let patterns = field.patterns.iter().map(|pattern| self.pattern(pattern));
+                    list(&format!("{}:", self.name(field.name.name)), patterns)
+                });
+                list("record", fields)
+            }
+        }
+    }
+
     fn ty(&self, ty: &TypeExpr) -> String {
         match &ty.kind {
-            TypeKind::Named { name, args } if args.is_empty() => self.name(*name).to_string(),
-            TypeKind::Named { name, args } => {
-                format!("{}<{}>", self.name(*name), self.types(args))
+            TypeKind::Named { module, name, args } => {
+                let mut named = String::new();
+                if let Some(module) = module {
+                    named = format!("{}.", self.name(module.name));
+                }
+                named.push_str(self.name(name.name));
+                if !args.is_empty() {
+                    named.push_str(&format!("<{}>", self.types(args)));
+                }
+                named
             }
             TypeKind::Record(fields) => {
                 let fields: Vec<String> = fields

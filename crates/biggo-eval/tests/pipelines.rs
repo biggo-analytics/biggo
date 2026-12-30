@@ -138,7 +138,8 @@ impl Pipeline<'_> {
         let small = self.random.below(5);
         let (int, other) = (self.of(Type::Int), self.of(Type::Int));
         let text = self.of(Type::Str);
-        match (self.random.below(7), int, other, text) {
+        match (self.random.below(8), int, other, text) {
+            (7, Some(int), _, _) => self.matched(&int, Self::int),
             (6, Some(int), _, Some(text)) => format!(
                 "recode({}, {{ \"p\": 1, \"12\": 2 }}, {})",
                 text.name, int.name
@@ -155,7 +156,8 @@ impl Pipeline<'_> {
     /// A string computed from the columns, which may be null and may stop the program.
     fn text(&mut self) -> String {
         let (int, text) = (self.of(Type::Int), self.of(Type::Str));
-        match (self.random.below(4), int, text) {
+        match (self.random.below(5), int, text) {
+            (4, Some(int), _) => self.matched(&int, Self::text),
             (0, Some(int), _) => format!("cut({}, [0, 2, 7])", int.name),
             // An edge that depends on the data may come before the one below it.
             (1, Some(int), _) => format!(
@@ -168,6 +170,33 @@ impl Pipeline<'_> {
                 format!("recode({}, {{ \"p\": \"q\", \"q\": \"p\" }})", text.name)
             }
             _ => "\"p\"".to_string(),
+        }
+    }
+
+    /// A `match` on the column `int`, with or without another one, whose arms give what
+    /// `value` makes.
+    fn matched(&mut self, int: &Column, value: fn(&mut Self) -> String) -> String {
+        let name = &int.name;
+        let (one, two, three) = (value(self), value(self), value(self));
+        let low = self.random.below(4);
+        let high = low + self.random.below(3);
+        let guard = format!("({}) ?? false", self.condition(0));
+        // One `match` may stand in an arm of another.
+        let v = self.new_name();
+        match (self.random.below(3), self.of(Type::Str)) {
+            (0, Some(text)) => format!(
+                "(match {{ f: {name}, g: {} }} {{ {{ f: {low} to {high}, g }} if {guard} => {one}, \
+                 {{ g: \"p\" | \"12\", f }} => {two}, _ => {three} }})",
+                text.name
+            ),
+            // Below the arm of null, 12 is divided by no null, and by no zero.
+            (1, _) => format!(
+                "(match if {guard} {{ {name} }} else {{ null }} {{ null => {one}, \
+                 {v} if {v} != 0 and 12 % {v} == 0 => {two}, _ => {three} }})"
+            ),
+            _ => format!(
+                "(match {name} {{ < {low} => {one}, {low} | 9 if {guard} => {two}, _ => {three} }})"
+            ),
         }
     }
 

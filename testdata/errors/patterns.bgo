@@ -1,0 +1,26 @@
+let a = match n { 1..5 => 1, _ => 2 }
+let b = match n { 1-5 => 1, _ => 2 }
+let c = match n { 1:5 => 1, _ => 2 }
+let d = match n { 1: "one", _: "more" }
+let e = match n { x when x > 5 => 1, _ => 2 }
+let f = match n { > 1 and < 5 => 1, _ => 2 }
+let g = match n { 1, 2 => 1, _ => 2 }
+let h = match n {
+  1 => 1
+  > limit => 2
+  1 to limit => 3
+  else => 4
+}
+let i = match n { == 5 => 1, _ => 2 }
+let j = match n { != 5 => 1, _ => 2 }
+let k = match n { (1, 2) => 1, _ => 2 }
+let l = match n { [1, 2] => 1, _ => 2 }
+let m = match n { f"{x}" => 1, _ => 2 }
+let o = match n { in [1, 2] => 1, _ => 2 }
+let p = match n { -"a" => 1, _ => 2 }
+let q = match r { { "x": 1 } => 1, _ => 2 }
+let r = match r { { x = 1 } => 1, _ => 2 }
+let s = match r { { x: 1 => 1, _ => 2 }
+let t = match n { 1 | => 1, _ => 2 }
+let u = match n { case 1 => 1, _ => 2 }
+let v = match n { 1 to => 1, _ => 2 }

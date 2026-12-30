@@ -1,0 +1,56 @@
+// Names for types: what `T` stands for, each call decides.
+import "lib/lists.bgo" as lists
+
+let step = 10
+print(later([1, 2]), later(["a"]))
+
+fn first_of<T>(xs: list<T>) -> T? {
+  if len(xs) == 0 { null } else { xs[0] }
+}
+print(first_of([3, 4]), first_of(["a"]), first_of([[1], [2]]), first_of<int>([]))
+
+// The type has room for all the arguments.
+fn larger<T>(a: T, b: T) -> T { if a > b { a } else { b } }
+print(larger(1, 2.5), larger(1.50d, 2), larger("a", "b"), larger(@2026-01-01, @2026-02-01))
+fn or_else<T>(x: T?, other: T) -> T { x ?? other }
+print(or_else(null, 5), or_else(first_of<string>([]), "none"), or_else<float>(null, 1))
+
+// A function that is written in the call gets its types from the other arguments.
+fn pairs<A, B>(xs: list<A>, f: fn(A) -> B) -> list<{ from: A, to: B }> {
+  let pair = fn(x: A) { { from: x, to: f(x) } }
+  map(xs, pair)
+}
+print(pairs(f = fn(n) { n * 1.5 }, xs = [1, 2]), pairs(["ab"], fn(s) { length(s) }))
+fn keys_with<K, V>(m: map<K, V>, value: V) -> list<K> {
+  keys(m) |> filter(fn(k) { (m[k] == value) ?? false })
+}
+print(keys_with({ "a": 1, "b": 2 }, 2), keys_with({ @2026-01-01: "new year" }, "new year"))
+
+// Without a call, the place that a function is for says what the types are.
+fn twice<T>(x: T) { x * 2 }
+print(map([1, 2], twice), map([1.5], twice), pairs([2d], twice))
+
+// Functions that need one another, each for the same types or others.
+fn count_down<T>(x: T, n: int) -> string {
+  if n == 0 { "done" } else { f"{n} {count_on(x, n - 1)}" }
+}
+fn count_on<T>(x: T, n: int) -> string { count_down(x, n) + first_text([x]) }
+fn first_text<T>(xs: list<T>) -> string { f" {xs[0]}" }
+print(count_down(1.5, 3), count_down("a", 1))
+fn later<T>(xs: list<T>) -> int { len(xs) * step }
+
+// Every table that has the columns, on which the functions work too.
+fn with_share<T>(t: table<T>) {
+  t |> window(total = sum(qty)) |> derive(share = qty / total) |> drop(total)
+}
+let sales = from_rows([{ region: "north", qty: 3 }, { region: null, qty: 1 }])
+let costs = from_rows([{ day: @2026-01-01, qty: 2.5 }, { day: @2026-01-02, qty: 7.5 }])
+print(with_share(sales) |> derive(more = larger(qty, 2), region = or_else(region, "?")))
+print(costs |> with_share())
+fn stacked<T>(a: table<T>, b: table<T>) -> table<T> { union(a, b) }
+print(stacked(costs, costs |> where(qty > 5)) |> count())
+
+// Those of another file see its names, and their types can be written.
+print(lists.every_other(["a", "b", "c"]), lists.nth([1, 2], n = 1), lists.nth(["x"]))
+print(lists.load<{ name: string }>("customers.csv") |> count())
+print(lists.nth([true], 5))

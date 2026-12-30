@@ -14,7 +14,7 @@ A program is a sequence of *statements*, of which there are 5 kinds:
 
 | Statement | Example |
 | --- | --- |
-| `import` | `import "lib/shapes.bgo"` |
+| `import` | `import "lib/shapes.bgo"`, `import "lib/shapes.bgo" as shapes` |
 | `type` | `type Sale = { region: string, qty: int }` |
 | `let` | `let total = 10` |
 | `fn` | `fn double(n: int) -> int { n * 2 }` |
@@ -82,6 +82,25 @@ At the prompt of the REPL a value is shown, so it is used.
 
 `//` to the end of the line is a comment. There are no multi-line comments.
 
+The lines right above a `fn`, `let` or `type` say what it is for. An editor shows them wherever the
+name is used, and `:help due` at the prompt of the REPL prints them:
+
+```biggo
+// What a customer pays, with the tax.
+//
+// `discount` is a share of the price, such as 0.1.
+fn due(price: decimal, discount: decimal = 0d) -> decimal {
+  price * (1d - discount) * 1.07d
+}
+print(due(200d, discount = 0.5d))
+```
+
+```text output
+107
+```
+
+An empty line between the comment and the declaration keeps the two apart.
+
 ## Basic values
 
 ```biggo
@@ -105,17 +124,67 @@ true false null
 | `int` | `42`, `1_000_000` | 64-bit integer. `_` can separate digits |
 | `float` | `3.14`, `2.5e3` | 64-bit floating point (IEEE 754) |
 | `decimal` | `19.99d`, `5d` | Exact decimal with 6 decimal places. Ends with `d` |
-| `string` | `"text"`, `r"\d+"` | UTF-8. Supported escapes: `\n` `\t` `\r` `\0` `\\` `\"` `` \` ``, and `\u{e3f}` for the character with that number in Unicode, here `฿`. In a raw string, written with `r` in front, a backslash is only a backslash, and the string ends at the first `"` |
+| `string` | `"text"`, `f"{n} rows"`, `r"\d+"` | UTF-8. Supported escapes: `\n` `\t` `\r` `\0` `\\` `\"` `` \` ``, and `\u{e3f}` for the character with that number in Unicode, here `฿`. More under [Strings](#strings) |
 | `bool` | `true`, `false` | |
 | `date` | `@2026-01-31` | A calendar date. It must be a date that exists. The `@` tells it from a subtraction |
 | `datetime` | `@2026-01-31T18:30:00` | Seconds are optional. Up to 6 digits of fractional seconds. No time zone |
 | null | `null` | "No value". Allowed only with a type that ends in `?` |
 
-A string cannot span lines. If you need a newline, use `\n`.
-
 `duration` (a span of time) has no literal. You create one with the functions `days(n)`, `hours(n)`,
 `minutes(n)`, `seconds(n)`, or by subtracting two datetime values. See
 [The type system](03-types.md#dates-and-times-date-datetime-duration).
+
+### Strings
+
+With an `f` before its quotes, a string has values in it. Each stands in braces:
+
+```biggo
+let region = "north"
+let units = [5, 7]
+print(f"{region}: {len(units)} orders, {sum(units)} units")
+print(f"{@2026-01-31}: {format_number(sum(units) * 99.5, 2, ",")} baht")
+print(f"{{region}} stands for {region}")
+```
+
+```text output
+north: 2 orders, 12 units
+2026-01-31: 1,194.00 baht
+{region} stands for north
+```
+
+- A value is any expression. In a table operation it can read columns:
+  `derive(label = f"{region}: {qty}")`.
+- It is written as `to_string` writes it. For another form use
+  [`format_number`, `format_percent` or `format_date`](06-builtins.md#string).
+- A value that can be null is an error before the program runs. Say what stands in the text then:
+  `{name ?? "-"}`, or `{to_string(qty) ?? "-"}` for what is not a string.
+- A brace of the text is written twice: `{{` and `}}`.
+
+A text of several lines stands between `"""`:
+
+```biggo
+let query = """
+  select region, sum(qty) as units
+    from sales
+   group by region
+  """
+print(query)
+```
+
+```text output
+select region, sum(qty) as units
+  from sales
+ group by region
+```
+
+- The text begins in the line after the quotes that open it, and those that close it stand in a line
+  of their own. The line break before them does not belong to the text.
+- The space before the closing quotes is taken off every line, so that the text can be set in with
+  the program around it. A line with less space than that is an error.
+- A `"` needs no backslash in it. With an `f` before the quotes, it has values in it too.
+
+In a raw string, with an `r` before the quotes, a backslash is only a backslash, as in the pattern
+`r"\d+"`. It ends at the first `"`, or in `r"""` at the first `"""`.
 
 ## Variables
 
@@ -179,7 +248,7 @@ Rules worth knowing:
   `9223372036854775807 + 1` is the runtime error `integer overflow`, and `x % 0` is
   `division by zero`. Dividing a `float` by zero gives `inf`.
 - **Comparisons cannot be chained**: `1 < x < 10` is a syntax error. Write `1 < x and x < 10`.
-- `+` can concatenate strings and concatenate lists.
+- `+` also puts two strings together, and two lists. `f"{a} {b}"` does it with values of any type.
 - You can mix `int` and `float`. The `int` side is converted to `float` automatically. The full
   rules are in [The type system](03-types.md#automatic-conversions).
 - `and` / `or` evaluate the right side only when necessary.
@@ -280,60 +349,152 @@ of the first arm that matches.
 ```biggo
 fn size(qty: int) -> string {
   match qty {
+    < 0 => "returned"
     0 => "none"
-    1 | 2 | 3 => "small"
-    -1 => "returned"
-    _ => "large"
+    1 | 2 | 3 => "a few"
+    4 to 99 => "many"
+    _ => "a lot"
   }
 }
-print(map([0, 2, 50, -1], size))
+print(map([0, 2, 50, -1, 500], size))
 ```
 
 ```text output
-["none", "small", "large", "returned"]
+["none", "a few", "many", "returned", "a lot"]
 ```
 
-- A pattern is a literal (number, string, bool, date, `null`) or `_`, which matches every value.
-- `a | b` means "matches `a` or `b`".
-- Arms are separated by a newline or `,`.
-- **It must cover every value**: there must be a final `_` arm, except for a `bool` that already has
-  both `true` and `false`.
-- The matched value is computed once, no matter how many arms there are.
+| Pattern | Matches |
+| --- | --- |
+| `5`, `"north"`, `true`, `@2026-01-01`, `null` | that value |
+| `1 to 9` | the values from 1 to 9, both of them included |
+| `< 5`, `<= 5`, `> 5`, `>= 5` | the values of which the comparison is true |
+| `_` | every value |
+| `n` | every value, which the arm can then call `n` |
+| `{ qty: 0, region }` | a record whose fields match; see below |
+| `1 \| 2` | what one of the patterns matches |
 
-A null value does not match any literal. It matches only the patterns `null` and `_`:
+Arms are separated by a newline or `,`. The matched value is computed once, no matter how many arms
+there are. Ranges and comparisons work on numbers, strings, dates and datetimes.
+
+**An arm has to be there for every value.** The checker looks at what the patterns take together, so
+that `_` is only needed when something is left:
+
+```biggo error
+fn grade(score: int) -> string {
+  match score { < 50 => "fail", 50 to 89 => "pass", > 90 => "excellent" }
+}
+```
+
+```text output
+error: this `match` does not cover every value, such as `90`; add a `_ => ...` arm
+ --> example.bgo:2:9
+  |
+2 |   match score { < 50 => "fail", 50 to 89 => "pass", > 90 => "excellent" }
+  |         ^^^^^
+```
+
+A pattern of which nothing is left is an error too, as in
+`match qty { 1 to 5 => "a", 3 => "b", ... }`.
+
+A null value does not match any literal, range or comparison. It matches only `null`, `_` and a
+name. Below an arm `null => ...`, a name stands for a value that is not null:
 
 ```biggo
 fn label(score: int?) -> string {
   match score {
     null => "no score"
     100 => "perfect"
-    _ => "scored"
+    n => f"{100 - n} points lost"
   }
 }
-let missing: int? = null
-print(label(missing), label(100), label(55))
-print(match true { true => "yes", false => "no" })
+print(label(null), label(100), label(55))
 ```
 
 ```text output
-no score perfect scored
-yes
+no score perfect 45 points lost
 ```
+
+### Conditions
+
+A condition can stand after the pattern. The arm is then only taken where the condition is true, and
+the arms below have to cover the values again:
+
+```biggo
+fn packs(qty: int) -> string {
+  match qty {
+    0 => "none"
+    n if n % 12 == 0 => f"{div(n, 12)} dozen"
+    n => f"{n} pieces"
+  }
+}
+print(map([0, 7, 24], packs))
+```
+
+```text output
+["none", "7 pieces", "2 dozen"]
+```
+
+A name in a pattern is always a new one. To compare with a variable, write a condition:
 
 ```biggo error
-let qty = 3
-print(match qty { 1 => "one", 2 => "two" })
+let limit = 10
+print(match 7 { limit => "at the limit", _ => "somewhere else" })
 ```
 
 ```text output
-error: this `match` does not cover every value; add a `_ => ...` arm
- --> example.bgo:2:13
+error: a name in a pattern stands for any value, and `limit` is a variable already; to compare with it write `x if x == limit`
+ --> example.bgo:2:17
   |
-2 | print(match qty { 1 => "one", 2 => "two" })
-  |             ^^^
+2 | print(match 7 { limit => "at the limit", _ => "somewhere else" })
+  |                 ^^^^^
 ```
 
-You can also use `match` in column expressions. See
+### Records in patterns
+
+`{ field: pattern }` matches a record whose field matches. A field by itself, as in `{ days }`,
+gives the arm the value of the field under its own name. Fields that the pattern leaves out can be
+anything.
+
+```biggo
+type Order = { region: string, express: bool, days: int? }
+fn delivery(order: Order) -> string {
+  match order {
+    { days: null } => "not known yet"
+    { region: "north" | "south", express: true } => "tomorrow"
+    { express: true, days: d } => f"in {div(d, 2)} days"
+    { days } => f"in {days} days"
+  }
+}
+print(delivery({ region: "north", express: true, days: 6 }))
+print(delivery({ region: "east", express: true, days: 6 }))
+print(delivery({ region: "east", express: false, days: 6 }))
+```
+
+```text output
+tomorrow
+in 3 days
+in 6 days
+```
+
+A record that is written out right after `match` compares several values at once:
+
+```biggo
+fn fizzbuzz(n: int) -> string {
+  match { three: n % 3, five: n % 5 } {
+    { three: 0, five: 0 } => "fizzbuzz"
+    { three: 0 } => "fizz"
+    { five: 0 } => "buzz"
+    _ => to_string(n)
+  }
+}
+print(join(map(range(1, 16), fizzbuzz), " "))
+```
+
+```text output
+1 2 fizz 4 buzz fizz 7 8 fizz buzz 11 fizz 13 14 fizzbuzz
+```
+
+You can also use `match` in column expressions, with all of these patterns. See
 [Working with tables](04-tables.md#column-expressions).
 
 ## block
@@ -495,6 +656,78 @@ print(total_with_fee([10, 20.5], 1))
 ```text output
 32.5
 ```
+
+### Functions for values of any type
+
+A function can leave open which types it is for. It has names for them, between `<` and `>` after
+its own name, and each call decides what they stand for:
+
+```biggo
+fn first_of<T>(xs: list<T>) -> T? {
+  if len(xs) == 0 { null } else { xs[0] }
+}
+print(first_of([3, 4]), first_of(["a", "b"]))
+
+// two names, for types that need not be the same
+fn pairs<A, B>(xs: list<A>, f: fn(A) -> B) -> list<{ from: A, to: B }> {
+  map(xs, fn(x) { { from: x, to: f(x) } })
+}
+print(pairs([1, 2], fn(n) { n * 1.5 }))
+
+// tables of any kind of row that has a column `qty`
+fn with_share<T>(t: table<T>) {
+  t |> window(total = sum(qty)) |> derive(share = qty / total) |> drop(total)
+}
+from_rows([{ region: "north", qty: 3 }, { region: "south", qty: 1 }]) |> with_share() |> print()
+```
+
+```text output
+3 a
+[{from: 1, to: 1.5}, {from: 2, to: 3.0}]
++--------+-----+-------+
+| region | qty | share |
++--------+-----+-------+
+| north  |   3 |  0.75 |
+| south  |   1 |  0.25 |
++--------+-----+-------+
+```
+
+In the first call `T` is `int`, and the result can be used as an `int?`. In the second one it is
+`string`. Where the arguments do not say what a name stands for, the call does:
+
+```biggo continue
+print(first_of<int>([]) ?? 0)
+```
+
+```text output
+0
+```
+
+The function may do whatever works for the types that it is called with. If something does not, the
+call is an error, and the note says which part of the function is behind it:
+
+```biggo error
+fn twice<T>(x: T) { x * 2 }
+print(twice(4), twice(1.5), twice("a"))
+```
+
+```text output
+error: `twice` cannot be used with `T` = string: cannot apply `*` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+ --> example.bgo:2:29
+  |
+2 | print(twice(4), twice(1.5), twice("a"))
+  |                             ^^^^^
+  = in `twice`, at example.bgo:1: fn twice<T>(x: T) { x * 2 }
+```
+
+- A mistake that has nothing to do with the types is reported even if nothing calls the function.
+- A name stands for one type in a call. If two arguments give it different ones, it is the type
+  that has room for both, as `float` has for an `int` and a `float`.
+- It can be used on [columns](04-tables.md#your-own-functions-on-columns), like any other function.
+- Passed on as a value, as in `map(xs, twice)`, it is for the types that are wanted there. Where
+  none are, wrap it in a function that says which: `let f = fn(x: int) { twice(x) }`.
+- Only a function at the top of a file can have names for types. A lambda and a function inside a
+  function can use those of the function around them.
 
 ## lambda and functions as values
 
@@ -751,12 +984,40 @@ print(area(door), area(unit_square))
   before the file that imports it. It runs only once, no matter how many places import it.
 - All the files are checked before the first of them runs, so an error in any of them stops the
   program before it has done anything.
-- All names live in one place (there are no namespaces): names from an imported file, including
-  names from the files that it imports in turn, can be used directly. A name that is declared again
-  later shadows the earlier one.
 - The paths of data files in an imported file are relative to the location of that file itself.
 - A circular import (A imports B, B imports A) is an error, and so is a file larger than 16 MB.
 - `biggo build` also bundles the imported files into the executable.
+
+### A name for the file
+
+`import "path" as name` keeps the names of the file apart from yours. They are reached through the
+name that you give the file, which may be used for a function, a variable or a type:
+
+```biggo
+import "lib/geometry.bgo" as geometry
+
+let area = 25.0
+let rug: geometry.Rect = { width: 2.0, height: 1.5 }
+print(geometry.area(rug), geometry.area(rug) / area)
+print(map([rug, geometry.unit_square], geometry.area))
+```
+
+```text output
+3.0 0.12
+[3.0, 1.0]
+```
+
+It is the better choice for a file that several programs share: it can declare a name more without
+getting in the way of a program that has this name already, and the reader of the program sees where
+a function comes from.
+
+- The name belongs to the file that contains the `import`. Another file that needs `geometry.bgo`
+  imports it itself, and may call it something else. It is still run only once.
+- Without `as`, the files of a program share one scope: the names from an imported file, including
+  those from the files that it imports without `as` in turn, can be used directly. A name that is
+  declared again later shadows the earlier one.
+- A file imported with `as` has a scope of its own. It sees what it declares and imports itself, and
+  nothing of the file that imports it.
 
 ## Names
 

@@ -1,31 +1,66 @@
 use std::sync::Arc;
 
-use biggo_plan::{self as plan, Field, ScalarFn, Schema, TableOp, scalar};
+use biggo_plan::{self as plan, Field, Schema, TableOp, scalar};
 use biggo_syntax::ast::{
-    self, Ast, BinaryOp, ExprId, Ident, LambdaParam, MatchArm, Pattern, StmtKind, TypeExpr,
-    TypeKind, UnaryOp,
+    self, Ast, BinaryOp, ExprId, Ident, LambdaParam, StmtKind, TypeExpr, TypeKind, UnaryOp,
 };
 use biggo_syntax::{Diagnostic, Interner, Span, Symbol};
 
+use crate::generics::Generic;
 use crate::hir::{
     Arg, Callee, Conversion, Expr, ExprKind, Function, Held, Program, Stmt, TableExpr,
 };
+use crate::modules::{Entry, Modules, Namespace};
 use crate::names::instead;
 use crate::ty::{FnType, Param, Type};
 use crate::unused::{Unused, lost};
+use crate::uses::{Meaning, Noted, Site};
 use crate::verbs::{ColumnScope, Mode, is_builtin_name};
+
+/// A source text that has been parsed.
+#[derive(Debug)]
+pub struct Input {
+    /// What messages call it.
+    pub name: Arc<str>,
+    pub text: Arc<str>,
+    pub ast: Ast,
+    /// Where its comments are, in their order.
+    pub comments: Vec<Span>,
+}
+
+impl Input {
+    /// The line that `span` starts in: its number, from one, and its text.
+    pub(crate) fn line(&self, span: Span) -> (usize, &str) {
+        let (before, after) = self.text.split_at(span.start as usize);
+        let start = before.rfind('\n').map_or(0, |end| end + 1);
+        let end = after
+            .find('\n')
+            .map_or(self.text.len(), |end| before.len() + end);
+        (before.matches('\n').count() + 1, &self.text[start..end])
+    }
+
+    /// What is written at `span`, on one line.
+    pub(crate) fn written(&self, span: Span) -> String {
+        let text = &self.text[span.start as usize..span.end as usize];
+        text.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+}
 
 /// Type-checks modules one after another. The names a module defines at its top level stay
 /// visible to the modules checked after it, which is how a REPL session accumulates.
 #[derive(Default)]
 pub struct Checker {
-    /// Top-level names in definition order; a later entry shadows an earlier one.
-    pub(crate) scope: Vec<(Symbol, Top)>,
+    /// The names at the top of the modules so far, which those that come see too.
+    pub(crate) scope: Namespace,
+    /// The scopes of the modules that wait for one with a scope of its own, outermost first.
+    pub(crate) enclosing: Vec<Namespace>,
     /// The items of each global whose value is a list that is written out, by its number.
     /// They are the columns of a `pivot` that names the variable.
     pub(crate) lists: Vec<(u32, Vec<Expr>)>,
+    pub(crate) generics: Vec<Generic>,
+    /// The modules that have joined the session.
+    pub(crate) sources: Vec<Arc<Input>>,
     functions: Vec<Signature>,
-    aliases: Vec<(Symbol, Type)>,
     globals: u32,
     /// How many variables queries have been given so far.
     row_variables: u32,
@@ -34,9 +69,12 @@ pub struct Checker {
 /// How much a session held at some moment.
 #[derive(Clone, Copy)]
 pub struct Mark {
-    scope: usize,
+    enclosing: usize,
+    pub(crate) values: usize,
+    pub(crate) types: usize,
+    generics: usize,
+    sources: usize,
     functions: usize,
-    aliases: usize,
     globals: u32,
 }
 
@@ -44,11 +82,17 @@ pub struct Mark {
 pub(crate) enum Top {
     Global(u32, Type),
     Function(u32),
+    /// A function with names for types, which has a function for each set of them.
+    Generic(u32),
+    /// The names of an imported file, for the file that gave it a name.
+    Module(Arc<Namespace>),
 }
 
-struct Signature {
+pub(crate) struct Signature {
     name: Arc<str>,
     params: Vec<Param>,
+    /// Where the names of the parameters are declared.
+    sites: Vec<Site>,
     /// Unknown until the body has been checked, if the declaration does not say.
     ret: Option<Type>,
     /// Whether this is a function written as a value, `fn(x) { ... }`.
@@ -65,7 +109,8 @@ struct Signature {
 /// What the place where a lambda is written says about its type.
 #[derive(Clone)]
 pub(crate) struct FnHint {
-    pub params: Vec<Type>,
+    /// The types of its parameters, where they are known.
+    pub params: Vec<Option<Type>>,
     /// The type its body must have, where that is fixed.
     pub ret: Option<Type>,
 }
@@ -74,7 +119,7 @@ pub(crate) struct FnHint {
 pub struct Checked {
     pub program: Program,
     /// The type of each expression of the module, indexed by `ExprId::index`.
-    pub types: Vec<Option<Type>>,
+    types: Vec<Option<Type>>,
 }
 
 /// The names that can be written at one place of a module, for an editor to offer there.
@@ -99,12 +144,27 @@ pub enum Place {
     Type,
 }
 
-/// A name that can be written at a place of a module, with its type there.
+/// A name that can be written at a place of a module.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Named {
     pub name: Arc<str>,
     pub kind: NameKind,
-    pub ty: Type,
+    /// Its type there, written out, unless an error hides it.
+    pub ty: Option<String>,
+    /// What the comment above its declaration says.
+    pub comment: Option<String>,
+}
+
+impl Named {
+    pub(crate) fn new(name: Arc<str>, kind: NameKind, ty: &Type) -> Named {
+        let ty = (!ty.is_error()).then(|| ty.to_string());
+        Named {
+            name,
+            kind,
+            ty,
+            comment: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -118,6 +178,8 @@ pub enum NameKind {
     Function,
     /// A type declared with `type`.
     Type,
+    /// The name that a file gives to one that it imports.
+    Module,
 }
 
 impl Checker {
@@ -128,35 +190,54 @@ impl Checker {
     /// How much the session holds, to go back to when a module does not join it.
     pub fn mark(&self) -> Mark {
         Mark {
-            scope: self.scope.len(),
+            enclosing: self.enclosing.len(),
+            values: self.scope.values.len(),
+            types: self.scope.types.len(),
+            generics: self.generics.len(),
+            sources: self.sources.len(),
             functions: self.functions.len(),
-            aliases: self.aliases.len(),
             globals: self.globals,
         }
     }
 
+    /// How many functions the session has.
+    pub(crate) fn function_count(&self) -> usize {
+        self.functions.len()
+    }
+
     /// Forgets the modules that joined the session since `mark`.
     pub fn rewind(&mut self, mark: Mark) {
-        self.scope.truncate(mark.scope);
+        while self.enclosing.len() > mark.enclosing {
+            self.leave();
+        }
+        self.scope.values.truncate(mark.values);
+        self.scope.types.truncate(mark.types);
+        self.generics.truncate(mark.generics);
+        for generic in &mut self.generics {
+            generic.forget(mark.functions as u32);
+        }
+        self.sources.truncate(mark.sources);
         self.functions.truncate(mark.functions);
-        self.aliases.truncate(mark.aliases);
         self.lists.retain(|(global, _)| *global < mark.globals);
         self.globals = mark.globals;
     }
 
-    /// Checks `ast` and lowers it to HIR. On success its top-level definitions join the
-    /// session; on failure the checker is left exactly as it was. `value_used` says whether
-    /// the value of the last statement goes somewhere, as at a prompt. In a program it does
-    /// not, and a statement that only gives a value is then a mistake.
+    /// Checks `input` and lowers it to HIR. `modules` are the files that it imports with a name
+    /// for each. On success its top-level definitions join the session; on failure the checker
+    /// is left exactly as it was. `value_used` says whether the value of the last statement
+    /// goes somewhere, as at a prompt. In a program it does not, and a statement that only
+    /// gives a value is then a mistake.
     pub fn check(
         &mut self,
-        ast: &Ast,
+        input: &Arc<Input>,
         interner: &mut Interner,
+        modules: Modules,
         value_used: bool,
     ) -> Result<Checked, Vec<Diagnostic>> {
         let saved = self.mark();
         let first_function = self.functions.len() as u32;
-        let mut cx = Cx::new(self, ast, interner);
+        let mut cx = Cx::new(self, input, interner);
+        cx.modules = modules;
         cx.value_used = value_used;
         let (main, result) = cx.module();
         let Cx {
@@ -173,7 +254,10 @@ impl Checker {
         let functions = functions
             .into_iter()
             .map(|function| function.expect("a module without errors has checked every function"));
+        let source = self.sources.len() as u32;
+        self.sources.push(input.clone());
         let program = Program {
+            source,
             functions: functions.collect(),
             first_function,
             main,
@@ -183,55 +267,79 @@ impl Checker {
         Ok(Checked { program, types })
     }
 
-    /// The type of the one expression that `ast` consists of, with nothing joining the
-    /// session. `None` if `ast` is anything else.
+    /// The type of the one expression that `input` consists of, written out, with nothing
+    /// joining the session. `None` if `input` is anything else.
     pub fn type_of(
         &mut self,
-        ast: &Ast,
+        input: &Arc<Input>,
         interner: &mut Interner,
-    ) -> Result<Option<Type>, Vec<Diagnostic>> {
-        let [stmt] = &ast.stmts[..] else {
+    ) -> Result<Option<String>, Vec<Diagnostic>> {
+        let [stmt] = &input.ast.stmts[..] else {
             return Ok(None);
         };
         let StmtKind::Expr(expr) = stmt.kind else {
             return Ok(None);
         };
+        // One with names for types is no value, but has a type to show.
+        if let Some((generic, _)) = Cx::new(self, input, interner).generic_at(expr) {
+            return Ok(Some(self.generics[generic as usize].written()));
+        }
         let saved = self.mark();
-        let checked = self.check(ast, interner, true);
+        let checked = self.check(input, interner, Vec::new(), true);
         self.rewind(saved);
-        Ok(checked?.types[expr.index()].clone())
+        Ok(checked?.types[expr.index()].as_ref().map(Type::to_string))
     }
 
-    /// The type of each expression of `ast`, indexed by `ExprId::index`, which is `Type::Error`
-    /// where an error hides it. The module need not pass, and the checker is left exactly as it
-    /// was.
-    pub fn types_in(&mut self, ast: &Ast, interner: &mut Interner) -> Vec<Option<Type>> {
-        let saved = self.mark();
-        let mut cx = Cx::new(self, ast, interner);
-        cx.module();
-        let types = cx.types;
-        self.rewind(saved);
-        types
-    }
-
-    /// The names that can be written at byte `offset` of `ast`, if a name, a field, or a type
+    /// The names that can be written at byte `offset` of `input`, if a name, a field, or a type
     /// is written there. The module need not pass, and the checker is left exactly as it was.
-    pub fn names_at(&mut self, ast: &Ast, interner: &mut Interner, offset: u32) -> Option<Names> {
+    pub fn names_at(
+        &mut self,
+        input: &Arc<Input>,
+        interner: &mut Interner,
+        modules: Modules,
+        offset: u32,
+    ) -> Option<Names> {
         let saved = self.mark();
-        let mut cx = Cx::new(self, ast, interner);
+        let mut cx = Cx::new(self, input, interner);
+        cx.modules = modules;
         cx.asked = Some(offset);
         cx.module();
         let names = cx.names;
         self.rewind(saved);
         names
     }
+
+    /// The type of the function `id`, whose result is `Type::Error` while it is not known.
+    pub(crate) fn function_type(&self, id: u32) -> Type {
+        let signature = &self.functions[id as usize];
+        Type::Fn(Arc::new(FnType {
+            params: signature.params.clone(),
+            ret: signature.ret.clone().unwrap_or(Type::Error),
+        }))
+    }
+
+    /// Where a parameter of the function `id` is declared, and its type.
+    pub(crate) fn parameter(&self, id: u32, index: usize) -> (Site, Type) {
+        let signature = &self.functions[id as usize];
+        (signature.sites[index], signature.params[index].ty.clone())
+    }
+}
+
+/// A name in a block, and what stands for it: a variable of the function, or what a pattern of
+/// a `match` gives the name to.
+pub(crate) struct Variable {
+    pub(crate) name: Symbol,
+    /// Where it is declared.
+    pub(crate) span: Span,
+    pub(crate) read: ExprKind,
+    pub(crate) ty: Type,
 }
 
 /// What is known about a function while its body is being checked.
 #[derive(Default)]
 pub(crate) struct Frame {
     /// The variables of each enclosing block, innermost last.
-    pub(crate) scopes: Vec<Vec<(Symbol, u32, Type)>>,
+    pub(crate) scopes: Vec<Vec<Variable>>,
     locals: u32,
     /// What the variables are called, those of blocks that have ended too.
     names: Vec<(u32, Symbol)>,
@@ -239,7 +347,7 @@ pub(crate) struct Frame {
     /// reads it where this function is created.
     captures: Vec<(Symbol, Expr)>,
     /// The name and id of a local function, which can call itself.
-    pub(crate) this: Option<(Symbol, u32)>,
+    pub(crate) this: Option<(Ident, u32)>,
 }
 
 /// An argument of a call as written: `value` or `name = value`. The left side of a `|>` is the
@@ -263,11 +371,25 @@ pub(crate) struct Call<'c> {
 /// The state of checking one module.
 pub(crate) struct Cx<'a> {
     pub(crate) checker: &'a mut Checker,
+    pub(crate) input: &'a Arc<Input>,
     pub(crate) ast: &'a Ast,
+    /// The number of the module that `input` is, among those of the session.
+    pub(crate) source: u32,
     pub(crate) interner: &'a mut Interner,
-    diags: Vec<Diagnostic>,
-    functions: Vec<Option<Function>>,
-    first_function: u32,
+    /// The files that the module imports with a name for each.
+    pub(crate) modules: Modules,
+    pub(crate) diags: Vec<Diagnostic>,
+    pub(crate) functions: Vec<Option<Function>>,
+    pub(crate) first_function: u32,
+    /// How many functions the module has made of those with names for types.
+    pub(crate) made: usize,
+    /// How many of them are being checked, each for the sake of the one before.
+    pub(crate) depth: u32,
+    /// How many expressions are being checked, each a part of the one before, with those
+    /// around the call that this function is checked for.
+    pub(crate) levels: u32,
+    /// The names at the top of the module, as `scope_so_far` has last given them.
+    pub(crate) scope_known: Option<Arc<Namespace>>,
     pub(crate) frames: Vec<Frame>,
     /// The tables whose columns are in scope: one entry per enclosing table operation.
     pub(crate) columns: Vec<ColumnScope>,
@@ -287,6 +409,8 @@ pub(crate) struct Cx<'a> {
     asked: Option<u32>,
     /// What can be written at that place, once the checker has come to it.
     pub(crate) names: Option<Names>,
+    /// What each name stands for, if that is asked for.
+    pub(crate) uses: Option<Vec<Noted>>,
 }
 
 const MICROS_PER_DAY: i64 = 86_400_000_000;
@@ -443,11 +567,33 @@ fn retype(expr: &mut Expr, ty: &Type) {
     }
 }
 
+/// Whether two types are the same, as far as they are known: a type that an error hides can be
+/// any.
+pub(crate) fn same(a: &Type, b: &Type) -> bool {
+    match (a, b) {
+        _ if a == b => true,
+        (Type::Error, _) | (_, Type::Error) => true,
+        (Type::Nullable(a), Type::Nullable(b)) | (Type::List(a), Type::List(b)) => same(a, b),
+        (Type::Map(key_a, a), Type::Map(key_b, b)) => same(key_a, key_b) && same(a, b),
+        (Type::Record(a), Type::Record(b)) => {
+            let mut fields = a.iter().zip(b.iter());
+            a.len() == b.len() && fields.all(|(a, b)| a.0 == b.0 && same(&a.1, &b.1))
+        }
+        (Type::Fn(a), Type::Fn(b)) => {
+            let mut params = a.params.iter().zip(&b.params);
+            a.params.len() == b.params.len()
+                && params.all(|(a, b)| same(&a.ty, &b.ty))
+                && same(&a.ret, &b.ret)
+        }
+        _ => false,
+    }
+}
+
 /// Whether every value of type `from` is, just as it is, a value of type `to`: the types
 /// differ only in that `to` allows null in more places. Values never change after they are
 /// made, so a list of ints can stand in for a list of ints that may be null.
 fn fits(from: &Type, to: &Type) -> bool {
-    if from == to || *from == Type::Never {
+    if same(from, to) || *from == Type::Never {
         return true;
     }
     match (from, to) {
@@ -602,16 +748,55 @@ fn coerce_parts(expr: Expr, to: &Type) -> Result<Expr, Expr> {
     }
 }
 
+/// Whether the language has a type of this name.
+pub(crate) fn is_builtin_type(name: &str) -> bool {
+    matches!(
+        name,
+        "int"
+            | "float"
+            | "bool"
+            | "string"
+            | "date"
+            | "datetime"
+            | "duration"
+            | "decimal"
+            | "list"
+            | "map"
+            | "table"
+    )
+}
+
+/// What a parameter is called in a message. Those of a function type have no names.
+fn parameter_label(index: usize, name: &str) -> String {
+    match name.is_empty() {
+        true => format!("argument {}", index + 1),
+        false => format!("`{name}`"),
+    }
+}
+
 impl<'a> Cx<'a> {
-    fn new(checker: &'a mut Checker, ast: &'a Ast, interner: &'a mut Interner) -> Self {
+    pub(crate) fn new(
+        checker: &'a mut Checker,
+        input: &'a Arc<Input>,
+        interner: &'a mut Interner,
+    ) -> Self {
         let first_function = checker.functions.len() as u32;
+        let source = checker.sources.len() as u32;
+        let ast = &input.ast;
         Cx {
             checker,
+            input,
             ast,
+            source,
             interner,
+            modules: Vec::new(),
             diags: Vec::new(),
             functions: Vec::new(),
             first_function,
+            made: 0,
+            depth: 0,
+            levels: 0,
+            scope_known: None,
             frames: vec![Frame::default()],
             columns: Vec::new(),
             types: vec![None; ast.expr_count()],
@@ -621,6 +806,7 @@ impl<'a> Cx<'a> {
             value_used: true,
             asked: None,
             names: None,
+            uses: None,
         }
     }
 
@@ -653,33 +839,15 @@ impl<'a> Cx<'a> {
     /// Notes what the expression at `span` can name, if that is the place asked for: the
     /// columns of the table operation it is in, the variables and functions in reach from the
     /// innermost block outward, and the declared types.
-    fn note_reach(&mut self, span: Span, place: Place) {
+    pub(crate) fn note_reach(&mut self, span: Span, place: Place) {
         if !self.asked_at(span) || self.names.is_some() {
             return;
         }
-        let value = |name: Arc<str>, ty: &Type| Named {
-            name,
-            kind: match ty {
-                Type::Fn(_) => NameKind::Function,
-                _ => NameKind::Variable,
-            },
-            ty: ty.clone(),
-        };
-        // The result of a function is not known before its body has been checked.
-        let function = |name: Arc<str>, signature: &Signature| Named {
-            name,
-            kind: NameKind::Function,
-            ty: Type::Fn(Arc::new(FnType {
-                params: signature.params.clone(),
-                ret: signature.ret.clone().unwrap_or(Type::Error),
-            })),
-        };
         let mut names = Vec::new();
         if let Some(scope) = self.columns.last() {
-            names.extend(scope.schema.fields.iter().map(|field| Named {
-                name: field.name.clone(),
-                kind: NameKind::Column,
-                ty: Type::from_col(field.ty),
+            names.extend(scope.schema.fields.iter().map(|field| {
+                let ty = Type::from_col(field.ty);
+                Named::new(field.name.clone(), NameKind::Column, &ty)
             }));
         }
         for frame in self.frames.iter().rev() {
@@ -688,27 +856,62 @@ impl<'a> Cx<'a> {
                 .iter()
                 .rev()
                 .flat_map(|scope| scope.iter().rev());
-            names.extend(locals.map(|(name, _, ty)| value(self.text(*name), ty)));
-            if let Some((name, id)) = frame.this {
-                names.push(function(
-                    self.text(name),
-                    &self.checker.functions[id as usize],
-                ));
-            }
+            names.extend(locals.map(|local| {
+                let site = self.here(local.span);
+                self.named_variable(local.name, site, &local.ty)
+            }));
+            names.extend(frame.this.map(|(this, id)| {
+                let site = self.here(this.span);
+                self.named_function(this.name, site, id)
+            }));
         }
-        for (name, top) in self.checker.scope.iter().rev() {
-            names.push(match top {
-                Top::Global(_, ty) => value(self.text(*name), ty),
-                Top::Function(id) => {
-                    function(self.text(*name), &self.checker.functions[*id as usize])
-                }
-            });
-        }
+        let top = self.checker.scope.values.iter().rev();
+        names.extend(top.filter_map(|entry| self.named_value(entry)));
+        names.extend(self.modules_in_reach());
         names.extend(self.declared_types());
         if place == Place::Callee {
-            names.retain(|named| named.kind == NameKind::Function);
+            names.retain(|named| matches!(named.kind, NameKind::Function | NameKind::Module));
         }
         self.offer(place, names);
+    }
+
+    fn named_variable(&self, name: Symbol, site: Site, ty: &Type) -> Named {
+        let kind = match ty {
+            Type::Fn(_) => NameKind::Function,
+            _ => NameKind::Variable,
+        };
+        Named {
+            comment: self.comment_at(site),
+            ..Named::new(self.text(name), kind, ty)
+        }
+    }
+
+    fn named_function(&self, name: Symbol, site: Site, id: u32) -> Named {
+        self.named_variable(name, site, &self.checker.function_type(id))
+    }
+
+    /// What an editor offers for a name at the top of a file, unless it is that of another
+    /// file.
+    pub(crate) fn named_value(&self, entry: &Entry<Top>) -> Option<Named> {
+        let &Entry { name, site, ref is } = entry;
+        match is {
+            Top::Global(_, ty) => Some(self.named_variable(name, site, ty)),
+            Top::Function(id) => Some(self.named_function(name, site, *id)),
+            Top::Generic(id) => Some(Named {
+                name: self.text(name),
+                kind: NameKind::Function,
+                ty: Some(self.checker.generics[*id as usize].written()),
+                comment: self.comment_at(site),
+            }),
+            Top::Module(_) => None,
+        }
+    }
+
+    /// The files that have a name in this one.
+    fn modules_in_reach(&self) -> impl Iterator<Item = Named> {
+        let values = self.checker.scope.values.iter().rev();
+        let modules = values.filter(|entry| matches!(entry.is, Top::Module(_)));
+        modules.map(|entry| Named::new(self.text(entry.name), NameKind::Module, &Type::Error))
     }
 
     /// Looks into the argument of `call` that holds the place asked for, when the check of
@@ -741,15 +944,23 @@ impl<'a> Cx<'a> {
     }
 
     /// The types declared with `type`, the latest declaration first.
-    fn declared_types(&self) -> Vec<Named> {
-        let aliases = self.checker.aliases.iter().rev();
-        aliases
-            .map(|(name, ty)| Named {
-                name: self.text(*name),
-                kind: NameKind::Type,
-                ty: ty.clone(),
-            })
-            .collect()
+    pub(crate) fn declared_types(&self) -> Vec<Named> {
+        let types = self.checker.scope.types.iter().rev();
+        types.map(|entry| self.named_type(entry)).collect()
+    }
+
+    pub(crate) fn named_type(&self, entry: &Entry<Type>) -> Named {
+        Named {
+            comment: self.comment_at(entry.site),
+            ..Named::new(self.text(entry.name), NameKind::Type, &entry.is)
+        }
+    }
+
+    /// What can be written where a type stands, besides the built-in types.
+    pub(crate) fn offer_types(&mut self) {
+        let mut names = self.declared_types();
+        names.extend(self.modules_in_reach());
+        self.offer(Place::Type, names);
     }
 
     /// Keeps `names`, nearest first, as what can be written at the place asked for. A name
@@ -765,7 +976,7 @@ impl<'a> Cx<'a> {
         self.names = Some(Names { place, names });
     }
 
-    fn frame(&mut self) -> &mut Frame {
+    pub(crate) fn frame(&mut self) -> &mut Frame {
         self.frames
             .last_mut()
             .expect("the module frame is always there")
@@ -773,8 +984,12 @@ impl<'a> Cx<'a> {
 
     /// Reports an error and returns an expression that stands in for the faulty one.
     pub(crate) fn error(&mut self, span: Span, message: impl Into<String>) -> Expr {
-        self.diags.push(Diagnostic::new(span, message));
+        self.report(Diagnostic::new(span, message));
         Expr::error(span)
+    }
+
+    pub(crate) fn report(&mut self, diag: Diagnostic) {
+        self.diags.push(diag);
     }
 
     /// How many errors have been reported.
@@ -792,7 +1007,23 @@ impl<'a> Cx<'a> {
         self.interner.resolve(name).into()
     }
 
-    fn declare_local(&mut self, name: Symbol, ty: Type) -> u32 {
+    /// Puts `name`, which stands for `is` from here on, into the scope of the file.
+    pub(crate) fn declare_value(&mut self, name: Ident, is: Top) {
+        self.note_declared(name, || is.meaning());
+        let site = self.here(name.span);
+        let name = name.name;
+        self.checker.scope.values.push(Entry { name, site, is });
+    }
+
+    pub(crate) fn declare_type(&mut self, name: Ident, is: Type) {
+        let site = self.here(name.span);
+        let name = name.name;
+        self.checker.scope.types.push(Entry { name, site, is });
+    }
+
+    fn declare_local(&mut self, name: Ident, ty: Type) -> u32 {
+        self.note_declared(name, || Meaning::Value(ty.clone()));
+        let Ident { name, span } = name;
         let frame = self.frame();
         let local = frame.locals;
         frame.locals += 1;
@@ -801,7 +1032,13 @@ impl<'a> Cx<'a> {
             .scopes
             .last_mut()
             .expect("locals are declared in a block");
-        scope.push((name, local, ty));
+        let read = ExprKind::Local(local);
+        scope.push(Variable {
+            name,
+            span,
+            read,
+            ty,
+        });
         local
     }
 
@@ -843,7 +1080,7 @@ impl<'a> Cx<'a> {
         })
     }
 
-    fn signature_type(&mut self, function: u32, span: Option<Span>) -> Type {
+    pub(crate) fn signature_type(&mut self, function: u32, span: Option<Span>) -> Type {
         let signature = &self.checker.functions[function as usize];
         match &signature.ret {
             Some(ret) => Type::Fn(Arc::new(FnType {
@@ -852,15 +1089,20 @@ impl<'a> Cx<'a> {
             })),
             None => {
                 if let Some(span) = span {
-                    let message = format!(
-                        "the return type of `{}` is not known here; declare it with `-> type`",
-                        signature.name
-                    );
-                    self.error(span, message);
+                    let name = signature.name.clone();
+                    self.unknown_return(&name, span);
                 }
                 Type::Error
             }
         }
+    }
+
+    /// Reports a use of the function `name` that the checker has not come to the end of, and
+    /// whose declaration does not say what it returns.
+    pub(crate) fn unknown_return(&mut self, name: &str, span: Span) {
+        let message =
+            format!("the return type of `{name}` is not known here; declare it with `-> type`");
+        self.error(span, message);
     }
 
     /// Finds the variable or function that `name` refers to. With a `span`, problems with the
@@ -876,14 +1118,15 @@ impl<'a> Cx<'a> {
         span: Option<Span>,
     ) -> Option<(ExprKind, Type)> {
         let frame = &self.frames[depth];
-        let local = frame.scopes.iter().rev().find_map(|scope| {
-            let found = scope.iter().rev().find(|(local, ..)| *local == name);
-            found.map(|(_, id, ty)| (ExprKind::Local(*id), ty.clone()))
-        });
-        if local.is_some() {
-            return local;
+        let mut locals = frame
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev());
+        if let Some(local) = locals.find(|local| local.name == name) {
+            return Some((local.read.clone(), local.ty.clone()));
         }
-        if let Some((_, function)) = frame.this.filter(|(this, _)| *this == name) {
+        if let Some((_, function)) = frame.this.filter(|(this, _)| this.name == name) {
             return Some((ExprKind::SelfFn, self.signature_type(function, span)));
         }
         if let Some(index) = frame
@@ -895,16 +1138,12 @@ impl<'a> Cx<'a> {
             return Some((ExprKind::Capture(index as u32), ty));
         }
         if depth == 0 {
-            let top = self
-                .checker
-                .scope
-                .iter()
-                .rev()
-                .find(|(top, _)| *top == name);
-            return Some(match top?.1.clone() {
-                Top::Global(id, ty) => (ExprKind::Global(id, self.text(name)), ty),
-                Top::Function(id) => (ExprKind::Function(id), self.signature_type(id, span)),
-            });
+            return match self.checker.scope.value(name)?.clone() {
+                Top::Global(id, ty) => Some((ExprKind::Global(id, self.text(name)), ty)),
+                Top::Function(id) => Some((ExprKind::Function(id), self.signature_type(id, span))),
+                // Neither is a value.
+                Top::Generic(_) | Top::Module(_) => None,
+            };
         }
         let (kind, ty) = self.resolve_in(depth - 1, name, span)?;
         // Globals and top-level functions are reachable from anywhere; a variable of an
@@ -918,8 +1157,10 @@ impl<'a> Cx<'a> {
         Some((ExprKind::Capture(captures.len() as u32 - 1), ty))
     }
 
-    fn module(&mut self) -> (Function, Type) {
+    pub(crate) fn module(&mut self) -> (Function, Type) {
         let ast = self.ast;
+        let modules: Vec<Symbol> = self.modules.iter().map(|(name, _)| name.name).collect();
+        self.declare_modules();
         for stmt in &ast.stmts {
             if let StmtKind::Type { name, ty } = &stmt.kind {
                 self.declare_alias(*name, ty);
@@ -927,19 +1168,29 @@ impl<'a> Cx<'a> {
         }
         // Functions can be called above their declaration, so their signatures come first.
         let mut declared = Vec::new();
-        for stmt in &ast.stmts {
+        for (index, stmt) in ast.stmts.iter().enumerate() {
             if let StmtKind::Fn {
-                name, params, ret, ..
+                name,
+                type_params,
+                params,
+                ret,
+                ..
             } = &stmt.kind
             {
-                let id = self.declare_function(*name, params, ret.as_ref());
+                let function = match type_params.is_empty() {
+                    true => Top::Function(self.declare_function(*name, params, ret.as_ref())),
+                    false => Top::Generic(self.declare_generic(index)),
+                };
                 if declared.iter().any(|(other, _)| *other == name.name) {
                     let message =
                         format!("`{}` is declared twice in this file", self.text(name.name));
                     self.error(name.span, message);
                 }
-                declared.push((name.name, id));
-                self.checker.scope.push((name.name, Top::Function(id)));
+                declared.push((name.name, function.clone()));
+                match modules.contains(&name.name) {
+                    true => self.taken_by_module(*name),
+                    false => self.declare_value(*name, function),
+                }
             }
         }
 
@@ -962,9 +1213,13 @@ impl<'a> Cx<'a> {
                     }
                 }
                 StmtKind::Fn { params, body, .. } => {
-                    let (_, id) = *next_function.next().expect("declared in the first pass");
-                    let names: Vec<Symbol> = params.iter().map(|param| param.name.name).collect();
-                    self.function_body(id, &names, *body, None);
+                    let (_, function) = next_function.next().expect("declared in the first pass");
+                    let names: Vec<Ident> = params.iter().map(|param| param.name).collect();
+                    match function {
+                        Top::Generic(id) => self.generic_body(*id),
+                        Top::Function(id) => drop(self.function_body(*id, &names, *body, None)),
+                        Top::Global(..) | Top::Module(_) => unreachable!("not a function"),
+                    }
                 }
                 StmtKind::Let { name, ty, value } => {
                     if declared.iter().any(|(function, _)| *function == name.name) {
@@ -981,8 +1236,10 @@ impl<'a> Cx<'a> {
                     {
                         self.checker.lists.push((id, items.clone()));
                     }
-                    let top = Top::Global(id, value.ty.clone());
-                    self.checker.scope.push((name.name, top));
+                    match modules.contains(&name.name) {
+                        true => self.taken_by_module(*name),
+                        false => self.declare_value(*name, Top::Global(id, value.ty.clone())),
+                    }
                     stmts.push(Stmt::Global(id, value));
                 }
                 StmtKind::Expr(expr) => {
@@ -1004,6 +1261,7 @@ impl<'a> Cx<'a> {
         let result = value.as_ref().map_or(Type::Unit, |value| value.ty.clone());
         let span = Span::new(0, 0);
         let main = Function {
+            source: self.source,
             name: "<main>".into(),
             params: 0,
             locals: frame.locals,
@@ -1014,25 +1272,13 @@ impl<'a> Cx<'a> {
 
     fn declare_alias(&mut self, name: Ident, ty: &TypeExpr) {
         let text = self.text(name.name);
-        if matches!(
-            &*text,
-            "int"
-                | "float"
-                | "bool"
-                | "string"
-                | "date"
-                | "datetime"
-                | "duration"
-                | "decimal"
-                | "list"
-                | "map"
-                | "table"
-        ) {
+        if is_builtin_type(&text) {
             self.error(name.span, format!("`{text}` is a built-in type"));
             return;
         }
         let ty = self.resolve_type(ty);
-        self.checker.aliases.push((name.name, ty));
+        self.note_declared(name, || Meaning::Type(ty.clone()));
+        self.declare_type(name, ty);
     }
 
     fn declare_function(
@@ -1041,14 +1287,36 @@ impl<'a> Cx<'a> {
         params: &[ast::Param],
         ret: Option<&TypeExpr>,
     ) -> u32 {
+        self.check_function_name(name);
+        let signature = self.signature(name, params, ret);
+        self.add_function(signature)
+    }
+
+    pub(crate) fn check_function_name(&mut self, name: Ident) {
         let text = self.text(name.name);
         if is_builtin_name(&text) {
             let message = format!("`{text}` is a built-in function; choose another name");
             self.error(name.span, message);
         }
+    }
+
+    /// Adds a function whose body is to be checked to those of the session. Returns its number.
+    pub(crate) fn add_function(&mut self, signature: Signature) -> u32 {
+        self.checker.functions.push(signature);
+        self.checker.functions.len() as u32 - 1
+    }
+
+    /// Checks what a declaration of a function says before its body.
+    pub(crate) fn signature(
+        &mut self,
+        name: Ident,
+        params: &[ast::Param],
+        ret: Option<&TypeExpr>,
+    ) -> Signature {
         let mut signature = Signature {
-            name: text,
+            name: self.text(name.name),
             params: Vec::new(),
+            sites: params.iter().map(|p| self.here(p.name.span)).collect(),
             ret: ret.map(|ret| self.resolve_type(ret)),
             lambda: false,
             body: None,
@@ -1084,8 +1352,7 @@ impl<'a> Cx<'a> {
                 ty,
             });
         }
-        self.checker.functions.push(signature);
-        self.checker.functions.len() as u32 - 1
+        signature
     }
 
     /// Whether an expression is a value written out: a literal, or a list, a record or a
@@ -1142,23 +1409,32 @@ impl<'a> Cx<'a> {
     /// Checks the body of a declared function and stores its HIR. `params` are the names of
     /// its parameters and `this` names a local function. Returns the values the function
     /// captures, as read where it is declared.
-    fn function_body(
+    pub(crate) fn function_body(
         &mut self,
         id: u32,
-        params: &[Symbol],
+        params: &[Ident],
         body: ExprId,
-        this: Option<Symbol>,
+        this: Option<Ident>,
     ) -> Vec<Expr> {
         let signature = &self.checker.functions[id as usize];
         let name = signature.name.clone();
         let lambda = signature.lambda;
         let declared_ret = signature.ret.clone();
-        let locals = params.iter().zip(&signature.params).enumerate();
-        let locals = locals.map(|(local, (param, typed))| (*param, local as u32, typed.ty.clone()));
+        let locals = (0..).zip(params.iter().zip(&signature.params));
+        let locals = locals.map(|(local, (param, typed))| Variable {
+            name: param.name,
+            span: param.span,
+            read: ExprKind::Local(local),
+            ty: typed.ty.clone(),
+        });
+        let locals: Vec<Variable> = locals.collect();
+        for (name, local) in params.iter().zip(&locals) {
+            self.note_declared(*name, || Meaning::Value(local.ty.clone()));
+        }
         self.frames.push(Frame {
-            scopes: vec![locals.collect()],
+            scopes: vec![locals],
             locals: params.len() as u32,
-            names: (0..).zip(params.iter().copied()).collect(),
+            names: (0..).zip(params.iter().map(|param| param.name)).collect(),
             captures: Vec::new(),
             this: this.map(|this| (this, id)),
         });
@@ -1198,6 +1474,7 @@ impl<'a> Cx<'a> {
             signature.variables = frame.names;
         }
         let function = Function {
+            source: self.source,
             name,
             params: params.len() as u32,
             locals: frame.locals,
@@ -1221,21 +1498,10 @@ impl<'a> Cx<'a> {
         body: ExprId,
         hint: Option<FnHint>,
     ) -> Expr {
-        let fits = hint
-            .as_ref()
-            .is_none_or(|hint| hint.params.len() == params.len());
-        if let Some(hint) = hint.as_ref().filter(|_| !fits) {
-            let count = |count: usize| match count {
-                1 => "1 parameter".to_string(),
-                count => format!("{count} parameters"),
-            };
-            let message = format!(
-                "this function has {}, but one with {} is needed here",
-                count(params.len()),
-                count(hint.params.len())
-            );
-            self.error(span, message);
-        }
+        let fits = match &hint {
+            Some(hint) => self.takes_as_many(span, params.len(), hint),
+            None => true,
+        };
         let mut typed: Vec<Param> = Vec::with_capacity(params.len());
         for (index, param) in params.iter().enumerate() {
             let text = self.text(param.name.name);
@@ -1243,7 +1509,9 @@ impl<'a> Cx<'a> {
                 let message = format!("parameter `{text}` is declared twice");
                 self.error(param.name.span, message);
             }
-            let hinted = hint.as_ref().and_then(|hint| hint.params.get(index));
+            let hinted = hint
+                .as_ref()
+                .and_then(|hint| hint.params.get(index)?.as_ref());
             let ty = match (&param.ty, hinted) {
                 (Some(ty), _) => self.resolve_type(ty),
                 (None, Some(ty)) => ty.clone(),
@@ -1267,26 +1535,44 @@ impl<'a> Cx<'a> {
             Some(ret) => Some(self.resolve_type(ret)),
             None => hint.and_then(|hint| hint.ret),
         };
-        self.checker.functions.push(Signature {
+        let id = self.add_function(Signature {
             name: "lambda".into(),
             params: typed,
+            sites: params.iter().map(|p| self.here(p.name.span)).collect(),
             ret,
             lambda: true,
             body: None,
             variables: Vec::new(),
             defaults: Vec::new(),
         });
-        let id = self.checker.functions.len() as u32 - 1;
-        let names: Vec<Symbol> = params.iter().map(|param| param.name.name).collect();
+        let names: Vec<Ident> = params.iter().map(|param| param.name).collect();
         let captures = self.function_body(id, &names, body, None);
-        // A parameter without a type has been reported; the lambda is not reported again
-        // wherever its type does not fit.
-        let signature = &self.checker.functions[id as usize];
-        if signature.params.iter().any(|param| param.ty.is_error()) {
-            return Expr::error(span);
+        // A parameter without a type has been reported, and so has a mistake in the body; the
+        // lambda is not reported again wherever its type does not fit.
+        match self.signature_type(id, None) {
+            Type::Fn(ty) if !ty.ret.is_error() && !ty.params.iter().any(|p| p.ty.is_error()) => {
+                Expr::new(ExprKind::Closure(id, captures), Type::Fn(ty), span)
+            }
+            _ => Expr::error(span),
         }
-        let ty = self.signature_type(id, None);
-        Expr::new(ExprKind::Closure(id, captures), ty, span)
+    }
+
+    /// Checks that a function has as many parameters, `count`, as one that `hint` tells of.
+    pub(crate) fn takes_as_many(&mut self, span: Span, count: usize, hint: &FnHint) -> bool {
+        let fits = count == hint.params.len();
+        if !fits {
+            let said = |count: usize| match count {
+                1 => "1 parameter".to_string(),
+                count => format!("{count} parameters"),
+            };
+            let message = format!(
+                "this function has {}, but one with {} is needed here",
+                said(count),
+                said(hint.params.len())
+            );
+            self.error(span, message);
+        }
+        fits
     }
 
     /// Checks the value of a `let` against its annotation, if it has one.
@@ -1310,12 +1596,17 @@ impl<'a> Cx<'a> {
 
     pub(crate) fn resolve_type(&mut self, ty: &TypeExpr) -> Type {
         match &ty.kind {
-            TypeKind::Named { name, args } => {
-                let text = self.text(*name);
-                // The span of the type takes in its arguments; the name comes first.
-                let written = Span::new(ty.span.start, ty.span.start + text.len() as u32);
-                if self.asked_at(written) && self.names.is_none() {
-                    self.offer(Place::Type, self.declared_types());
+            TypeKind::Named { module, name, args } => {
+                let text = self.text(name.name);
+                if let Some(module) = module {
+                    let ty = self.member_type(*module, *name);
+                    if let (Some(arg), false) = (args.first(), ty.is_error()) {
+                        self.error(arg.span, format!("`{text}` takes no type arguments"));
+                    }
+                    return ty;
+                }
+                if self.asked_at(name.span) && self.names.is_none() {
+                    self.offer_types();
                 }
                 let expected_args = match &*text {
                     "list" | "table" => 1,
@@ -1374,40 +1665,41 @@ impl<'a> Cx<'a> {
                         self.row_schema(&row, args[0].span)
                             .map_or(Type::Error, Type::Table)
                     }
-                    _ => {
-                        let alias = self
-                            .checker
-                            .aliases
-                            .iter()
-                            .rev()
-                            .find(|(alias, _)| alias == name);
-                        match alias {
-                            Some((_, ty)) => ty.clone(),
-                            None => {
-                                self.error(ty.span, format!("unknown type `{text}`"));
-                                Type::Error
-                            }
+                    _ => match self.checker.scope.types.get(name.name).cloned() {
+                        Some(Entry { site, is, .. }) => {
+                            self.note(*name, Some(site), Meaning::Type(is.clone()));
+                            is
                         }
-                    }
+                        None => {
+                            let instead = self.type_instead(name.name);
+                            self.error(ty.span, format!("unknown type `{text}`{instead}"));
+                            Type::Error
+                        }
+                    },
                 }
             }
             TypeKind::Record(fields) => {
                 let mut resolved: Vec<(Arc<str>, Type)> = Vec::with_capacity(fields.len());
+                let mut failed = false;
                 for field in fields {
                     let name = self.text(field.name.name);
                     if resolved.iter().any(|(other, _)| *other == name) {
                         self.error(field.name.span, format!("field `{name}` is declared twice"));
                     }
                     match self.resolve_type(&field.ty) {
-                        Type::Error => {}
+                        Type::Error => failed = true,
                         ty if storable(&ty) => resolved.push((name, ty)),
                         ty => {
                             let message = format!("a record cannot hold a value of type {ty}");
                             self.error(field.ty.span, message);
+                            failed = true;
                         }
                     }
                 }
-                Type::Record(Arc::new(resolved))
+                match failed {
+                    true => Type::Error,
+                    false => Type::Record(Arc::new(resolved)),
+                }
             }
             TypeKind::Nullable(inner) => match self.resolve_type(inner) {
                 Type::Error => Type::Error,
@@ -1419,26 +1711,33 @@ impl<'a> Cx<'a> {
                 }
             },
             TypeKind::Fn { params, ret } => {
-                // The parameters of a function type have no names to pass arguments by.
-                let name = self.interner.intern("");
-                let mut typed = Vec::with_capacity(params.len());
-                for param in params {
-                    typed.push(Param {
-                        name,
-                        text: "".into(),
-                        ty: self.resolve_type(param),
-                    });
-                }
-                let ret = match ret {
-                    Some(ret) => self.resolve_type(ret),
-                    None => Type::Unit,
-                };
-                if ret.is_error() || typed.iter().any(|param| param.ty.is_error()) {
+                let (params, ret) = self.resolve_parts(params, ret.as_deref());
+                if ret.is_error() || params.iter().any(Type::is_error) {
                     return Type::Error;
                 }
-                Type::Fn(Arc::new(FnType { params: typed, ret }))
+                // The parameters of a function type have no names to pass arguments by.
+                let name = self.interner.intern("");
+                let params = params.into_iter().map(|ty| Param {
+                    name,
+                    text: "".into(),
+                    ty,
+                });
+                let params = params.collect();
+                Type::Fn(Arc::new(FnType { params, ret }))
             }
         }
+    }
+
+    /// The types of the parameters, and of the result, in the type of a function.
+    pub(crate) fn resolve_parts(
+        &mut self,
+        params: &[TypeExpr],
+        ret: Option<&TypeExpr>,
+    ) -> (Vec<Type>, Type) {
+        let params = params.iter().map(|param| self.resolve_type(param));
+        let params = params.collect();
+        let ret = ret.map_or(Type::Unit, |ret| self.resolve_type(ret));
+        (params, ret)
     }
 
     /// Whether values of this type can be the keys of a map.
@@ -1477,7 +1776,7 @@ impl<'a> Cx<'a> {
     pub(crate) fn expr_expecting(&mut self, id: ExprId, expected: &Type) -> Expr {
         let hint = match expected {
             Type::Fn(function) => Some(FnHint {
-                params: function.params.iter().map(|p| p.ty.clone()).collect(),
+                params: function.params.iter().map(|p| Some(p.ty.clone())).collect(),
                 ret: Some(function.ret.clone()),
             }),
             _ => None,
@@ -1492,11 +1791,17 @@ impl<'a> Cx<'a> {
             return expr;
         }
         let ast = self.ast;
+        let generic = hint.as_ref().and_then(|_| self.generic_at(id));
+        self.levels += 1;
         let expr = match ast.expr(id) {
+            _ if let (Some((function, name)), Some(hint)) = (generic, &hint) => {
+                self.note_generic(id, Place::Expr);
+                self.generic_value(ast.span(id), function, &name, hint)
+            }
             ast::Expr::Lambda { params, ret, body } => {
                 self.lambda(ast.span(id), params, ret.as_ref(), *body, hint)
             }
-            // What is wanted of a block or an `if` is wanted of the value it gives.
+            // What is wanted of a block, an `if` or a `match` is wanted of the value it gives.
             ast::Expr::Block(stmts) if hint.is_some() => self.block(ast.span(id), stmts, hint),
             ast::Expr::If {
                 cond,
@@ -1505,10 +1810,23 @@ impl<'a> Cx<'a> {
             } if hint.is_some() => {
                 self.if_expr(ast.span(id), *cond, *then_branch, *else_branch, hint)
             }
+            ast::Expr::Match { scrutinee, arms } if hint.is_some() => {
+                self.match_expr(ast.span(id), *scrutinee, arms, hint)
+            }
             _ => self.expr_inner(id),
         };
+        self.levels -= 1;
         self.types[id.index()] = Some(expr.ty.clone());
         expr
+    }
+
+    /// Checks an argument of a call that has an error, for errors of its own. A function
+    /// without types has none to be found, as it is not known what it would be given.
+    pub(crate) fn by_itself(&mut self, id: ExprId) {
+        match self.ast.expr(id) {
+            ast::Expr::Lambda { params, .. } if params.iter().any(|param| param.ty.is_none()) => {}
+            _ => drop(self.expr(id)),
+        }
     }
 
     fn expr_inner(&mut self, id: ExprId) -> Expr {
@@ -1519,6 +1837,7 @@ impl<'a> Cx<'a> {
             ast::Expr::Int(value) => literal(ExprKind::Int(*value), Type::Int),
             ast::Expr::Float(value) => literal(ExprKind::Float(*value), Type::Float),
             ast::Expr::Str(value) => literal(ExprKind::Str(value.clone()), Type::Str),
+            ast::Expr::Interpolated { texts, values } => self.interpolated(span, texts, values),
             ast::Expr::Bool(value) => literal(ExprKind::Bool(*value), Type::Bool),
             ast::Expr::Null => literal(ExprKind::Null, Type::Null),
             ast::Expr::Date(date) => literal(ExprKind::Date(date.to_days()), Type::Date),
@@ -1533,7 +1852,7 @@ impl<'a> Cx<'a> {
             ast::Expr::Lambda { params, ret, body } => {
                 self.lambda(span, params, ret.as_ref(), *body, None)
             }
-            ast::Expr::Match { scrutinee, arms } => self.match_expr(span, *scrutinee, arms),
+            ast::Expr::Match { scrutinee, arms } => self.match_expr(span, *scrutinee, arms, None),
             ast::Expr::Unary { op, operand } => {
                 let operand = self.expr(*operand);
                 self.unary(span, *op, operand)
@@ -1556,6 +1875,15 @@ impl<'a> Cx<'a> {
     }
 
     fn field(&mut self, span: Span, base: ExprId, name: Ident) -> Expr {
+        if let ast::Expr::Name(module) = self.ast.expr(base) {
+            // In `geo.area`, what is written can also be the name of the file.
+            self.note_reach(self.ast.span(base), Place::Expr);
+            if let Some(names) = self.module_named(*module) {
+                self.note_name(self.ast.span(base), *module);
+                self.offer_member(&names, name);
+                return self.member(span, *module, &names, name);
+            }
+        }
         let base = self.expr(base);
         let text = self.text(name.name);
         let (inner, nullable) = base.ty.split_null();
@@ -1565,10 +1893,9 @@ impl<'a> Cx<'a> {
                 Type::Record(fields) => &fields[..],
                 _ => &[],
             };
-            let fields = fields.iter().map(|(field, ty)| Named {
-                name: field.clone(),
-                kind: NameKind::Field,
-                ty: ty.clone().with_null(nullable),
+            let fields = fields.iter().map(|(field, ty)| {
+                let ty = ty.clone().with_null(nullable);
+                Named::new(field.clone(), NameKind::Field, &ty)
             });
             self.offer(Place::Member, fields.collect());
         }
@@ -1770,135 +2097,17 @@ impl<'a> Cx<'a> {
         Expr::new(ExprKind::Index(Box::new(base), Box::new(index)), ty, span)
     }
 
-    /// Checks a `match` and lowers it to a chain of `if`s that test the arms in order.
-    fn match_expr(&mut self, span: Span, scrutinee: ExprId, arms: &[MatchArm]) -> Expr {
-        let ast = self.ast;
-        let subject_span = ast.span(scrutinee);
-        let subject = self.expr(scrutinee);
-        let mut failed = subject.ty.is_error();
-        if !failed && (base(&subject.ty).is_none() || subject.ty == Type::Null) {
-            let message = format!("cannot match on a value of type {}", subject.ty);
-            self.error(subject.span, message);
-            failed = true;
-        }
-        let nullable = subject.ty.split_null().1;
-        let (held, subject) = match failed {
-            true => (None, subject),
-            false => self.held(subject),
-        };
-
-        // What the arms without `_` cover, to tell whether a bool is matched in full.
-        let (mut on_true, mut on_false, mut on_null) = (false, false, false);
-        let mut catch_all = false;
-        let mut checked: Vec<(Option<Expr>, Expr)> = Vec::with_capacity(arms.len());
-        for arm in arms {
-            if catch_all {
-                let span = match arm.patterns.first() {
-                    Some(Pattern::Wildcard(span)) => *span,
-                    Some(Pattern::Value(value)) => ast.span(*value),
-                    None => ast.span(arm.body),
-                };
-                self.error(
-                    span,
-                    "this arm is never reached; the `_` arm above takes everything",
-                );
-                failed = true;
-            }
-            let mut cond: Option<Expr> = None;
-            for pattern in &arm.patterns {
-                let value = match pattern {
-                    Pattern::Wildcard(_) => {
-                        catch_all = true;
-                        continue;
-                    }
-                    Pattern::Value(value) => self.expr(*value),
-                };
-                if failed || value.ty.is_error() {
-                    failed = true;
-                    continue;
-                }
-                let pattern_span = value.span;
-                let test = match value.kind {
-                    ExprKind::Null => {
-                        if !nullable {
-                            let message = format!("a value of type {} is never null", subject.ty);
-                            self.error(pattern_span, message);
-                            failed = true;
-                            continue;
-                        }
-                        on_null = true;
-                        let kind = ExprKind::Scalar(ScalarFn::IsNull, vec![subject.clone()]);
-                        Expr::new(kind, Type::Bool, pattern_span)
-                    }
-                    _ => {
-                        on_true |= matches!(value.kind, ExprKind::Bool(true));
-                        on_false |= matches!(value.kind, ExprKind::Bool(false));
-                        // A null matches no value: only `null` and `_` take it.
-                        match self.equals(pattern_span, subject.clone(), value) {
-                            Some(test) => test,
-                            None => {
-                                failed = true;
-                                continue;
-                            }
-                        }
-                    }
-                };
-                cond = Some(match cond {
-                    Some(cond) => {
-                        let kind = ExprKind::Binary(BinaryOp::Or, Box::new(cond), Box::new(test));
-                        Expr::new(kind, Type::Bool, pattern_span)
-                    }
-                    None => test,
-                });
-            }
-            let body = self.expr(arm.body);
-            failed |= body.ty.is_error();
-            // An arm with `_` among its patterns takes everything.
-            let cond = cond.filter(|_| !catch_all);
-            checked.push((cond, body));
-        }
-        let whole_bool = subject.ty.split_null().0 == &Type::Bool
-            && on_true
-            && on_false
-            && (on_null || !nullable);
-        if !failed && !catch_all && !whole_bool {
-            let message = "this `match` does not cover every value; add a `_ => ...` arm";
-            self.error(subject_span, message);
-            failed = true;
-        }
-        if failed {
-            return Expr::error(span);
-        }
-
-        let mut ty = checked[0].1.ty.clone();
-        for (_, body) in &checked[1..] {
-            let Some(unified) = unify(&ty, &body.ty) else {
-                let message = format!(
-                    "the arms of a `match` must have one type, found {ty} and {}",
-                    body.ty
-                );
-                return self.error(body.span, message);
-            };
-            ty = unified;
-        }
-        // The last arm is what is left when no other arm matches.
-        let (_, last) = checked
-            .pop()
-            .expect("a match that covers every value has an arm");
-        let mut value = self.converted(last, &ty);
-        for (cond, body) in checked.into_iter().rev() {
-            let cond = cond.expect("only the last arm takes everything");
-            let body = self.converted(body, &ty);
-            let kind = ExprKind::If(Box::new(cond), Box::new(body), Some(Box::new(value)));
-            value = Expr::new(kind, ty.clone(), span);
-        }
-        value.holding(held)
-    }
-
     fn name(&mut self, span: Span, name: Symbol) -> Expr {
         self.note_reach(span, Place::Expr);
+        self.note_name(span, name);
         if let Some(column) = self.column(name) {
             let variable = self.resolve(name, None);
+            // The name that a pattern gives to a column can be its own.
+            if let Some((ExprKind::Column(read), ty)) = &variable
+                && *read == column.name
+            {
+                return Expr::new(ExprKind::Column(column.name), ty.clone(), span);
+            }
             // A table or a function can only be meant where the name stands for one.
             let value = |ty: &Type| {
                 !matches!(
@@ -1916,9 +2125,16 @@ impl<'a> Cx<'a> {
             let ty = Type::from_col(column.ty);
             return Expr::new(ExprKind::Column(column.name), ty, span);
         }
-        match self.resolve(name, Some(span)) {
-            Some((kind, ty)) => Expr::new(kind, ty, span),
-            None => self.undefined_name(span, name),
+        if let Some((kind, ty)) = self.resolve(name, Some(span)) {
+            return Expr::new(kind, ty, span);
+        }
+        match self.top_named(name) {
+            Some(Top::Module(names)) => {
+                let message = self.module_as_value(name, &names.clone());
+                self.error(span, message)
+            }
+            Some(Top::Generic(_)) => self.generic_as_value(span, &self.text(name)),
+            _ => self.undefined_name(span, name),
         }
     }
 
@@ -2003,7 +2219,7 @@ impl<'a> Cx<'a> {
                 op.symbol(),
                 left.ty,
                 right.ty,
-                cx.literal_hint(&left, &right)
+                cx.literal_hint(op, &left, &right)
             );
             cx.error(span, message)
         };
@@ -2208,16 +2424,10 @@ impl<'a> Cx<'a> {
         Expr::new(kind, ty, span)
     }
 
-    fn if_expr(
-        &mut self,
-        span: Span,
-        cond: ExprId,
-        then_branch: ExprId,
-        else_branch: Option<ExprId>,
-        hint: Option<FnHint>,
-    ) -> Expr {
+    /// Checks a condition, which has to be true or false.
+    pub(crate) fn condition(&mut self, cond: ExprId) -> Expr {
         let cond = self.expr(cond);
-        let cond = match &cond.ty {
+        match &cond.ty {
             Type::Bool | Type::Error => cond,
             ty if base(ty).is_some_and(|(base, _)| matches!(base, Base::Bool | Base::Null)) => {
                 // `??` binds tighter than the operators that make a condition.
@@ -2237,7 +2447,18 @@ impl<'a> Cx<'a> {
                 let message = format!("a condition must be a bool, found {ty}");
                 self.error(cond.span, message)
             }
-        };
+        }
+    }
+
+    fn if_expr(
+        &mut self,
+        span: Span,
+        cond: ExprId,
+        then_branch: ExprId,
+        else_branch: Option<ExprId>,
+        hint: Option<FnHint>,
+    ) -> Expr {
+        let cond = self.condition(cond);
         let then = self.expr_hinted(then_branch, hint.clone());
         let Some(else_branch) = else_branch else {
             if let Some(lost) = lost(&then) {
@@ -2280,22 +2501,30 @@ impl<'a> Cx<'a> {
                 }
                 StmtKind::Let { name, ty, value } => {
                     let value = self.let_value(ty.as_ref(), *value);
-                    let local = self.declare_local(name.name, value.ty.clone());
+                    let local = self.declare_local(*name, value.ty.clone());
                     checked.push(Stmt::Let(local, value));
                 }
                 StmtKind::Fn {
                     name,
+                    type_params,
                     params,
                     ret,
                     body,
                 } => {
-                    let id = self.declare_function(*name, params, ret.as_ref());
-                    let names: Vec<Symbol> = params.iter().map(|param| param.name.name).collect();
-                    let captures = self.function_body(id, &names, *body, Some(name.name));
+                    if let Some(first) = type_params.first() {
+                        let message = "only a function at the top of a file can have names for \
+                                       types";
+                        self.error(first.span, message);
+                    }
+                    let names: Vec<Ident> = params.iter().map(|param| param.name).collect();
+                    let (id, captures) = self.with_unknown(type_params, |cx| {
+                        let id = cx.declare_function(*name, params, ret.as_ref());
+                        (id, cx.function_body(id, &names, *body, Some(*name)))
+                    });
                     // Outside its body the function is an ordinary variable holding a closure.
                     let ty = self.signature_type(id, None);
                     let closure = Expr::new(ExprKind::Closure(id, captures), ty.clone(), stmt.span);
-                    let local = self.declare_local(name.name, ty);
+                    let local = self.declare_local(*name, ty);
                     checked.push(Stmt::Let(local, closure));
                 }
                 StmtKind::Type { name, .. } => {
@@ -2339,6 +2568,17 @@ impl<'a> Cx<'a> {
         let args: Vec<ArgSrc> = piped.into_iter().chain(written).collect();
         let callee_span = ast.span(*callee);
 
+        if let Some((function, name)) = self.generic_at(*callee) {
+            self.note_generic(*callee, Place::Callee);
+            let call = Call {
+                span,
+                own: ast.span(id),
+                name: &name,
+                args: &args,
+                type_args,
+            };
+            return self.generic_call(function, callee_span, &call);
+        }
         let (callee_kind, callee_ty, name) = match ast.expr(*callee) {
             ast::Expr::Name(name) => {
                 self.note_reach(callee_span, Place::Callee);
@@ -2357,33 +2597,40 @@ impl<'a> Cx<'a> {
                     type_args,
                 };
                 match resolved {
-                    Some((kind, ty @ (Type::Fn(_) | Type::Error))) => (kind, ty, text),
+                    Some((kind, ty @ (Type::Fn(_) | Type::Error))) => {
+                        self.note_name(callee_span, *name);
+                        (kind, ty, text)
+                    }
                     other => {
                         let builtin = self.builtin_call(&call);
                         self.look_into(&call);
                         if let Some(result) = builtin {
+                            self.note_new_columns(&call, &result.ty);
                             return result;
                         }
-                        let message = match other {
-                            Some((_, ty)) => {
+                        let message = match (other, self.module_named(*name)) {
+                            (Some((_, ty)), _) => {
                                 format!("`{text}` is not a function; it has type {ty}")
                             }
-                            None => self.undefined_function(&text),
+                            (None, Some(names)) => self.module_as_value(*name, &names),
+                            (None, None) => self.undefined_function(*name),
                         };
                         return self.error(callee_span, message);
                     }
                 }
             }
             _ => {
+                let name = self.called_member(*callee);
                 let callee = self.expr(*callee);
-                (callee.kind, callee.ty, "this function".into())
+                let name = name.unwrap_or("this function".into());
+                (callee.kind, callee.ty, name)
             }
         };
         let function = match callee_ty {
             Type::Fn(function) => function,
             Type::Error => {
                 // Still check the arguments, so that their own errors are reported.
-                args.iter().for_each(|arg| drop(self.expr(arg.value)));
+                args.iter().for_each(|arg| self.by_itself(arg.value));
                 return Expr::error(span);
             }
             other => {
@@ -2405,75 +2652,107 @@ impl<'a> Cx<'a> {
             args: &args,
             type_args,
         };
-        self.call_function(callee, &function, &call)
+        self.call_function(callee, &function, &call, Vec::new())
     }
 
-    /// Matches the arguments of a call to the parameters of a user function.
-    fn call_function(&mut self, callee: Callee, function: &FnType, call: &Call) -> Expr {
+    /// Which parameter each argument of a call is for, where `takes` are the names of the
+    /// parameters. An argument that is for none of them, or for one that has a value already,
+    /// is reported.
+    pub(crate) fn targets(
+        &mut self,
+        takes: &[(Symbol, Arc<str>)],
+        call: &Call,
+    ) -> Vec<Option<usize>> {
+        let mut filled = vec![false; takes.len()];
+        let mut positional = 0;
+        let mut named = false;
+        let mut targets = Vec::with_capacity(call.args.len());
+        for arg in call.args {
+            let (target, span) = match arg.name {
+                Some(name) => {
+                    named = true;
+                    let target = takes.iter().position(|(own, _)| *own == name.name);
+                    if target.is_none() {
+                        let text = self.text(name.name);
+                        let names: Vec<&str> = takes.iter().map(|(_, text)| &**text).collect();
+                        let instead = instead(&text, "it takes", names.into_iter());
+                        let message =
+                            format!("`{}` has no parameter named `{text}`{instead}", call.name);
+                        self.error(name.span, message);
+                    }
+                    (target, name.span)
+                }
+                None => {
+                    let span = self.ast.span(arg.value);
+                    if named {
+                        let message = "positional arguments must come before named arguments";
+                        self.error(span, message);
+                    }
+                    positional += 1;
+                    if positional > takes.len() {
+                        let message =
+                            format!("too many arguments: `{}` takes {}", call.name, takes.len());
+                        self.error(span, message);
+                    }
+                    (
+                        Some(positional - 1).filter(|at| !named && *at < takes.len()),
+                        span,
+                    )
+                }
+            };
+            let twice = target.filter(|target| std::mem::replace(&mut filled[*target], true));
+            if let Some(target) = twice {
+                let label = parameter_label(target, &takes[target].1);
+                let message = format!("argument {label} is given more than once");
+                self.error(span, message);
+            }
+            targets.push(target.filter(|_| twice.is_none()));
+        }
+        targets
+    }
+
+    /// Reports that a call leaves out the argument that `label` stands for.
+    pub(crate) fn missing_argument(&mut self, label: &str, call: &Call) -> Expr {
+        let message = format!("missing argument {label} in call to `{}`", call.name);
+        self.error(call.span, message)
+    }
+
+    /// Matches the arguments of a call to the parameters of a user function. The arguments in
+    /// `checked` have been checked already.
+    pub(crate) fn call_function(
+        &mut self,
+        callee: Callee,
+        function: &FnType,
+        call: &Call,
+        mut checked: Vec<Option<Expr>>,
+    ) -> Expr {
         let name = call.name;
-        let mut failed = false;
+        let params = &function.params;
+        let takes = params.iter().map(|param| (param.name, param.text.clone()));
+        let takes: Vec<_> = takes.collect();
+        let targets = self.targets(&takes, call);
+        let mut failed = targets.iter().any(Option::is_none);
         if let Some(first) = call.type_args.first() {
             self.error(first.span, format!("`{name}` does not take type arguments"));
             failed = true;
         }
-        let params = &function.params;
-        let mut filled = vec![false; params.len()];
+        let label = |index: usize| parameter_label(index, &params[index].text);
         let mut args = Vec::new();
-        let mut positional = 0;
-        // What a parameter is called in a message; those of a function type have no names.
-        let label = |index: usize| match params[index].text.is_empty() {
-            true => format!("argument {}", index + 1),
-            false => format!("`{}`", params[index].text),
-        };
-        let mut named = false;
-        for arg in call.args {
-            if arg.name.is_none() && named {
-                let span = self.ast.span(arg.value);
-                self.error(
-                    span,
-                    "positional arguments must come before named arguments",
-                );
-                failed = true;
-            }
-            named |= arg.name.is_some();
+        for (place, arg) in call.args.iter().enumerate() {
             // Which parameter the argument is for comes first: it tells a lambda the types
             // of its own parameters.
-            let target = match arg.name {
-                Some(arg_name) => params.iter().position(|p| p.name == arg_name.name),
-                None => {
-                    positional += 1;
-                    Some(positional - 1)
-                }
-            };
-            let value = match target.and_then(|index| params.get(index)) {
-                Some(param) => self.expr_expecting(arg.value, &param.ty),
-                None => self.expr(arg.value),
-            };
-            let (index, span) = match (arg.name, target) {
-                (Some(arg_name), Some(index)) => (index, arg_name.span),
-                (Some(arg_name), None) => {
-                    let text = self.text(arg_name.name);
-                    let names: Vec<&str> = params.iter().map(|param| &*param.text).collect();
-                    let instead = instead(&text, "it takes", names.into_iter());
-                    let message = format!("`{name}` has no parameter named `{text}`{instead}");
-                    self.error(arg_name.span, message);
-                    failed = true;
-                    continue;
-                }
-                (None, target) => (target.expect("counted above"), value.span),
-            };
-            let Some(param) = params.get(index) else {
-                let message = format!("too many arguments: `{name}` takes {}", params.len());
-                self.error(span, message);
-                failed = true;
+            let Some(index) = targets[place] else {
+                self.by_itself(arg.value);
                 continue;
             };
-            if std::mem::replace(&mut filled[index], true) {
-                let message = format!("argument {} is given more than once", label(index));
-                self.error(span, message);
-                failed = true;
-                continue;
+            if let (Some(name), Callee::Function(id)) = (arg.name, &callee) {
+                self.note_parameter(name, *id, index);
             }
+            let param = &params[index];
+            let value = match checked.get_mut(place).and_then(Option::take) {
+                Some(value) => value,
+                None => self.expr_expecting(arg.value, &param.ty),
+            };
             match coerce(value, &param.ty) {
                 Ok(value) => args.push(Arg {
                     value,
@@ -2504,7 +2783,7 @@ impl<'a> Cx<'a> {
             Callee::Function(id) => self.checker.functions[*id as usize].defaults.clone(),
             Callee::Value(_) => Vec::new(),
         };
-        for (index, _) in filled.iter().enumerate().filter(|(_, filled)| !**filled) {
+        for index in (0..params.len()).filter(|index| !targets.contains(&Some(*index))) {
             match defaults.get(index).cloned().flatten() {
                 Some(mut value) => {
                     value.span = call.span;
@@ -2514,10 +2793,7 @@ impl<'a> Cx<'a> {
                     });
                 }
                 None if failed => {}
-                None => {
-                    let message = format!("missing argument {} in call to `{name}`", label(index));
-                    return self.error(call.span, message);
-                }
+                None => return self.missing_argument(&label(index), call),
             }
         }
         if failed {
@@ -2531,7 +2807,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The column that `name` refers to inside the table operation being checked, if any.
-    fn column(&self, name: Symbol) -> Option<Field> {
+    pub(crate) fn column(&self, name: Symbol) -> Option<Field> {
         let scope = self.columns.last()?;
         let mut field = scope.schema.field(self.interner.resolve(name)).cloned()?;
         if let Mode::Agg { totals: true, .. } = scope.mode {

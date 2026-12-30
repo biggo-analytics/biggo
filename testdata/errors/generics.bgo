@@ -1,0 +1,15 @@
+// Mistakes with names for types that the parser reports.
+fn a<>(x: int) { x }
+fn b[T](x: T) -> T { x }
+fn c<T: int>(x: T) -> T { x }
+fn d<list<T>>(x: T) -> T { x }
+fn e<T(x: T) -> T { x }
+fn f<T, >(x: T) -> T { x }
+fn g<"T">(x: T) -> T { x }
+fn <T>h(x: T) -> T { x }
+type Pair<T> = { a: T, b: T }
+let i = fn<T>(x: T) { x }
+fn j<T>{ 1 }
+let k = first<int>[1]
+template<T> fn l(x: T) { x }
+print(first_of<>([1]))

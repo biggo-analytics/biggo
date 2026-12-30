@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use biggo_plan::{Schema, nearest, scalar};
-use biggo_syntax::ast::Date;
+use biggo_syntax::ast::{BinaryOp, Date};
 use biggo_syntax::{Name, Quoted, Span, Symbol, foreign};
 
 use crate::check::{Cx, Top};
@@ -110,7 +110,7 @@ impl Cx<'_> {
 
     /// What to add to the message that an operator does not take these two types: how to
     /// write what a string stands for.
-    pub(crate) fn literal_hint(&self, left: &Expr, right: &Expr) -> String {
+    pub(crate) fn literal_hint(&self, op: BinaryOp, left: &Expr, right: &Expr) -> String {
         for (text, other) in [(left, right), (right, left)] {
             if *text.ty.split_null().0 != Type::Str {
                 continue;
@@ -122,15 +122,28 @@ impl Cx<'_> {
                 ExprKind::Str(text) => Some(text),
                 _ => None,
             };
+            // `"total: " + total`
+            let added = op == BinaryOp::Add;
+            const PUT: &str = "`f\"{a} {b}\"` puts values of any type into one string";
+            let day = |text: &str| {
+                let day = Date::parse(text).map(|date| format!("@{date}"));
+                day.or_else(|| {
+                    let moment = scalar::parse_datetime(text)?;
+                    Some(format!("@{}", scalar::format_datetime(moment)))
+                })
+            };
             let hint = match (other.ty.split_null().0, written) {
-                (Type::Date | Type::DateTime, Some(text)) => {
-                    let day = Date::parse(text).map(|date| format!("@{date}"));
-                    let moment = || {
-                        let moment = scalar::parse_datetime(text)?;
-                        Some(format!("@{}", scalar::format_datetime(moment)))
-                    };
-                    let literal = day.or_else(moment).unwrap_or("@2026-01-31".into());
+                (Type::Date | Type::DateTime | Type::Duration, Some(text))
+                    if day(text).is_some() =>
+                {
+                    let literal = day(text).unwrap_or_default();
                     format!("; a date is written without quotes, as in `{literal}`")
+                }
+                (Type::Date | Type::DateTime, Some(_)) if !added => {
+                    "; a date is written without quotes, as in `@2026-01-31`".to_string()
+                }
+                (Type::Date | Type::DateTime | Type::Duration | Type::Bool, _) if added => {
+                    format!("; {PUT}")
                 }
                 (Type::Date | Type::DateTime, None) => {
                     "; `to_date(s)` makes a date of a string".to_string()
@@ -139,6 +152,9 @@ impl Cx<'_> {
                     if text.trim().parse::<f64>().is_ok() =>
                 {
                     format!("; a number is written without quotes: `{}`", text.trim())
+                }
+                (Type::Int | Type::Float | Type::Decimal, _) if added => {
+                    format!("; {PUT}, and `to_int(s)` and `to_float(s)` make a number of a string")
                 }
                 (Type::Int | Type::Float | Type::Decimal, _) => {
                     "; `to_int(s)` and `to_float(s)` make a number of a string, and \
@@ -217,11 +233,11 @@ impl Cx<'_> {
         }
         for frame in self.frames.iter().rev() {
             let locals = frame.scopes.iter().rev().flat_map(|scope| scope.iter());
-            names.extend(locals.map(|(name, ..)| self.text(*name)));
-            names.extend(frame.this.map(|(name, _)| self.text(name)));
+            names.extend(locals.map(|local| self.text(local.name)));
+            names.extend(frame.this.map(|(this, _)| self.text(this.name)));
         }
-        let top = self.checker.scope.iter().rev();
-        names.extend(top.map(|(name, _)| self.text(*name)));
+        let top = self.checker.scope.values.iter().rev();
+        names.extend(top.map(|entry| self.text(entry.name)));
         names
     }
 
@@ -234,16 +250,17 @@ impl Cx<'_> {
         }
         for frame in self.frames.iter().rev() {
             let locals = frame.scopes.iter().flatten();
-            let functions = locals.filter(|(_, _, ty)| matches!(ty, Type::Fn(_)));
-            names.extend(functions.map(|(name, ..)| self.text(*name)));
-            names.extend(frame.this.map(|(name, _)| self.text(name)));
+            let functions = locals.filter(|local| matches!(local.ty, Type::Fn(_)));
+            names.extend(functions.map(|local| self.text(local.name)));
+            names.extend(frame.this.map(|(this, _)| self.text(this.name)));
         }
-        let top = self.checker.scope.iter().rev();
-        let functions = top.filter(|(_, top)| match top {
-            Top::Function(_) => true,
+        let top = self.checker.scope.values.iter().rev();
+        let functions = top.filter(|entry| match &entry.is {
+            Top::Function(_) | Top::Generic(_) => true,
             Top::Global(_, ty) => matches!(ty, Type::Fn(_)),
+            Top::Module(_) => false,
         });
-        names.extend(functions.map(|(name, _)| self.text(*name)));
+        names.extend(functions.map(|entry| self.text(entry.name)));
         names.extend(builtin_names().into_iter().map(Arc::from));
         names
     }
@@ -282,7 +299,9 @@ impl Cx<'_> {
                 }
             }
         };
-        if let Some(advice) = foreign::name(&text) {
+        if let Some(member) = self.in_modules(name, false) {
+            message = format!("undefined name `{text}`; did you mean `{member}`?");
+        } else if let Some(advice) = foreign::name(&text) {
             message = format!("undefined name `{text}`; {advice}");
         } else if schema.is_some() && is_builtin_name(&text) {
             let inside = if BARE.contains(&&*text) { "" } else { "..." };
@@ -317,7 +336,12 @@ impl Cx<'_> {
     }
 
     /// What to say of a function that there is not.
-    pub(crate) fn undefined_function(&self, name: &str) -> String {
+    pub(crate) fn undefined_function(&self, name: Symbol) -> String {
+        let member = self.in_modules(name, true);
+        let name = &*self.text(name);
+        if let Some(member) = member {
+            return format!("undefined function `{name}`; did you mean `{member}`?");
+        }
         if let Some(advice) = foreign::function(name) {
             return format!("undefined function `{name}`; {advice}");
         }

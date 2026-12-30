@@ -22,7 +22,8 @@ let q = sales |> select(*)
 let r = sales |> sort(qty desc)
 let s = sales |> rename("New name" = qty)
 let t = f(x: 1)
-let u = f"total: {qty}"
+let u = F"total: {qty}" + rf"{qty}" + b"total"
+let uu = "total: " "x"
 let v = 1; let w = 2;
 x = 5
 x += 1

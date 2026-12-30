@@ -38,12 +38,12 @@ in which that will be built.
 
 ## Where things stand
 
-Most of what was planned for 0.2 and 0.3 is done, and the first parts of 0.4 and 0.5: in the
-catalog below, a line that starts with `[x]` is done, and a row of a table is still to do.
+Most of what was planned for 0.2, 0.3 and 0.4 is done, and the first parts of 0.5: in the catalog
+below, a line that starts with `[x]` is done, and a row of a table is still to do.
 
 | Area | What exists on `main` |
 | --- | --- |
-| Language | Static typing throughout, functions, lambdas, `match`, lists, records, maps, `import`, functions of the program on columns, functions over any table that has the columns they name |
+| Language | Static typing throughout, functions, lambdas, `match`, lists, records, maps, `import`, functions of the program on columns, functions over any table that has the columns they name, functions for values of any type |
 | Types | `int` `float` `bool` `string` `date` `datetime` `duration` `decimal`, and a nullable form of each |
 | Library | About 260 built-in functions: math, safe conversion, dates and calendars, strings and regular expressions, aggregates, window functions, lists and maps |
 | Tables | `where` `select` `derive` `group` + `agg` `join` (7 kinds) `sort` `window` `pivot` `unpivot` `explode` `union` `intersect` `except` `distinct` `sample`, and statistics (`corr` `linreg` `describe` `histogram`) |
@@ -51,7 +51,7 @@ catalog below, a line that starts with `[x]` is done, and a row of a table is st
 | Output | `print`, Markdown and HTML, and a `write_` function for CSV, Excel, Parquet, JSON Lines, SQLite, PostgreSQL and MySQL; rows added to a file or a table; standard output |
 | Engine | Column-at-a-time execution on Apache Arrow, a rule-based optimizer, every stage in parallel, the same result and the same errors for any number of threads |
 | Tools | `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` (errors, hover, completion, formatting), and a VS Code extension |
-| Testing | About 300 automated tests. One runs the 150 example programs in the documentation and compares their output with what the documentation shows; 100 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, and read damaged files; two read and write a real PostgreSQL and a real MySQL server in CI |
+| Testing | About 370 automated tests. One runs the 160 example programs in the documentation and compares their output with what the documentation shows; 120 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, and read damaged files; two read and write a real PostgreSQL and a real MySQL server in CI |
 
 The main limitations today, which the rest of the plan comes from:
 
@@ -61,8 +61,6 @@ The main limitations today, which the rest of the plan comes from:
   reading JSON is 2 times slower than DuckDB. The queries of TPC-H, with their joins of large
   tables, take twice as long as in DuckDB (the numbers and the method are in
   [docs/09-performance.md](docs/09-performance.md)).
-- A function cannot pass through columns of a table that it does not name, there are no
-  generic functions, and the names of every imported file share one namespace.
 - A `where` in biggo is not made part of the SQL that a database runs, and SQL Server cannot
   be read.
 - The tests run on macOS, Linux and Windows on every change, but on Windows nothing more than
@@ -92,7 +90,7 @@ No new work may break any of these. When two of them conflict, the one listed fi
 | --- | --- | --- | --- |
 | 0.2 | **The standard library.** What an analyst expects a data tool to have built in | Catalog sections 1 to 7, plus CI and prebuilt binaries from section 11 | built |
 | 0.3 | **Data in and out.** Read data where it lives, and hand results on | Sections 8 and 9 | built |
-| 0.4 | **A language with more reuse.** Write logic once, use it on any table | Section 10 | begun |
+| 0.4 | **A language with more reuse.** Write logic once, use it on any table | Section 10 | built |
 | 0.5 | **A faster engine, and data larger than memory** | Section 12 | begun |
 | 1.0 | **Stable.** Programs keep working from one version to the next | Section 13 | not begun |
 
@@ -126,7 +124,7 @@ type rule, gives the same answer on a column as on a single value, handles null,
 | 11 | Output: more rows, Markdown, HTML | [9](#9-output-and-reports) | Results that go into a document or a message | done |
 | 12 | PostgreSQL and MySQL | [8](#8-getting-data-in-and-out) | Completes 0.3 | done |
 | 13 | User-defined functions on columns, tables with extra columns | [10](#10-language) | The largest limit of the language today | done |
-| 14 | The rest of the language | [10](#10-language) | Completes 0.4 | begun: defaults for parameters, records made from records, `fail` |
+| 14 | The rest of the language | [10](#10-language) | Completes 0.4 | done |
 | 15 | Engine speed and spilling to disk | [12](#12-engine) | Completes 0.5 | begun: everything ticked in the catalog. The new executor, the memory limit and spilling are not |
 | 16 | Stability | [13](#13-stability) | Completes 1.0 | not begun |
 
@@ -150,16 +148,13 @@ Exists: `+ - * / %`, comparisons, `in` and `not in`, `and` `or` `not`, `??`, `if
 `is_null`, `abs` `round` `trunc` `floor` `ceil` `sqrt` `sign` `div` `pow` `exp` `ln` `log10` `log2`
 `log`, `greatest` `least` `clamp` `between`, `recode` `cut`, `is_nan` `is_finite`, `pi` and the
 trigonometric functions, `to_int` `to_float` `to_decimal` `to_string` `to_date` `to_datetime` `to_bool` and the
-`try_` form of each, `parse_number`, `null_if`, raw strings.
-
-| Feature | Result | What it does | Priority |
-| --- | --- | --- | --- |
-| interpolated strings: `f"total: {x}"` | `string` | Values written into text without `+` and `to_string` | Should |
+`try_` form of each, `parse_number`, `null_if`, raw strings, strings with values in them.
 
 - [x] `in` and `not in`, `greatest` and `least`, `null_if`, the `try_` conversions and `to_bool`
 - [x] `pow`, `exp`, `ln`, `log10`, `log2`, `log`, `sign` (which keeps the type of its argument),
       `div`, `trunc`, `clamp`, `between`, `is_nan`, `is_finite`, `pi` and trigonometry
 - [x] `parse_number`, and raw strings such as `r"\d+"`
+- [x] Strings with values in them, `f"total: {x}"`, and strings of several lines, between `"""`
 - [x] `hash`, a stable number for a value
 - [x] `recode`, which replaces codes by labels with a map, and `cut`, the range that a number falls in
 
@@ -345,15 +340,11 @@ and HTML, and the `write_` functions of the file formats.
 
 ### 10. Language
 
-Exists: functions, lambdas, `if`, `match` on literals, lists, records, maps, `import`, named
-arguments, type inference for lambdas.
+Exists: functions, lambdas, `if`, `match`, lists, records, maps, `import`, named arguments, type
+inference for lambdas, functions for values of any type.
 
 | Feature | What it does | Priority |
 | --- | --- | --- |
-| user-defined generic functions | `fn first<T>(xs: list<T>) -> T?` | Should |
-| named imports | `import "lib/geo.bgo" as geo`, then `geo.area(...)`. Today the names of every file share one namespace | Should |
-| a fuller `match` | Ranges of values, guards, and taking a record's fields apart. Today a pattern can only be a literal or `_` | Should |
-| documentation comments | A comment above a function, shown when the editor hovers over a call | Should |
 | a `decimal` with a chosen number of decimal places | Today it is fixed at 6 | Later |
 | user-defined aggregates | An aggregate written in biggo | Later |
 | a `pivot` that finds its column values at run time | For the REPL, where the result is printed at once and not passed on. In a program the values still have to be listed, by principle 1 | Later |
@@ -363,6 +354,12 @@ arguments, type inference for lambdas.
       expression out
 - [x] A function that takes `table<{region: string, qty: int}>` accepts a table with more
       columns than those
+- [x] Functions for values of any type, `fn first_of<T>(xs: list<T>) -> T?`, and over any table,
+      whose other columns they keep: `fn with_share<T>(t: table<T>)`
+- [x] A `match` with ranges, comparisons, names, records and conditions, in which the checker finds
+      the value that no pattern takes
+- [x] `import "lib/geo.bgo" as geo`, then `geo.area(...)`: a file whose names stay apart
+- [x] The comment above a declaration, which an editor shows wherever the name is used
 - [x] Default values for parameters: `fn top(t: table<Sale>, n: int = 10)`
 - [x] `fail(message)` stops the program with a message of its own, where a value is wanted
 - [x] Values that nobody uses, columns written as strings and options that there are not are errors, and
@@ -400,7 +397,8 @@ VS Code extension with a grammar.
       for `check` and `fmt`
 - [x] Language server: autocomplete of the columns available at that point in a pipeline, the
       fields of a record, the names in scope, the built-in functions and the keywords, also on
-      a line that is still being typed; types on hover, in a file with errors too
+      a line that is still being typed; on hover the declaration of a name, the entry of a built-in
+      function or a type, in a file with errors too
 - [x] An error in a query points at the expression that failed, with the values of the row and the
       function that gives null instead
 - [x] [CHANGELOG.md](CHANGELOG.md): what is new in each version, and what older programs may need

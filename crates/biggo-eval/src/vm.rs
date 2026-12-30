@@ -225,14 +225,16 @@ impl<W: Write> Vm<W> {
     /// Compiles a checked module, whose functions and globals join the session, and returns
     /// what `execute` takes to run it. The globals have no values until it has run.
     pub(crate) fn load(&mut self, program: &Program, module: &Rc<Module>) -> Rc<Proto> {
-        let source = self.modules.len() as u32;
+        // The checker counts the modules as they pass, and each of them is loaded in turn.
+        assert_eq!(self.modules.len(), program.source as usize);
         self.modules.push(module.clone());
         self.protos.truncate(program.first_function as usize);
         for function in &program.functions {
-            self.protos.push(Rc::new(compile(function, module, source)));
+            let module = &self.modules[function.source as usize];
+            self.protos.push(Rc::new(compile(function, module)));
         }
         self.globals.resize(program.globals as usize, None);
-        Rc::new(compile(&program.main, module, source))
+        Rc::new(compile(&program.main, module))
     }
 
     fn fail<T>(&self, frame: &Frame, message: impl Into<String>) -> Result<T> {

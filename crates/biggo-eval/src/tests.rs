@@ -39,6 +39,10 @@ fn ok(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+fn err(message: &str) -> Result<String, String> {
+    Err(message.to_string())
+}
+
 #[test]
 fn integer_arithmetic() {
     assert_eq!(eval("1 + 2 * 3"), "7");
@@ -95,8 +99,8 @@ fn strings_concatenate() {
 fn operators_reject_mismatched_types() {
     assert_eq!(
         fails(r#"1 + "a""#),
-        "cannot apply `+` to int and string; `to_int(s)` and `to_float(s)` make a number of a \
-         string, and `to_string(x)` a string of a number"
+        "cannot apply `+` to int and string; `f\"{a} {b}\"` puts values of any type into one \
+         string, and `to_int(s)` and `to_float(s)` make a number of a string"
     );
     assert!(fails(r#"1 < "a""#).starts_with("cannot apply `<` to int and string; `to_int(s)`"));
     assert_eq!(fails("true < false"), "cannot apply `<` to bool and bool");
@@ -961,6 +965,135 @@ fn an_imported_file_is_loaded_once() {
     assert_eq!(repl.output(), "");
 }
 
+/// A file that is imported with a name has a scope of its own, and is loaded once all the same.
+#[test]
+fn an_imported_file_with_a_name_keeps_its_names() {
+    let mut repl = Repl::new();
+    provide(&mut repl, "base.bgo", "let n = 1\nprint(\"base\")");
+    let geo = "import \"base.bgo\"\nimport \"unit.bgo\" as unit\nlet size = n + unit.n\n\
+               type Size = { n: int }\nfn more(n: int) -> int { n + size }\nprint(\"geo\")";
+    provide(&mut repl, "geo.bgo", geo);
+    provide(&mut repl, "unit.bgo", "let n = 10\nprint(\"unit\")");
+
+    // The names of the files that it imports without a name are its own.
+    let main = "import \"geo.bgo\" as geo\nlet n = 5\n[n, geo.n, geo.size, geo.more(n)]";
+    assert_eq!(repl.run(main), ok("[5, 1, 11, 16]"));
+    assert_eq!(repl.output(), "base\nunit\ngeo\n");
+    // Those of the files that have a name there are not.
+    assert_eq!(
+        repl.run("geo.unit"),
+        err("`geo` has no `unit`; it has n, more, size")
+    );
+    assert_eq!(repl.run("unit.n"), err("undefined name `unit`"));
+    assert_eq!(
+        repl.run("size"),
+        err("undefined name `size`; did you mean `geo.size`?")
+    );
+
+    // Without a name, the files that are loaded already join the scope.
+    assert_eq!(repl.run("import \"geo.bgo\"\n[n, size]"), ok("[1, 11]"));
+    assert_eq!(repl.run("let s: Size = { n: 2 }\ns.n"), ok("2"));
+    assert_eq!(
+        repl.run("import \"base.bgo\" as again\nlet n = 7\n[n, again.n]"),
+        ok("[7, 1]")
+    );
+    assert_eq!(repl.run("import \"base.bgo\"\nn"), ok("7"));
+    // A name can be given to something else later.
+    assert_eq!(repl.run("let again = { n: 3 }\nagain.n"), ok("3"));
+    assert_eq!(repl.run("import \"unit.bgo\" as again\nagain.n"), ok("10"));
+    assert_eq!(repl.output(), "");
+}
+
+/// A file sees the names of the one that imports it only where it shares their scope.
+#[test]
+fn an_imported_file_with_a_name_sees_its_own_imports() {
+    let mut repl = Repl::new();
+    provide(&mut repl, "a.bgo", "let n = 1");
+    provide(&mut repl, "b.bgo", "let m = n + 1");
+    assert_eq!(
+        repl.run("import \"a.bgo\"\nimport \"b.bgo\" as b"),
+        err("undefined name `n`")
+    );
+    assert_eq!(repl.run("import \"a.bgo\"\nimport \"b.bgo\"\nm"), ok("2"));
+    // The failure left nothing behind.
+    provide(&mut repl, "c.bgo", "import \"a.bgo\" as one\nlet c = one.n");
+    assert_eq!(repl.run("import \"c.bgo\"\nc"), ok("1"));
+    assert_eq!(repl.run("one.n"), err("undefined name `one`"));
+
+    // A file whose statements failed has not been loaded, whatever it is called.
+    provide(&mut repl, "late.bgo", "let x = [1][5]\nlet y = 2");
+    let late = "import \"late.bgo\" as late\nlate.y";
+    assert!(repl.run(late).is_err());
+    provide(&mut repl, "late.bgo", "let y = 3");
+    assert_eq!(repl.run(late), ok("3"));
+}
+
+/// What a function for any type is for certain types stays in the session, unless the source
+/// that needs it fails.
+#[test]
+fn a_function_for_any_type_is_made_for_those_it_is_called_with() {
+    let mut repl = Repl::new();
+    let declared = "let n = 1\nfn plus<T>(x: T) { x + n }\nlet n = 100\nplus(1)";
+    // It sees what is declared above it, whatever the names mean later.
+    assert_eq!(repl.run(declared), ok("2"));
+    assert_eq!(repl.run("let n = 5\nplus(1) + plus(1.5)"), ok("4.5"));
+    assert_eq!(repl.run("plus(2d) + oops"), err("undefined name `oops`"));
+    assert!(repl.run("plus(2d) + [1][5]").is_err());
+    assert_eq!(repl.run("plus(2d)"), ok("3d"));
+    let text = "`plus` cannot be used with `T` = string: cannot apply `+` to string and int; \
+                `f\"{a} {b}\"` puts values of any type into one string, and `to_int(s)` and \
+                `to_float(s)` make a number of a string";
+    assert_eq!(repl.run("plus(\"a\")"), err(text));
+    assert_eq!(repl.run("plus(\"a\")"), err(text));
+    assert_eq!(
+        repl.run("fn plus<T>(x: T) { x + x }\nplus(\"a\")"),
+        ok("\"aa\"")
+    );
+    assert_eq!(repl.run("plus(1)"), ok("2"));
+
+    // One that is declared below waits for its declaration, with all that it needs.
+    let below = "let x = [one(1), one(2)]\nfn one<T>(x: T) -> T { two(x) }\nlet y = one(3)\n\
+                 fn two<T>(x: T) -> T { three(x) }\nfn three<T>(x: T) -> T { x }\n\
+                 [y, x[0]]";
+    assert_eq!(repl.run(below), ok("[3, 1]"));
+    assert_eq!(
+        repl.run("let x = four(\"a\")\nfn four<T>(x: T) -> T { -x }"),
+        err("`four` cannot be used with `T` = string: cannot negate string")
+    );
+    assert!(repl.run("four(1)").is_err());
+    // A global that has no value yet when it is called is found out when it runs.
+    let early = "let x = five(1)\nlet n = 1\nfn five<T>(x: T) -> T { x + n }";
+    assert_eq!(repl.run(early), err("`n` is used before it has a value"));
+}
+
+/// The files that declare functions for any type, and those that call them.
+#[test]
+fn a_function_for_any_type_belongs_to_its_file() {
+    let mut repl = Repl::new();
+    let lib = "let n = 10\ntype Pair = { a: int }\nfn add<T>(x: T) { x + n }\n\
+               fn pair<T>(x: T) -> { a: T, b: Pair } { { a: x, b: { a: 1 } } }";
+    provide(&mut repl, "lib.bgo", lib);
+    provide(
+        &mut repl,
+        "user.bgo",
+        "import \"lib.bgo\" as l\nlet a = l.add(1)",
+    );
+    let main = "import \"user.bgo\"\nimport \"lib.bgo\" as lib\nlet n = 0\n\
+                [a, lib.add(1), lib.add(2)]";
+    assert_eq!(repl.run(main), ok("[11, 11, 12]"));
+    assert_eq!(repl.run("lib.pair(1).b.a + map([1], lib.add)[0]"), ok("12"));
+    assert_eq!(
+        repl.run("add(1)"),
+        err("undefined function `add`; did you mean `lib.add`?")
+    );
+    // In a scope that files share, it sees the names of those before it.
+    provide(&mut repl, "shared.bgo", "fn shared<T>(x: T) { [x, x + n] }");
+    assert_eq!(
+        repl.run("import \"lib.bgo\"\nimport \"shared.bgo\"\nshared(1)"),
+        ok("[1, 11]")
+    );
+}
+
 #[test]
 fn import_errors() {
     assert_eq!(
@@ -1076,6 +1209,18 @@ fn scalar_functions_agree_with_the_engine() {
         "to_string(1.50d)",
         "to_string(1.5)",
         "to_string(1e21)",
+        "to_string(0.00001)",
+        "to_string(0.000099)",
+        "to_string(0.0001)",
+        "to_string(0.0000099)",
+        "to_string(1e15)",
+        "to_string(1e16)",
+        "to_string(-0.0)",
+        "to_string(0.0 / 0.0)",
+        "to_string(-1.0 / 0.0)",
+        "concat(1, \"a\", 2.5, true, @2026-01-02, n, s)",
+        "concat(n)",
+        "concat(@2026-01-02T03:04:05, hours(1.5), 1.50d)",
         "to_string(n)",
         "to_int(3.9)",
         "to_int(-3.9)",

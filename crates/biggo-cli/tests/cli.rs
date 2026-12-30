@@ -1,12 +1,19 @@
 use std::io::{Read, Write};
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 use biggo_syntax::shown_path;
 
 fn biggo(args: &[&str], stdin: &str) -> (String, String, Option<i32>) {
+    let repository = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
+    biggo_in(repository, args, stdin)
+}
+
+/// Runs the program in the folder `dir`.
+fn biggo_in(dir: &Path, args: &[&str], stdin: &str) -> (String, String, Option<i32>) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_biggo"))
         .args(args)
-        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .current_dir(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -54,7 +61,7 @@ fn run_reports_syntax_errors_without_running() {
     let (stdout, stderr, code) = biggo(&["run", "testdata/errors/syntax.bgo"], "");
     assert_eq!(stdout, "");
     assert!(
-        stderr.ends_with("12 errors in testdata/errors/syntax.bgo\n"),
+        stderr.ends_with("13 errors in testdata/errors/syntax.bgo\n"),
         "{stderr}"
     );
     assert_eq!(code, Some(1));
@@ -77,6 +84,45 @@ add_one(x)
     let (stdout, stderr, code) = biggo(&["repl"], session);
     assert_eq!(stdout, "42\n\"hi\"\nhi\n3\n[1, 2]\n");
     assert_eq!((stderr.as_str(), code), ("", Some(0)));
+}
+
+#[test]
+fn repl_reads_strings_of_several_lines() {
+    let session = "\
+let query = \"\"\"
+  select 1
+
+    from t
+  \"\"\"
+print(query)
+f\"\"\"
+{
+  1 +
+
+  2}
+\"\"\"
+\"abc
+print(f\"{1\")
+f\"{1 + 1}\"
+\"\"\"
+never closed
+";
+    let (stdout, stderr, code) = biggo(&["repl"], session);
+    assert_eq!(stdout, "select 1\n\n  from t\n\"3\"\n\"2\"\n");
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("error"))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "error: unterminated string literal",
+            "error: this `{` has no `}`; a value stands in braces, and a brace of the text is \
+             written twice, as in `{{`",
+            "error: this string is never closed; it ends with `\"\"\"`",
+        ]
+    );
+    assert_eq!(code, Some(0));
 }
 
 #[test]
@@ -166,15 +212,15 @@ fn snapshot(path: &str) -> String {
 struct Scratch(std::path::PathBuf);
 
 impl std::ops::Deref for Scratch {
-    type Target = std::path::Path;
+    type Target = Path;
 
-    fn deref(&self) -> &std::path::Path {
+    fn deref(&self) -> &Path {
         &self.0
     }
 }
 
-impl AsRef<std::path::Path> for Scratch {
-    fn as_ref(&self) -> &std::path::Path {
+impl AsRef<Path> for Scratch {
+    fn as_ref(&self) -> &Path {
         &self.0
     }
 }
@@ -702,24 +748,19 @@ fn imports_are_found_from_the_importing_file() {
 #[test]
 fn build_takes_imported_files_along() {
     let dir = scratch("build-imports");
-    let app = dir.join("imports");
-    let (stdout, stderr, code) = biggo(
-        &[
-            "build",
-            "testdata/run/imports.bgo",
-            "-o",
-            app.to_str().unwrap(),
-        ],
-        "",
-    );
-    assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", Some(0)));
-    // Where the executable runs there is no `lib/shapes.bgo` to read.
-    let output = Command::new(&app).current_dir(&dir).output().unwrap();
-    assert_eq!(
-        String::from_utf8(output.stdout).unwrap(),
-        snapshot("testdata/run/imports.out")
-    );
-    assert_eq!(output.status.code(), Some(0));
+    for name in ["imports", "imports_with_names"] {
+        let app = dir.join(name);
+        let program = format!("testdata/run/{name}.bgo");
+        let (stdout, stderr, code) = biggo(&["build", &program, "-o", app.to_str().unwrap()], "");
+        assert_eq!((stdout.as_str(), stderr.as_str(), code), ("", "", Some(0)));
+        // Where the executable runs there is no `lib/shapes.bgo` to read.
+        let output = Command::new(&app).current_dir(&dir).output().unwrap();
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            snapshot(&format!("testdata/run/{name}.out"))
+        );
+        assert_eq!(output.status.code(), Some(0));
+    }
 }
 
 #[test]
@@ -798,7 +839,7 @@ fn the_clock_can_be_set_for_a_run() {
 }
 
 /// Runs `biggo run` on a program with the engine held to a number of threads.
-fn run_with_threads(program: &std::path::Path, threads: &str) -> (String, String, Option<i32>) {
+fn run_with_threads(program: &Path, threads: &str) -> (String, String, Option<i32>) {
     let output = Command::new(env!("CARGO_BIN_EXE_biggo"))
         .args(["run", program.to_str().unwrap()])
         .env("RAYON_NUM_THREADS", threads)
@@ -1263,6 +1304,51 @@ fn help_has_an_entry_for_every_builtin_function() {
     }
 }
 
+/// `:help` tells how a name is declared too, with the comment above it.
+#[test]
+fn repl_describes_what_the_program_declares() {
+    let dir = scratch("repl_describes");
+    let shop = "// With tax,\n//\n// in all.\nfn total<T>(x: T,\n  qty: int = 1) {\n  x\n}\n\n\
+                // A sale.\ntype Sale = { qty: int }\nfn plain(n: int) { [n] }\n";
+    std::fs::write(dir.join("shop.bgo"), shop).unwrap();
+    let session = "\
+import \"shop.bgo\" as shop
+let rate = 0.07
+let xs = [rate]
+:help shop.total
+:help shop.Sale
+:help shop.plain
+:help rate
+:help xs
+:help shop
+:help shop.nope
+let count = 5
+:help count
+";
+    let (stdout, stderr, code) = biggo_in(&dir, &["repl"], session);
+    let shown = "\
+fn total<T>(x: T,
+  qty: int = 1)
+  With tax,
+
+  in all.
+  (shop.bgo:4)
+type Sale = { qty: int }
+  A sale.
+  (shop.bgo:10)
+fn plain(n: int) -> list<int>
+  (shop.bgo:11)
+rate: float = 0.07
+xs: list<float>
+import \"shop.bgo\" as shop
+count: int = 5
+";
+    assert!(stdout.starts_with(shown), "{stdout}");
+    assert!(stdout.contains("  count()\n"), "{stdout}");
+    let complaint = "there is no built-in function `shop.nope`\n";
+    assert_eq!((stderr.as_str(), code), (complaint, Some(0)));
+}
+
 #[test]
 fn repl_has_commands_of_its_own() {
     let session = "\
@@ -1270,6 +1356,9 @@ let t = from_rows([{ a: 1, b: \"x\" }])
 :type t |> where(a > 0) |> select(b)
 :type 1 + 2.5
 :type fn(n: int) { [n] }
+fn first_of<T>(xs: list<T>, n: int = 0) -> T? { xs[n] }
+:type first_of
+:type first_of([1.5])
 :help ends_with
 :type let y = 1
 :type
@@ -1288,6 +1377,8 @@ print(\"not reached\")
 table<{b: string}>
 float
 fn(n: int) -> list<int>
+fn(xs: list<T>, n: int) -> T?
+float?
 string:
   ends_with(s, part)
 ";

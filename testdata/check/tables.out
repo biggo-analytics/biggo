@@ -16,7 +16,7 @@ error: the table has no column `nope`; its columns are date, region, qty, price
 9 | sales |> select(region, nope)
   |                         ^^^^
 
-error: cannot apply `+` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+error: cannot apply `+` to string and int; `f"{a} {b}"` puts values of any type into one string, and `to_int(s)` and `to_float(s)` make a number of a string
   --> check/tables.bgo:10:21
    |
 10 | sales |> derive(x = region + 1)

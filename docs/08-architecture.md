@@ -39,14 +39,14 @@ bytecode ── VM ──► values (int, string, list, record, closure, ...)
 
 | Crate | Role | Approximate size |
 | --- | --- | --- |
-| `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 4,200 lines |
-| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 9,700 |
-| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 6,400 |
-| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 18,300 |
-| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 4,800 |
-| `biggo-fmt` | formatter | 850 |
-| `biggo-lsp` | language server | 700 |
-| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,800 |
+| `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 5,400 lines |
+| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 14,300 |
+| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 7,100 |
+| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 19,600 |
+| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 5,600 |
+| `biggo-fmt` | formatter | 1,000 |
+| `biggo-lsp` | language server | 900 |
+| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,900 |
 
 Dependencies go one way: `syntax` ← `plan` ← `types` ← `eval` → `exec`.
 `biggo-types` knows nothing about the engine (only the shape of a plan), and `biggo-exec` knows
@@ -67,15 +67,14 @@ The **parser** (`parser.rs`) is recursive descent for statements and a Pratt par
 
 - **The AST lives in an arena**: every expression is in a single `Vec`, and expressions refer to
   each other by `ExprId` (a 32-bit number). Later passes can therefore attach data to an expression
-  with a table indexed by id. The type checker uses this to store the type of every expression, so
-  that the language server can answer hover requests.
+  with a table indexed by id. The type checker uses this to store the type of every expression.
 - **Names are interned**: each name is a `Symbol` (a number), so names are compared by comparing
   numbers.
 - **Error recovery**: on a syntax error, the parser skips to the start of the next statement and
   continues, so it reports several errors in one pass.
-- **Limits**: 256 levels of nesting, and 10,000 links in one chain, such as the terms of a sum or the
-  arms of a `match`, so that strange input cannot overflow the stack. The passes after the parser
-  recurse along such a chain, which is why the threads that they run on have large stacks.
+- **Limits**: 256 levels of nesting, and 10,000 links in one chain, such as the terms of a sum or
+  the patterns of a `match`, so that strange input cannot overflow the stack. The passes after the
+  parser recurse along such a chain, which is why the threads that they run on have large stacks.
 - **What other languages write**, such as `&&`, `<>`, `'text'`, `SELECT` or a block after `:`, is
   recognized in the lexer, in `advice` in the parser and by its name in `foreign.rs`, and the message
   says how biggo writes it.
@@ -104,6 +103,18 @@ The main mechanisms (`check.rs`):
 - `coerce(expr, type)` inserts a conversion node when the conversion loses no information.
 - A lambda gets the types of its parameters from the context (`FnHint`) passed down from the place
   where it is written.
+- A `match` becomes a chain of `if`s (`matches.rs`). `cover.rs` works out which values the arms
+  leave: the values of a type are whole numbers there, in the order of `<`, and a set of them is a
+  list of ranges. So an arm that is missing is an error, with a value that it would take, a pattern
+  that nothing is left for is another, and a name below the arm of null is known not to be null.
+- A function with names for types, `fn first_of<T>(xs: list<T>)`, is checked for each set of types
+  that it is called with (`generics.rs`), and is an ordinary function for each of them, an
+  *instance*: the VM, the inlining into queries and the optimizer never see a `T`. The checker keeps
+  the syntax tree of every text (`Input`) and the names that the function sees, so that the file of
+  a function need not be the one that calls it: `Function::source` in the HIR says to which text the
+  places in it belong. The declaration itself is checked too, with a type for `T` that nothing is
+  known of. That finds the mistakes that have nothing to do with `T`, also in a function that
+  nothing calls.
 - A statement that only gives a value is an error (`unused.rs`), because nothing would use the value.
 - For a name that means nothing where it stands, `names.rs` looks for the one that was probably meant:
   among the columns, the variables, the built-in functions, and what other languages call them.
@@ -138,7 +149,8 @@ into things that already exist:
 
 | What you write | What the checker builds |
 | --- | --- |
-| `match x { a => p, _ => q }` | `if x == a { p } else { q }` (the value of `x` is kept in a temporary variable) |
+| `match x { a => p, 1 to 5 => q, n if n > 9 => r, _ => s }` | `if x == a { p } else if x >= 1 and x <= 5 { q } else if x > 9 { r } else { s }`. The value of `x` is kept in a temporary variable, and so is each field of a record that is written out. A name of a pattern stands for the expression that reads its value |
+| `f"{a}: {b}"` | `concat(a, ": ", b)`, for which none of the values can be null (`texts.rs`) |
 | `distinct()` | `group` by every column, then an `agg` with no aggregates |
 | `pivot(c, [v1, v2], sum(x))` | `agg(v1 = sum(if c == v1 { x } else { null }), v2 = ...)`. Below it, unless the call has `others`, is a filter that calls `listed`, a function of the engine that no program can call: it stops at a value that is not in the list |
 | `linreg(t, y, x)` | `agg(slope(y, x), intercept(y, x), corr(y, x))` + `project` + taking the single row |
@@ -180,7 +192,10 @@ at fixed positions counted from the base of the frame.
 `Session` (`lib.rs`) ties everything together for one piece of source: parse → parse and type check
 the files pulled in by `import` (each file once, with circular imports detected) → type check →
 compile → run, the imported files first. Nothing runs, in an imported file either, unless every file
-passes.
+passes. Files share the scope of the one that imports them, unless `as` gives them a name: then the
+checker opens an empty scope for the file (`Checker::enter`), and what is in it at the end is the
+`Namespace` behind that name (`modules.rs`).
+
 One session can take several pieces of source in a row, and each piece sees the definitions of the
 earlier ones: the REPL is a session fed one line at a time, and `biggo test` is a session that runs
 the test file and is then fed each `test_x()` in turn.
@@ -340,13 +355,15 @@ branches are evaluated and then one is selected, which is faster.
   line. Comments are put back using their position in the source.
 - The **language server** (`biggo-lsp`) keeps the text of the open files, re-analyzes the whole file
   on every change (the checker is fast enough: several hundred thousand lines per second, and a
-  version that a newer one has overtaken is skipped), and answers hover requests from the table of
-  types per expression, which `Checker::types_in` also makes for a file with errors. For a completion
-  the text usually does not parse, so the server analyzes a copy of it: a name stands at the cursor,
-  and the brackets and statements that are open there are closed. The checker runs on that copy
-  (`Checker::names_at`) and, when it comes to the name at the cursor, notes what it would resolve
-  a name against there: the columns of the table operation it is checking, the variables of the
-  enclosing blocks and functions, or the fields of the record before a `.`.
+  version that a newer one has overtaken is skipped). It answers a hover request from an `Index` of
+  the file (`uses.rs`), which `Checker::index` makes when the first one comes, also for a file with
+  errors: the type of every expression, and for every name where it is declared, in this file or in
+  another. What the reference says about the built-in functions comes from `biggo-cli`.
+- For a **completion** the text usually does not parse, so the server analyzes a copy of it: a name
+  stands at the cursor, and the brackets and statements that are open there are closed. The checker
+  runs on that copy (`Checker::names_at`) and, when it comes to the name at the cursor, notes what
+  it would resolve a name against there: the columns of the table operation it is checking, the
+  variables of the enclosing blocks and functions, or the fields of the record before a `.`.
 - **`biggo build`** copies its own executable, then writes the program's source into a 256 KiB block
   reserved in the binary (found by a marker). An executable that finds a program in this block runs
   it instead of reading the command line.

@@ -959,10 +959,13 @@ write_sql(sales |> group(product) |> agg(units = sum(qty)), "out/shop.db", "prod
 
 // the query is full SQLite SQL; the result's column names must match the declared ones
 type Row = { region: string, day: date, revenue: float }
-read_sql<Row>(
-  "out/shop.db",
-  "select region, date as day, qty * price as revenue from sales where price is not null order by revenue desc limit 3",
-)
+read_sql<Row>("out/shop.db", """
+  select region, date as day, qty * price as revenue
+    from sales
+   where price is not null
+   order by revenue desc
+   limit 3
+  """)
   |> print()
 
 // the query result can be used in a pipeline like any other table
@@ -1001,6 +1004,9 @@ read_sql<{ product: string, units: int }>("out/shop.db", "select * from product_
 - A `where` that follows `read_sql` runs in biggo and is not pushed into the SQL: if the table is
   large, filter in the query. `take(n)` right after `read_sql` stops the reading after `n` rows.
 - Reading from SQLite runs on a single thread.
+- Do not put a value that comes from outside of the program into the text of a query, as in
+  `f"select * from users where name = '{name}'"`. With a quote in the name, the query is another one.
+  Compare it in biggo: `read_sql<User>(db, "select * from users") |> where(name == wanted)`.
 
 ## PostgreSQL
 

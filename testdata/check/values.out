@@ -100,7 +100,7 @@ error: a list cannot hold values of type fn(x: int) -> int
 21 | let fns = [fn(x: int) { x }]
    |           ^^^^^^^^^^^^^^^^^^
 
-error: this `match` does not cover every value; add a `_ => ...` arm
+error: this `match` does not cover every value, such as `2`; add a `_ => ...` arm
   --> check/values.bgo:23:7
    |
 23 | match 1 { 1 => "a" }
@@ -136,7 +136,7 @@ error: cannot match on a value of type list<int>
 28 | match [1] { _ => 1 }
    |       ^^^
 
-error: this `match` does not cover every value; add a `_ => ...` arm
+error: this `match` does not cover every value, such as `false`; add a `_ => ...` arm
   --> check/values.bgo:29:7
    |
 29 | match true { true => 1 }
@@ -244,7 +244,7 @@ error: expected list<{a: int}>, found list<{a: string}>
 49 | from_rows<{ a: int }>([{ a: "x" }])
    |                       ^^^^^^^^^^^^
 
-error: cannot apply `+` to decimal and string; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+error: cannot apply `+` to decimal and string; `f"{a} {b}"` puts values of any type into one string, and `to_int(s)` and `to_float(s)` make a number of a string
   --> check/values.bgo:51:1
    |
 51 | 1.5d + "a"

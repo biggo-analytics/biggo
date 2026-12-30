@@ -1,0 +1,41 @@
+// Strings with values in them, and strings of several lines.
+
+let n = 3
+let price = 0.00005
+print(f"{n} of {n + 4}: {price}, {1e16}, {1.50d}, {n > 2}", f"{@2026-01-31} {hours(1.5)}")
+print(f"{{{n}}} \u{e3f}{{}}", f"", f"plain", f"{"a" + f"{n}"}{n}")
+let who: string? = null
+let sizes = { "tea": 4 }
+print(f"{who ?? "-"}|{to_string(null_if(n, 3)) ?? "none"}|{sizes["tea"] ?? 0}")
+print(f"{if n > 2 { "many" } else { "few" }}, {map([1, 2], fn(x) { x * n }) |> sum()}")
+print("total: " + f"{n}", len([f"{n}", "b"]), f"{n}" == "3", 0.0001, [price])
+
+let sales = from_rows([
+  { region: "north", qty: 5, note: "a" },
+  { region: "south", qty: 7, note: null },
+])
+fn tag(name: string, body: string) -> string { f"<{name}>{body}</{name}>" }
+sales
+  |> derive(label = f"{region}: {qty / 2} ({note ?? "no note"}), {n}", t = tag(region, f"{qty}"))
+  |> print()
+sales |> where(f"{region}{qty}" == "south7") |> count() |> print()
+sales |> agg(text = f"{count()} rows, {sum(qty)} pieces") |> print()
+
+print("""
+  select *
+    from t
+
+  where a = "x" \\ \u{e3f}{n}
+  """)
+print(r"""
+\d+ "quoted" {n}
+""" + "|")
+print(f"""
+
+    {n} \"""
+  {sales
+    |> count()  // of all regions
+  } {{rows}}
+
+  """, """
+""" == "")
