@@ -1665,7 +1665,7 @@ impl<'a> Cx<'a> {
                         self.row_schema(&row, args[0].span)
                             .map_or(Type::Error, Type::Table)
                     }
-                    _ => match self.checker.scope.type_entry(name.name).cloned() {
+                    _ => match self.checker.scope.types.get(name.name).cloned() {
                         Some(Entry { site, is, .. }) => {
                             self.note(*name, Some(site), Meaning::Type(is.clone()));
                             is

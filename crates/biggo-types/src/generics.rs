@@ -332,8 +332,7 @@ impl Cx<'_> {
         for (index, name) in names.iter().enumerate() {
             let text = self.text(name.name);
             let twice = names[..index].iter().any(|other| other.name == name.name);
-            let known =
-                is_builtin_type(&text) || self.checker.scope.type_entry(name.name).is_some();
+            let known = is_builtin_type(&text) || self.checker.scope.types.get(name.name).is_some();
             let message = match (twice, known) {
                 (true, _) => format!("`{text}` is declared twice"),
                 (false, true) => format!(

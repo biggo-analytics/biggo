@@ -279,10 +279,10 @@ impl Checker {
             Some(module) => self.scope.module(module)?.1,
             None => &self.scope,
         };
-        let value = scope.value_entry(symbol);
+        let value = scope.values.get(symbol);
         let value = value.map(|entry| (entry.site, entry.is.meaning()));
         let ty = || {
-            let entry = scope.type_entry(symbol)?;
+            let entry = scope.types.get(symbol)?;
             Some((entry.site, Meaning::Type(entry.is.clone())))
         };
         let (site, meaning) = value.or_else(ty)?;
@@ -411,7 +411,7 @@ impl Cx<'_> {
             found = Some((None, Meaning::Column(Type::from_col(column.ty))));
         }
         let found = found.or_else(|| {
-            let entry = self.checker.scope.value_entry(name)?;
+            let entry = self.checker.scope.values.get(name)?;
             Some((Some(entry.site), entry.is.meaning()))
         });
         if let Some((site, meaning)) = found {

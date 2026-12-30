@@ -1,6 +1,9 @@
 //! The names of a file, in the scope that it shares with the files that import it without a
 //! name for it, or under the name that `import "lib/geo.bgo" as geo` gives to the file.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Deref;
 use std::sync::Arc;
 
 use biggo_syntax::ast::{self, ExprId, Ident};
@@ -12,13 +15,12 @@ use crate::names::instead;
 use crate::ty::Type;
 use crate::uses::{Meaning, Site};
 
-/// Names that are declared at the top of files, in the order of their declarations. A later one
-/// shadows an earlier one.
+/// Names that are declared at the top of files.
 #[derive(Clone, Default)]
 pub struct Namespace {
-    pub(crate) values: Vec<Entry<Top>>,
+    pub(crate) values: Entries<Top>,
     /// What is declared with `type`, which can have the name of a value.
-    pub(crate) types: Vec<Entry<Type>>,
+    pub(crate) types: Entries<Type>,
 }
 
 /// A name, where it is declared, and what it stands for.
@@ -29,25 +31,117 @@ pub(crate) struct Entry<T> {
     pub(crate) is: T,
 }
 
+/// Declarations in their order. A later one shadows an earlier one of its name.
+#[derive(Clone)]
+pub(crate) struct Entries<T> {
+    list: Vec<Entry<T>>,
+    /// Where the last one of each name is in the list.
+    last: HashMap<Symbol, u32, BuildHasherDefault<SymbolHasher>>,
+    /// For each of the list, where the one is that it shadows.
+    shadowed: Vec<Option<u32>>,
+}
+
+/// Symbols are numbers without gaps, which only have to be spread out.
+#[derive(Default)]
+pub(crate) struct SymbolHasher(u64);
+
+impl Hasher for SymbolHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_u32(u32::from(*byte));
+        }
+    }
+
+    fn write_u32(&mut self, number: u32) {
+        const SPREAD: u64 = 0x9e37_79b9_7f4a_7c15;
+        self.0 = (self.0.rotate_left(32) ^ u64::from(number)).wrapping_mul(SPREAD);
+    }
+}
+
+impl<T> Default for Entries<T> {
+    fn default() -> Self {
+        Entries {
+            list: Vec::new(),
+            last: HashMap::default(),
+            shadowed: Vec::new(),
+        }
+    }
+}
+
+impl<T> Deref for Entries<T> {
+    type Target = [Entry<T>];
+
+    fn deref(&self) -> &[Entry<T>] {
+        &self.list
+    }
+}
+
+impl<T> Entries<T> {
+    pub(crate) fn get(&self, name: Symbol) -> Option<&Entry<T>> {
+        let at = *self.last.get(&name)?;
+        Some(&self.list[at as usize])
+    }
+
+    pub(crate) fn push(&mut self, entry: Entry<T>) {
+        let at = self.list.len() as u32;
+        self.shadowed.push(self.last.insert(entry.name, at));
+        self.list.push(entry);
+    }
+
+    /// Takes back the declarations from the one at `from` on.
+    pub(crate) fn split_off(&mut self, from: usize) -> Vec<Entry<T>> {
+        let taken = self.list.split_off(from.min(self.list.len()));
+        for entry in taken.iter().rev() {
+            match self.shadowed.pop().flatten() {
+                Some(before) => self.last.insert(entry.name, before),
+                None => self.last.remove(&entry.name),
+            };
+        }
+        taken
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.split_off(len);
+    }
+}
+
+impl<T> Extend<Entry<T>> for Entries<T> {
+    fn extend<I: IntoIterator<Item = Entry<T>>>(&mut self, entries: I) {
+        for entry in entries {
+            self.push(entry);
+        }
+    }
+}
+
+impl<T> FromIterator<Entry<T>> for Entries<T> {
+    fn from_iter<I: IntoIterator<Item = Entry<T>>>(entries: I) -> Self {
+        let mut all = Entries::default();
+        all.extend(entries);
+        all
+    }
+}
+
 impl Namespace {
-    pub(crate) fn value_entry(&self, name: Symbol) -> Option<&Entry<Top>> {
-        self.values.iter().rev().find(|entry| entry.name == name)
-    }
-
-    pub(crate) fn type_entry(&self, name: Symbol) -> Option<&Entry<Type>> {
-        self.types.iter().rev().find(|entry| entry.name == name)
-    }
-
     pub(crate) fn value(&self, name: Symbol) -> Option<&Top> {
-        self.value_entry(name).map(|entry| &entry.is)
+        self.values.get(name).map(|entry| &entry.is)
     }
 
-    /// The imported file that is called `name`, and where it gets this name.
+    /// The imported file that is called `name`, and where it gets this name. At a prompt a
+    /// value can have taken the name since.
     pub(crate) fn module(&self, name: Symbol) -> Option<(Site, &Arc<Namespace>)> {
-        self.values.iter().rev().find_map(|entry| match &entry.is {
-            Top::Module(names) if entry.name == name => Some((entry.site, names)),
-            _ => None,
-        })
+        let mut at = self.values.last.get(&name).copied();
+        while let Some(place) = at {
+            let entry = &self.values.list[place as usize];
+            if let Top::Module(names) = &entry.is {
+                return Some((entry.site, names));
+            }
+            at = self.values.shadowed[place as usize];
+        }
+        None
     }
 }
 
@@ -75,15 +169,13 @@ impl Checker {
     /// The names that the file checked since `mark` declares. Those that it has for other
     /// files are its own business, and leave the scope.
     pub fn declared(&mut self, mark: Mark) -> Namespace {
-        let mut names = Namespace {
-            values: self.scope.values.split_off(mark.values),
-            types: self.scope.types[mark.types..].to_vec(),
-        };
-        names
-            .values
-            .retain(|entry| !matches!(entry.is, Top::Module(_)));
-        self.scope.values.extend(names.values.iter().cloned());
-        names
+        let mut values = self.scope.values.split_off(mark.values);
+        values.retain(|entry| !matches!(entry.is, Top::Module(_)));
+        self.scope.values.extend(values.iter().cloned());
+        Namespace {
+            values: values.into_iter().collect(),
+            types: self.scope.types[mark.types..].iter().cloned().collect(),
+        }
     }
 }
 
@@ -154,7 +246,7 @@ impl Cx<'_> {
             let values = values.collect();
             self.offer(Place::Member, values);
         }
-        if let Some(entry) = names.value_entry(name.name) {
+        if let Some(entry) = names.values.get(name.name) {
             self.note(name, Some(entry.site), entry.is.meaning());
         }
     }
@@ -183,7 +275,7 @@ impl Cx<'_> {
             Some(Top::Module(_)) | None => {}
         }
         let (file, text) = (self.text(module), self.text(name.name));
-        let message = match names.type_entry(name.name) {
+        let message = match names.types.get(name.name) {
             Some(_) => format!("`{text}` is a type of `{file}`, not a value"),
             None => {
                 let known = self.member_names(names.values.iter().map(|entry| entry.name));
@@ -215,7 +307,7 @@ impl Cx<'_> {
             let types = types.map(|entry| self.named_type(entry)).collect();
             self.offer(Place::Member, types);
         }
-        if let Some(entry) = names.type_entry(name.name) {
+        if let Some(entry) = names.types.get(name.name) {
             self.note(name, Some(entry.site), Meaning::Type(entry.is.clone()));
             return entry.is.clone();
         }
@@ -270,7 +362,7 @@ impl Cx<'_> {
                 Some(format!("; this is an imported file{example}"))
             }
             Top::Module(names) => {
-                names.type_entry(name)?;
+                names.types.get(name)?;
                 let member = self.member_text(entry.name, name);
                 Some(format!("; did you mean `{member}`?"))
             }
