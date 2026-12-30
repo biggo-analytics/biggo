@@ -1,0 +1,50 @@
+// What people write who come from another language. Each slip has one message, and it says what
+// to write.
+print(sales |> where(region = 'North'))
+print(sales |> where(region == “North”))
+let a = qty > 5 && qty < 9
+let b = qty > 5 || !ok
+let c = qty <> 5
+let d = qty === 5
+let e = price ** 2
+let f = price is null
+let g = price is not null
+let h = name like "%x%"
+let i = qty between 1 and 5
+let j = a AND b
+let k = ok ? 1 : 2
+let l = map(xs, x => x + 1)
+let m = map(xs, lambda x: x + 1)
+let n = [x * 2 for x in xs]
+let o = sales |> agg(sum(qty) as total)
+let p = sales |> agg(n = count(*))
+let q = sales |> select(*)
+let r = sales |> sort(qty desc)
+let s = sales |> rename("New name" = qty)
+let t = f(x: 1)
+let u = f"total: {qty}"
+let v = 1; let w = 2;
+x = 5
+x += 1
+def double(x):
+function double(x) { x * 2 }
+return qty
+for row in sales { print(row) }
+while (qty > 5) { print(qty) }
+SELECT region FROM sales
+select * from sales
+from pandas import read_csv
+if qty = 5 { print(1) }
+if qty > 5: print(1)
+elif qty > 5 { print(1) }
+switch (qty) { 5: print(1) }
+let y = sales %>% count()
+print(where(type == "a", in > 5))
+type Stock = { item: string, in: int, out: int, type: string }
+let z = { type: "a", id: 1 }
+let zz = { a = 1 }
+print(sales |> where(day >= 2026-01-31))
+import lib.bgo
+# a comment of another language, with a quote's end
+let type = 5
+let last = (1 + 2

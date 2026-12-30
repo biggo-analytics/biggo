@@ -1,0 +1,5 @@
+// A column that is not a group column has to be aggregated, also when a result has its name.
+let t = from_rows([{ name: "a", k: "x", v: 1 }])
+print(t |> group(k) |> agg(name = count(), z = upper(name)))
+print(t |> group(k) |> agg(name = name))
+print(t |> group(k) |> agg(z = upper(name) + k, n = count()))

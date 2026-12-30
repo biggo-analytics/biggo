@@ -1,0 +1,8 @@
+(let t (call from_rows (list (record (name: "a") (k: "x") (v: 1)))))
+(call print
+  (|> t (call group k) (call agg (name: (call count)) (z: (call upper name)))))
+(call print (|> t (call group k) (call agg (name: name))))
+(call print
+  (|> t
+    (call group k)
+    (call agg (z: (+ (call upper name) k)) (n: (call count)))))

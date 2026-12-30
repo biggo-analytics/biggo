@@ -1,14 +1,20 @@
+#[macro_use]
+mod out;
+
 mod build;
+mod files;
 mod help;
 mod infer;
 mod repl;
+mod signals;
 mod test;
 
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use biggo_eval::{Failure, Session, StaticErrors};
+use biggo_eval::{Failure, Outcome, Session, StaticErrors};
+use biggo_exec::{Target, write_file};
 use biggo_syntax::{Interner, SourceFile, shown_path};
 
 const USAGE: &str = "\
@@ -18,26 +24,47 @@ commands:
   run <file> [<arg>...]    run a program; `args()` gives it the arguments
   run -e <code> [<arg>...] run a program given on the command line
   repl                     evaluate code interactively
-  check <file>             report the syntax and type errors of a program
-  explain <file> [<arg>...]  show the query plans of a program without running them
+  check <path>...          report the syntax and type errors of programs
+  explain <file> [<arg>...]  show the query plans of a program
   test [<path>...]         run the tests in the `*_test.bgo` files under the paths
-  fmt [--check] <file>...  format programs in place, or list those that need it
+  fmt [--check] <path>...  format programs in place, or list those that need it
   infer <file>             print the row type of a data file, to copy into a program
-  help <function>          describe a built-in function
-
-`-` in place of a file is standard input. `fmt -` writes the formatted program to standard
-output.
+  help <name>              describe a built-in function, a keyword or an operator
+  help --list [group]      list the built-in functions by group, or describe those of one
   build <file> [-o <out>]  make a standalone executable of a program
   lsp                      serve an editor over the Language Server Protocol
   parse <file>             print the syntax tree of a program
   version                  print the version
+
+A path is a file or a folder, which stands for the programs in it and in the folders below it.
+`-` in place of a file is standard input. `fmt -` writes the formatted program to standard
+output.
 ";
 
 /// Stack for the thread that does the work. The parser and the type checker recurse along
 /// the nesting of a program; this leaves room for programs far deeper than people write.
 const STACK_SIZE: usize = 256 << 20;
 
+/// Says that biggo itself has a mistake, where a program that is wrong gets an error.
+fn report_panic(info: &std::panic::PanicHookInfo) {
+    let place = info.location().map_or(String::new(), |place| {
+        format!(" ({}:{})", place.file(), place.line())
+    });
+    let message = info.payload_as_str().unwrap_or("no reason is known");
+    let version = env!("CARGO_PKG_VERSION");
+    // Where nobody reads what is said here, a panic within the panic would hide the first.
+    let _ = writeln!(
+        io::stderr(),
+        "biggo {version} made a mistake{place}: {message}\n\
+         It is not the fault of your program. Please report it, with the program if you can: \
+         {}/issues",
+        env!("CARGO_PKG_REPOSITORY")
+    );
+}
+
 fn main() -> ExitCode {
+    signals::watch();
+    std::panic::set_hook(Box::new(report_panic));
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = std::thread::scope(|scope| {
@@ -67,10 +94,32 @@ fn command(args: &[&str]) -> u8 {
             print!("{USAGE}");
             0
         }
+        [command, "--help" | "-h"] if commands().any(|known| known == command) => {
+            print!("{USAGE}");
+            0
+        }
         ["infer", ref rest @ ..] => infer::command(rest),
+        ["help", "--list"] => {
+            print!("{}", help::list());
+            0
+        }
+        ["help", "--list", group] => match help::list_of(group) {
+            Ok(list) => {
+                print!("{list}");
+                0
+            }
+            Err(message) => {
+                eprintln!("biggo help: {message}");
+                1
+            }
+        },
         ["help", name] => match help::entry(name) {
             Some(entry) => {
                 print!("{entry}");
+                0
+            }
+            None if commands().any(|command| command == name) => {
+                print!("{USAGE}");
                 0
             }
             None => {
@@ -89,27 +138,23 @@ fn command(args: &[&str]) -> u8 {
         ["run", path, ref rest @ ..] => run(path, false, rest),
         ["explain", path, ref rest @ ..] => run(path, true, rest),
         ["repl"] => repl::repl(),
-        ["check", path] => check(path),
+        ["check", ref paths @ ..] if !paths.is_empty() => check(paths),
         ["test", ref paths @ ..] => test::test(paths),
         ["parse", path] => parse(path),
         ["fmt", "--check", ref paths @ ..] if !paths.is_empty() => fmt(paths, true),
         ["fmt", ref paths @ ..] if !paths.is_empty() => fmt(paths, false),
-        ["fmt", ..] => {
-            eprintln!("biggo fmt: expected at least one file\n\n{USAGE}");
+        [command @ ("check" | "fmt"), ..] => {
+            eprintln!("biggo {command}: expected at least one file\n\n{USAGE}");
             2
         }
-        ["build", path] => {
-            let name = Path::new(path)
-                .file_stem()
-                .map(|stem| stem.to_string_lossy());
-            build(path, &name.unwrap_or("program".into()))
-        }
-        ["build", path, "-o", output] | ["build", "-o", output, path] => build(path, output),
+        ["build", path] => build(path, None),
+        ["build", path, "-o", output] | ["build", "-o", output, path] => build(path, Some(output)),
         ["build", ..] => {
             eprintln!("biggo build: expected a file and optionally `-o <output>`\n\n{USAGE}");
             2
         }
-        ["lsp"] => match biggo_lsp::serve(io::stdin().lock(), io::stdout().lock()) {
+        // Editors say by which channel they speak; there is one.
+        ["lsp"] | ["lsp", "--stdio"] => match serve_editor() {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("biggo lsp: {err}");
@@ -120,8 +165,12 @@ fn command(args: &[&str]) -> u8 {
             eprintln!("biggo {command}: expected a file\n\n{USAGE}");
             2
         }
-        [command @ ("check" | "parse"), ..] => {
-            eprintln!("biggo {command}: expected exactly one file\n\n{USAGE}");
+        ["parse", ..] => {
+            eprintln!("biggo parse: expected exactly one file\n\n{USAGE}");
+            2
+        }
+        ["lsp", ..] => {
+            eprintln!("biggo lsp: takes no arguments but `--stdio`\n\n{USAGE}");
             2
         }
         ["repl", ..] => {
@@ -129,7 +178,7 @@ fn command(args: &[&str]) -> u8 {
             2
         }
         [command, ..] => {
-            eprintln!("biggo: unknown command `{command}`\n\n{USAGE}");
+            eprintln!("biggo: unknown command `{command}`{}", instead(command));
             2
         }
         [] => {
@@ -137,6 +186,30 @@ fn command(args: &[&str]) -> u8 {
             2
         }
     }
+}
+
+/// The names of the commands, as the usage lists them.
+fn commands() -> impl Iterator<Item = &'static str> {
+    let lines = USAGE.lines().filter_map(|line| line.strip_prefix("  "));
+    lines.filter_map(|line| line.split(' ').next())
+}
+
+/// What to say after the name of a command that there is not.
+fn instead(command: &str) -> String {
+    if Path::new(command).is_file() {
+        return format!(
+            "; a program is run with `biggo run {}`",
+            shown_path(command)
+        );
+    }
+    match biggo_plan::nearest(command, commands()) {
+        Some(near) => format!("; did you mean `{near}`?"),
+        None => format!("\n\n{USAGE}"),
+    }
+}
+
+fn serve_editor() -> io::Result<()> {
+    biggo_lsp::serve(BufReader::new(io::stdin()), io::stdout().lock())
 }
 
 /// The name that stands for standard input where a file is expected.
@@ -175,7 +248,25 @@ fn report(errors: &StaticErrors) {
     eprintln!("{count} error{plural} in {}", errors.name);
 }
 
-fn check(path: &str) -> u8 {
+/// The programs that `paths` name for `command`, or the exit code if there are none.
+fn programs(command: &str, paths: &[&str]) -> Result<Vec<String>, u8> {
+    let files = files::named(paths, ".bgo");
+    if files.is_empty() {
+        let folders: Vec<String> = paths.iter().map(shown_path).collect();
+        eprintln!("biggo {command}: no `.bgo` file in {}", folders.join(", "));
+        return Err(0);
+    }
+    Ok(files)
+}
+
+fn check(paths: &[&str]) -> u8 {
+    match programs("check", paths) {
+        Ok(files) => files.iter().map(|file| check_file(file)).max().unwrap_or(0),
+        Err(code) => code,
+    }
+}
+
+fn check_file(path: &str) -> u8 {
     let Some(source) = read(path) else {
         return 1;
     };
@@ -209,8 +300,12 @@ fn parse(path: &str) -> u8 {
 }
 
 fn fmt(paths: &[&str], check: bool) -> u8 {
+    let files = match programs("fmt", paths) {
+        Ok(files) => files,
+        Err(code) => return code,
+    };
     let mut status = 0;
-    for path in paths {
+    for path in &files {
         let Some(source) = read(path) else {
             status = 1;
             continue;
@@ -226,8 +321,11 @@ fn fmt(paths: &[&str], check: bool) -> u8 {
                 status = 1;
             }
             Ok(formatted) => {
-                if let Err(err) = std::fs::write(path, formatted) {
-                    eprintln!("biggo: cannot write {}: {err}", shown(path));
+                let target = Target::new(path, path);
+                let written =
+                    write_file(&target, |mut file, _| file.write_all(formatted.as_bytes()));
+                if let Err(err) = written {
+                    eprintln!("biggo: {err}");
                     status = 1;
                 }
             }
@@ -244,7 +342,7 @@ fn fmt(paths: &[&str], check: bool) -> u8 {
     status
 }
 
-fn build(path: &str, output: &str) -> u8 {
+fn build(path: &str, output: Option<&str>) -> u8 {
     match build::build(path, output) {
         Ok(()) => 0,
         Err(message) => {
@@ -269,6 +367,12 @@ fn run(path: &str, explain: bool, args: &[&str]) -> u8 {
     run_source(&shown(path), &source, base_dir(path), explain, &[], args)
 }
 
+/// The number of characters in a line of the terminal that shows the output.
+fn screen_width() -> Option<usize> {
+    let (width, _) = terminal_size::terminal_size_of(io::stdout())?;
+    (width.0 > 0).then_some(width.0.into())
+}
+
 /// Runs a program. `bundled` are the files it imports, when they come with it and are not
 /// to be read from disk: their paths from `base_dir`, and their sources.
 fn run_source(
@@ -280,6 +384,9 @@ fn run_source(
     args: &[&str],
 ) -> u8 {
     let mut session = Session::new(BufWriter::new(io::stdout().lock()));
+    if io::stdout().is_terminal() {
+        session.vm().set_screen(screen_width);
+    }
     session.vm().set_base_dir(base_dir);
     session.vm().set_explain(explain);
     session
@@ -288,12 +395,14 @@ fn run_source(
     for (path, source) in bundled {
         session.provide(&base_dir.join(path), source.to_string());
     }
-    let result = session.run(name, source, false);
+    let result = session.run(name, source, Outcome::Unused);
     let flushed = session.vm().output().flush();
     match result {
-        Ok(_) if flushed.is_ok() => 0,
+        Ok(_) => match flushed {
+            Ok(()) => 0,
+            Err(err) => out::end(&err),
+        },
         // The reader of our output has gone away, as in `biggo run x.bgo | head`.
-        Ok(_) => 1,
         Err(failure) if failure.io() == Some(io::ErrorKind::BrokenPipe) => 1,
         Err(Failure::Static(errors)) => {
             report(&errors);

@@ -1,0 +1,83 @@
+(type Fee {id: int, day: date, at: datetime, fee: decimal?, x: float, took: duration})
+(let fees: table<Fee>
+  (call from_rows
+    (list
+      (record
+        (id: 1)
+        (day: @2026-01-01)
+        (at: @2026-01-01T10:00:00)
+        (fee: 0.1d)
+        (x: 1e17)
+        (took: (call seconds 90)))
+      (record
+        (id: 2)
+        (day: @2026-01-03)
+        (at: @2026-01-01T10:05:00)
+        (fee: 0.2d)
+        (x: 1.0)
+        (took: (call seconds 30)))
+      (record
+        (id: 3)
+        (day: @2026-01-04)
+        (at: @2026-01-02T10:05:00)
+        (fee: null)
+        (x: 1.0)
+        (took: (call seconds 60)))
+      (record
+        (id: 4)
+        (day: @2026-01-10)
+        (at: @2026-01-02T11:05:00)
+        (fee: 0.4d)
+        (x: 2.0)
+        (took: (call seconds 5))))))
+(call print
+  (|> fees
+    (call window
+      (order: id)
+      (s: (call moving_sum x 2))
+      (m: (call moving_avg x 2)))
+    (call select id x s m)))
+(call print
+  (|> fees
+    (call window
+      (order: id)
+      (run: (call cumsum fee))
+      (mean: (call cum_mean fee))
+      (s: (call moving_sum fee 2))
+      (m: (call moving_avg fee 3))
+      (hi: (call moving_max fee 2))
+      (change: (call diff fee))
+      (time: (call cumsum took)))
+    (call drop day at x took)))
+(call print
+  (|> fees
+    (call window
+      (order: id)
+      (days: (call diff day))
+      (wait: (call diff at))
+      (since: (call moving_min day 2)))
+    (call select id days wait since)))
+(call print
+  (|> fees
+    (call agg
+      (mean: (call mean fee))
+      (ids: (call mean id))
+      (all: (call sum fee)))))
+(let none: list<float> (list))
+(let nothing: list<decimal> (list))
+(call print
+  (call sum none)
+  (call round (call sum none) 2)
+  (+ (call sum nothing) 1.5d)
+  (call mean none))
+(call print
+  (call sum (list 1.5 2))
+  (call sum (list null 2d))
+  (call sum (list (call seconds 90) (call seconds 30)))
+  (call mean (list 0.1d 0.2d))
+  (call mean (list 1 2)))
+(fn noisy(xs: list<int>) -> list<int> (block (call print "computed") xs))
+(call print
+  (call sort_by (call noisy (list 3 1 2)) (lambda (x) (block (- 0 x))))
+  (call all (call noisy (list 3 1)) (lambda (x) (block (> x 0)))))
+(call print (call between (call len (call noisy (list 3 1))) 1 3))

@@ -1,6 +1,7 @@
 /target
 out/
 /bench/data/
+/bench/tpch/data/
 node_modules/
 *.vsix
 __pycache__/

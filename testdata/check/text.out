@@ -202,7 +202,7 @@ error: unknown encoding "klingon"; some that are known are "utf-8", "tis-620", "
 38 | read_csv<Sale>("sales.csv", encoding = "klingon")
    |                                        ^^^^^^^^^
 
-error: `read_csv` has no argument `separator`; it takes `delimiter`, `encoding`, `header`, `skip`, `nulls` and `file_name`
+error: `read_csv` has no argument `separator`; it takes delimiter, encoding, header, skip, nulls, zone, file_name
   --> check/text.bgo:39:29
    |
 39 | read_csv<Sale>("sales.csv", separator = ";")
@@ -220,25 +220,25 @@ error: positional arguments must come before named arguments
 41 | read_csv<Sale>("sales.csv", delimiter = ";", "x")
    |                                              ^^^
 
-error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `header`, `skip`, `nulls` and `file_name` by name
+error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `header`, `skip`, `nulls`, `zone` and `file_name` by name
   --> check/text.bgo:42:1
    |
 42 | read_csv<Sale>(delimiter = ";")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `header`, `skip`, `nulls` and `file_name` by name
+error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `header`, `skip`, `nulls`, `zone` and `file_name` by name
   --> check/text.bgo:43:1
    |
 43 | read_csv<Sale>("a.csv", "b.csv")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `read_json` has no argument `encoding`; it takes `file_name`
+error: `read_json` has no argument `encoding`; it takes zone, file_name
   --> check/text.bgo:44:31
    |
 44 | read_json<Sale>("sales.json", encoding = "tis-620")
    |                               ^^^^^^^^
 
-error: `read_parquet` has no argument `delimiter`; it takes `file_name`
+error: `read_parquet` has no argument `delimiter`; it takes zone, file_name
   --> check/text.bgo:45:37
    |
 45 | read_parquet<Sale>("sales.parquet", delimiter = ";")
@@ -262,7 +262,7 @@ error: the delimiter must be one ASCII character other than a quote or a line br
 48 | write_csv(sales, "out.csv", delimiter = "::")
    |                                         ^^^^
 
-error: `write_csv` has no argument `header`; it takes `delimiter` and `encoding`
+error: `write_csv` has no argument `header`; it takes delimiter, encoding
   --> check/text.bgo:49:29
    |
 49 | write_csv(sales, "out.csv", header = false)

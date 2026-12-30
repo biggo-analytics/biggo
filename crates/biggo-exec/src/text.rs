@@ -8,6 +8,7 @@ use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Int64Array, StringBuilder, new_null_array,
 };
 use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
+use biggo_plan::text::Like;
 use biggo_plan::{DataType, ScalarFn, text};
 use regex::Regex;
 
@@ -16,23 +17,37 @@ use crate::expr::{Col, to_strings};
 use crate::rows::{Ints, Strs, result, shape};
 use crate::{Error, Result};
 
+/// What has been compiled last on a thread, the latest first. A query uses its few patterns
+/// for batch after batch, and a program in a loop for value after value.
+struct Recent<T>(Vec<(String, T)>);
+
+impl<T: Clone> Recent<T> {
+    const MOST: usize = 16;
+
+    fn get(
+        &mut self,
+        pattern: &str,
+        compile: impl FnOnce(&str) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        match self.0.iter().position(|(known, _)| known == pattern) {
+            Some(place) => self.0[..=place].rotate_right(1),
+            None => {
+                let compiled = compile(pattern).map_err(Error::new)?;
+                self.0.truncate(Self::MOST - 1);
+                self.0.insert(0, (pattern.to_string(), compiled));
+            }
+        }
+        Ok(self.0[0].1.clone())
+    }
+}
+
 thread_local! {
-    /// The pattern compiled last on this thread. A query uses one pattern for batch after
-    /// batch, and a program in a loop for value after value.
-    static LAST_REGEX: RefCell<Option<(String, Regex)>> = const { RefCell::new(None) };
+    static REGEXES: RefCell<Recent<Regex>> = const { RefCell::new(Recent(Vec::new())) };
+    static LIKES: RefCell<Recent<Like>> = const { RefCell::new(Recent(Vec::new())) };
 }
 
 fn compiled(pattern: &str) -> Result<Regex> {
-    LAST_REGEX.with_borrow_mut(|last| {
-        if let Some((text, regex)) = last
-            && text == pattern
-        {
-            return Ok(regex.clone());
-        }
-        let regex = text::regex(pattern).map_err(Error)?;
-        *last = Some((pattern.to_string(), regex.clone()));
-        Ok(regex)
-    })
+    REGEXES.with_borrow_mut(|recent| recent.get(pattern, text::regex))
 }
 
 /// Collects one string per row, where `f` gives `None` for a null.
@@ -43,7 +58,13 @@ fn strings<S: AsRef<str>>(
     let mut built = StringBuilder::new();
     for row in 0..rows {
         match f(row)? {
-            Some(value) => built.append_value(value),
+            Some(value) => {
+                let bytes = built.values_slice().len() + value.as_ref().len();
+                if i32::try_from(bytes).is_err() {
+                    return Err(Error::too_much_text());
+                }
+                built.append_value(value);
+            }
             None => built.append_null(),
         }
     }
@@ -90,7 +111,7 @@ fn written(func: ScalarFn, args: &[Col], rows: usize) -> Result<Col> {
         return Ok(result(single, new_null_array(&ArrowType::Utf8, rows)));
     };
     if !(0..=text::MAX_DECIMALS).contains(&decimals) {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "the number of decimals is from 0 to {}, not {decimals}",
             text::MAX_DECIMALS
         )));
@@ -206,7 +227,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 };
                 match (text.get(row), width.get(row)) {
                     (Some(text), Some(width)) => {
-                        let padded = text::pad(text, width, fill, before).map_err(Error)?;
+                        let padded = text::pad(text, width, fill, before).map_err(Error::new)?;
                         Ok(Some(padded))
                     }
                     _ => Ok(None),
@@ -253,7 +274,9 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
         ScalarFn::Repeat => {
             let count = Ints::new(&args[1]);
             strings(rows, |row| match (text.get(row), count.get(row)) {
-                (Some(text), Some(count)) => text::repeat(text, count).map(Some).map_err(Error),
+                (Some(text), Some(count)) => {
+                    text::repeat(text, count).map(Some).map_err(Error::new)
+                }
                 _ => Ok(None),
             })?
         }
@@ -267,9 +290,9 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 return Ok(result(single, new_null_array(&arrow_type(dtype), rows)));
             };
             if func == ScalarFn::Like {
-                let regex = text::like(pattern).map_err(Error)?;
+                let like = LIKES.with_borrow_mut(|recent| recent.get(pattern, Like::new))?;
                 let fits: BooleanArray = (0..rows)
-                    .map(|row| Some(regex.is_match(text.get(row)?)))
+                    .map(|row| Some(like.matches(text.get(row)?)))
                     .collect();
                 Arc::new(fits)
             } else {
@@ -298,7 +321,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                         Some(group) => Ints::new(group).get(0).unwrap_or(0),
                         None => 0,
                     };
-                    let group = text::regex_group(&regex, group).map_err(Error)?;
+                    let group = text::regex_group(&regex, group).map_err(Error::new)?;
                     strings(rows, |row| {
                         let text = text.get(row);
                         Ok(text.and_then(|text| text::regex_extract(&regex, text, group)))
@@ -316,7 +339,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
             }
         }
         other => {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "internal error: `{}` is not a string function",
                 other.name()
             )));

@@ -1,5 +1,8 @@
 use std::path::Path;
 
+use unicode_width::UnicodeWidthStr;
+
+use crate::quote::visible;
 use crate::span::Span;
 
 /// A path as messages and results show it: with `/` between its parts on every system, so
@@ -17,6 +20,8 @@ pub fn shown_path(path: impl AsRef<Path>) -> String {
 pub struct Diagnostic {
     pub span: Span,
     pub message: String,
+    /// What else helps to find the cause, shown below the source line.
+    pub notes: Vec<String>,
 }
 
 impl Diagnostic {
@@ -24,6 +29,7 @@ impl Diagnostic {
         Self {
             span,
             message: message.into(),
+            notes: Vec::new(),
         }
     }
 }
@@ -48,7 +54,8 @@ impl<'a> SourceFile<'a> {
     }
 
     /// Formats `diag` with its source line and a caret underline. A span that covers several
-    /// lines is underlined on its first line only.
+    /// lines is underlined on its first line only. What a message quotes from a file or a
+    /// server cannot control the terminal: only its line breaks are kept.
     pub fn render(&self, diag: &Diagnostic) -> String {
         let start = (diag.span.start as usize).min(self.text.len());
         let line = self.line_starts.partition_point(|&s| s <= start) - 1;
@@ -59,21 +66,29 @@ impl<'a> SourceFile<'a> {
         let end = (diag.span.end as usize).clamp(start, line_end);
 
         let before = &self.text[line_start..start];
-        // Keep tabs so the carets line up however the terminal expands them.
-        let pad: String = before
-            .chars()
-            .map(|c| if c == '\t' { '\t' } else { ' ' })
-            .collect();
-        let carets = "^".repeat(self.text[start..end].chars().count().max(1));
+        // Keep tabs so the carets line up however the terminal expands them. Everything else is
+        // as wide as the terminal shows it: a mark above or below a letter takes no room.
+        let parts = before
+            .split('\t')
+            .map(|part| " ".repeat(visible(part).width()));
+        let pad = parts.collect::<Vec<_>>().join("\t");
+        let marked = visible(&self.text[start..end]);
+        let carets = "^".repeat(marked.width().max(1));
+        let line_text: Vec<_> = line_text.split('\t').map(visible).collect();
+        let line_text = line_text.join("\t");
+        let message: Vec<_> = diag.message.split('\n').map(visible).collect();
         let number = (line + 1).to_string();
         let gutter = " ".repeat(number.len());
+        let notes = diag.notes.iter();
+        let notes = notes.map(|note| format!("{gutter} = {}\n", visible(note)));
+        let notes: String = notes.collect();
         format!(
             "error: {message}\n\
              {gutter}--> {name}:{number}:{column}\n\
              {gutter} |\n\
              {number} | {line_text}\n\
-             {gutter} | {pad}{carets}\n",
-            message = diag.message,
+             {gutter} | {pad}{carets}\n{notes}",
+            message = message.join("\n"),
             name = self.name,
             column = before.chars().count() + 1,
         )
@@ -93,6 +108,30 @@ mod tests {
             file.render(&diag),
             "error: boom\n --> demo.bgo:2:6\n  |\n2 | \tlet total = (1 +\n  | \t    ^^^^^\n"
         );
+    }
+
+    #[test]
+    fn carets_stand_under_letters_of_any_width() {
+        let render = |text: &str, at: &str| {
+            let start = text.find(at).unwrap() as u32;
+            let span = Span::new(start, start + at.len() as u32);
+            let shown = SourceFile::new("x", text).render(&Diagnostic::new(span, "boom"));
+            let mut lines = shown.lines().skip(3).map(|line| line[4..].to_string());
+            (lines.next().unwrap(), lines.next().unwrap())
+        };
+        // The vowels and tone marks of these words stand above and below other letters.
+        let (line, carets) = render("print(\"ที่นี่\", ผู้ใช้)", "ผู้ใช้");
+        assert_eq!(line, "print(\"ที่นี่\", ผู้ใช้)");
+        assert_eq!(carets, "            ^^^");
+        let (_, carets) = render("print(\"🎉\", x)", "x");
+        assert_eq!(carets, "            ^");
+        // A character that would control the terminal is written out, as it is in a message.
+        let (line, carets) = render("f(\u{1b}[2J, x)", "x");
+        assert_eq!(line, "f(\\u{1b}[2J, x)");
+        assert_eq!(carets, "             ^");
+        let bad = Diagnostic::new(Span::new(0, 1), "cannot read '\u{1b}[31m'\nas asked");
+        let shown = SourceFile::new("x", "f").render(&bad);
+        assert!(shown.starts_with("error: cannot read '\\u{1b}[31m'\nas asked\n"));
     }
 
     #[test]

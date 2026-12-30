@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use biggo_plan::{AggFn, ScalarFn, TableOp, WindowFn};
+use biggo_plan::{AggFn, DataType, ScalarFn, TableOp, WindowFn};
 use biggo_syntax::Span;
 use biggo_syntax::ast::BinaryOp;
 
@@ -80,6 +80,9 @@ pub enum ExprKind {
     If(Box<Expr>, Box<Expr>, Option<Box<Expr>>),
     /// Statements and the value of the block; unit if there is none.
     Block(Vec<Stmt>, Option<Box<Expr>>),
+    /// The last expression, in which a variable stands for the first one. As that depends on a
+    /// column, the variable has a value for each row, and is read as a column of this name.
+    With(Arc<str>, Box<Expr>, Box<Expr>),
     /// Arguments are in the order they are evaluated.
     Call(Callee, Vec<Arg>),
     /// Converts an int, or a nullable int, to float.
@@ -210,6 +213,31 @@ pub enum Builtin {
     List(ListOp),
 }
 
+impl Builtin {
+    /// Whether a program calls the function for what it does. The others only give a value.
+    pub fn acts(self) -> bool {
+        use Builtin::*;
+        matches!(
+            self,
+            Print
+                | PrintRows
+                | Echo
+                | Explain
+                | WriteCsv
+                | WriteParquet
+                | WriteJson
+                | WriteExcel
+                | WriteMarkdown
+                | WriteHtml
+                | WriteSqlite
+                | Each
+                | Fail
+                | Assert
+                | AssertEq
+        )
+    }
+}
+
 /// The functions of lists and maps that the virtual machine computes from their arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListOp {
@@ -217,7 +245,9 @@ pub enum ListOp {
     Sort,
     /// The list sorted by a list of keys, one for each item.
     SortBy,
-    Sum,
+    /// The sum of numbers, or of lengths of time. The type is that of the sum, which an
+    /// empty list does not show.
+    Sum(DataType),
     Min,
     Max,
     Mean,
@@ -244,6 +274,13 @@ pub enum ListOp {
     Entries,
 }
 
+/// A value that is read more than once, and the variable that it is computed into.
+pub(crate) enum Held {
+    Value(u32, Expr),
+    /// One for each row of a table, in a variable that is read as a column.
+    Column(Arc<str>, Expr),
+}
+
 impl Expr {
     pub fn new(kind: ExprKind, ty: Type, span: Span) -> Self {
         Self { kind, ty, span }
@@ -251,6 +288,47 @@ impl Expr {
 
     pub fn error(span: Span) -> Self {
         Self::new(ExprKind::Error, Type::Error, span)
+    }
+
+    /// The expression, computed after `held` is put in its variable: see `Cx::held`.
+    pub(crate) fn holding(self, held: Option<Held>) -> Expr {
+        let (ty, span) = (self.ty.clone(), self.span);
+        let kind = match held {
+            Some(Held::Value(local, value)) => {
+                ExprKind::Block(vec![Stmt::Let(local, value)], Some(Box::new(self)))
+            }
+            Some(Held::Column(variable, values)) => {
+                ExprKind::With(variable, Box::new(values), Box::new(self))
+            }
+            None => return self,
+        };
+        Expr::new(kind, ty, span)
+    }
+
+    /// Whether the value is there to be read, so that to read it twice costs nothing.
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(
+            self.kind,
+            ExprKind::Local(_)
+                | ExprKind::Capture(_)
+                | ExprKind::Global(..)
+                | ExprKind::Column(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Str(_)
+                | ExprKind::Date(_)
+                | ExprKind::DateTime(_)
+                | ExprKind::Decimal(_)
+                | ExprKind::Null
+        )
+    }
+
+    /// How many expressions this one is made of, itself among them.
+    pub(crate) fn parts(&self) -> usize {
+        let mut parts = 1;
+        self.for_each_child(&mut |child| parts += child.parts());
+        parts
     }
 
     /// Calls `f` with each direct subexpression.
@@ -320,6 +398,10 @@ impl Expr {
                 if let Some(value) = value {
                     f(value);
                 }
+            }
+            ExprKind::With(_, value, body) => {
+                f(value);
+                f(body);
             }
             ExprKind::Call(callee, args) => {
                 if let Callee::Value(callee) = callee {
@@ -401,6 +483,10 @@ impl Expr {
                 if let Some(value) = value {
                     f(value);
                 }
+            }
+            ExprKind::With(_, value, body) => {
+                f(value);
+                f(body);
             }
             ExprKind::Call(callee, args) => {
                 if let Callee::Value(callee) = callee {

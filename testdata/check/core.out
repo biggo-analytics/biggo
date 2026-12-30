@@ -4,7 +4,7 @@ error: expected int, found string
 3 | let total: int = "ten"
   |                  ^^^^^
 
-error: cannot apply `+` to int and string
+error: cannot apply `+` to int and string; a number is written without quotes: `2`
  --> check/core.bgo:4:13
   |
 4 | let ratio = 1 + "2"
@@ -46,7 +46,7 @@ error: missing argument `height` in call to `area`
 12 | let b = area(1)
    |         ^^^^^^^
 
-error: `area` has no parameter named `depth`
+error: `area` has no parameter named `depth`; it takes width, height
   --> check/core.bgo:13:17
    |
 13 | let c = area(1, depth = 2)

@@ -2,42 +2,62 @@
 //! operators of the plan.
 
 mod aggregate;
+mod columns;
+mod compare;
+mod connect;
 mod convert;
+mod csv;
 mod database;
 mod dates;
+mod draft;
 mod excel;
 mod expr;
+mod fields;
+mod guard;
+mod held;
+mod histogram;
 pub mod infer;
 mod join;
+mod json;
+mod keys;
+mod mapped;
 mod math;
 mod ops;
+mod parts;
+mod print;
 mod report;
+mod row_groups;
 mod rows;
 mod scan;
+mod shared;
+mod stop;
 mod text;
 mod window;
+mod written;
 
+pub use compare::{Difference, difference};
 pub use database::write_server;
+pub use draft::{Target, remove_unfinished, write_file};
 pub use excel::write_excel;
+pub use histogram::histogram;
+pub use print::format_table;
 pub use report::{to_html, to_markdown, write_html, write_markdown};
+pub use stop::{go_on, stop, stopped};
 
 use std::fmt;
 use std::fs::File;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{AsArray, Float64Array, RecordBatch, RecordBatchOptions};
 use arrow::datatypes::{
-    DataType as ArrowType, DurationMicrosecondType, Field as ArrowField, Float64Type,
-    Schema as ArrowSchema,
+    DataType as ArrowType, DurationMicrosecondType, Field as ArrowField, Schema as ArrowSchema,
 };
 use arrow::error::ArrowError;
-use arrow::util::display::FormatOptions;
-use arrow::util::pretty::pretty_format_batches_with_options;
 use biggo_plan::{
-    AggCall, AggFn, ColType, CsvOptions, DataType, Expr, ExprKind, Field, Memory, Plan, Scalar,
-    ScalarFn, Schema, describe_schema, histogram_schema, shown_path,
+    AggCall, AggFn, ColType, CsvOptions, DataType, Expr, ExprKind, Field, Memory, Origin, Plan,
+    Scalar, ScalarFn, Schema, describe_schema,
 };
 use encoding_rs::{EncoderResult, Encoding};
 use parquet::arrow::ArrowWriter;
@@ -45,24 +65,97 @@ use parquet::basic::Compression;
 use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
 
+use crate::draft::Draft;
+
 /// An error that stops a query.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Error(pub String);
+pub struct Error {
+    pub message: String,
+    /// The part of the program that asks for what cannot be done, where one is to blame.
+    pub origin: Origin,
+    /// What else helps to find the cause, such as the row.
+    pub notes: Vec<String>,
+    /// Whether it is about many rows together, so that no one of them is to blame.
+    pub(crate) of_many: bool,
+}
+
+impl Error {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            origin: Origin::default(),
+            notes: Vec::new(),
+            of_many: false,
+        }
+    }
+
+    /// The texts of a column are held in one piece for each batch of rows, up to 2 GB.
+    pub(crate) fn too_much_text() -> Self {
+        let message = format!(
+            "the texts of a column take more than 2 GB in a few rows ({} at most), which is too \
+             much to hold together",
+            scan::BATCH_ROWS
+        );
+        Self {
+            of_many: true,
+            ..Self::new(message)
+        }
+    }
+
+    /// Lays the error to what is written at `origin`, unless something inside it is to blame.
+    pub(crate) fn at(self, origin: Origin) -> Self {
+        match self.origin.span {
+            Some(_) => self,
+            None => Self { origin, ..self },
+        }
+    }
+}
+
+/// Stack for each of the threads that work on the rows of a query. They recurse along the
+/// nesting of an expression, and a sum of many terms or a `match` with many arms nests deeply.
+/// Only what is used takes memory.
+const WORKER_STACK: usize = 64 << 20;
+
+/// Sets up the threads that queries run on. It does nothing after the first time, or when the
+/// program that uses this library has set up its own.
+pub fn start_workers() {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let threads = rayon::ThreadPoolBuilder::new().stack_size(WORKER_STACK);
+        let _ = threads.build_global();
+    });
+}
 
 /// Opens a file to read. `shown` is its name in messages. That there is no such file is
 /// said in the same words on every system, and not in those of the system.
 pub(crate) fn open(path: &Path, shown: &str) -> Result<File> {
     File::open(path).map_err(|err| match err.kind() {
-        std::io::ErrorKind::NotFound => {
-            Error(format!("cannot open {shown}: there is no such file"))
-        }
-        _ => Error(format!("cannot open {shown}: {err}")),
+        std::io::ErrorKind::NotFound => no_such_file(path, shown),
+        _ => Error::new(format!("cannot open {shown}: {err}")),
     })
+}
+
+pub(crate) fn no_such_file(path: &Path, shown: &str) -> Error {
+    let place = looked_in(path, shown);
+    Error::new(format!("cannot open {shown}: there is no such file{place}"))
+}
+
+/// Where a file was looked for, unless `shown`, its name in messages, says so already. The
+/// paths in a program start at the folder of the program, wherever it is run from.
+pub(crate) fn looked_in(path: &Path, shown: &str) -> String {
+    let path = biggo_plan::shown_path(path);
+    match path
+        .strip_suffix(shown)
+        .map(|path| path.trim_end_matches('/'))
+    {
+        None | Some("") => String::new(),
+        Some(folder) => format!(" in `{folder}`, the folder of the program"),
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -71,21 +164,29 @@ impl std::error::Error for Error {}
 impl From<ArrowError> for Error {
     fn from(err: ArrowError) -> Self {
         match err {
-            ArrowError::DivideByZero => Error("division by zero".into()),
-            ArrowError::ArithmeticOverflow(_) => Error("integer overflow".into()),
-            ArrowError::ComputeError(message) => Error(message),
-            other => Error(other.to_string()),
+            ArrowError::DivideByZero => Error::new("division by zero"),
+            ArrowError::ArithmeticOverflow(_) => Error::new("integer overflow"),
+            ArrowError::ComputeError(message) => Error::new(message),
+            ArrowError::OffsetOverflowError(_) => Error::too_much_text(),
+            other => Error::new(other.to_string()),
         }
     }
 }
 
 impl From<ParquetError> for Error {
     fn from(err: ParquetError) -> Self {
-        Error(err.to_string())
+        Error::new(err.to_string())
     }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// The values of work that was done on several cores at once, or the error of the first part
+/// that failed. A parallel `collect` into a `Result` would give whichever error came first in
+/// time, so that a program could stop with another message on every run.
+fn in_order<T>(parts: Vec<Result<T>>) -> Result<Vec<T>> {
+    parts.into_iter().collect()
+}
 
 /// The output of an operator, a batch at a time.
 pub type BatchIter = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
@@ -99,10 +200,16 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
         Plan::Memory(memory) => {
             let batches = memory.data.downcast_ref::<Vec<RecordBatch>>();
             let batches =
-                batches.ok_or_else(|| Error("internal error: foreign table data".into()))?;
-            Box::new(batches.clone().into_iter().map(Ok))
+                batches.ok_or_else(|| Error::new("internal error: foreign table data"))?;
+            Box::new(batches.clone().into_iter().flat_map(ops::slices))
         }
-        Plan::Filter { input, predicate } => ops::filter(execute(input)?, predicate.clone()),
+        Plan::Filter { input, predicate } => {
+            let rows = match &**input {
+                Plan::Window { .. } => run_window(input, Some(predicate))?,
+                _ => execute(input)?,
+            };
+            ops::filter(rows, predicate.clone())
+        }
         Plan::Project {
             input,
             columns,
@@ -113,8 +220,8 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
         }
         Plan::Limit { input, skip, fetch } => ops::limit(execute(input)?, *skip, *fetch),
         Plan::Group { .. } => {
-            return Err(Error(
-                "a grouped table has no rows of its own; call `agg` on it".into(),
+            return Err(Error::new(
+                "a grouped table has no rows of its own; call `agg` on it",
             ));
         }
         Plan::Aggregate {
@@ -124,22 +231,14 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
             schema,
         } => aggregate::aggregate(execute(input)?, keys, aggs, schema)?,
         Plan::Join(join) => join::join(execute(&join.left)?, execute(&join.right)?, join)?,
-        Plan::Window {
-            input,
-            partition,
-            order,
-            funcs,
-            schema,
-        } => {
-            let rows = execute(input)?;
-            window::window(rows, partition, order, funcs, &input.schema(), schema)?
-        }
+        Plan::Window { .. } => run_window(plan, None)?,
+        // Each input is run when the rows of those before it are used up, so that only one
+        // of them is in memory at a time.
         Plan::Union { inputs } => {
-            let mut parts = Vec::with_capacity(inputs.len());
-            for input in inputs {
-                parts.push(execute(input)?);
-            }
-            Box::new(parts.into_iter().flatten())
+            let inputs = inputs.clone().into_iter();
+            Box::new(inputs.flat_map(|input| {
+                execute(&input).unwrap_or_else(|err| Box::new(std::iter::once(Err(err))))
+            }))
         }
         Plan::Unpivot {
             input,
@@ -153,6 +252,30 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
             separator,
         } => ops::explode(execute(input)?, column.clone(), separator.clone()),
     })
+}
+
+/// Runs a window operation, of whose rows only those that pass `condition` are wanted.
+fn run_window(plan: &Plan, condition: Option<&Expr>) -> Result<BatchIter> {
+    let Plan::Window {
+        input,
+        partition,
+        order,
+        funcs,
+        schema,
+    } = plan
+    else {
+        return Err(Error::new("internal error: not a window"));
+    };
+    let over = window::Over {
+        partition: partition.clone(),
+        order: order.clone(),
+    };
+    let input_schema = input.schema();
+    let mut rows = execute(input)?;
+    if let Some(condition) = condition {
+        rows = window::first_of_each(rows, &over, funcs, condition)?;
+    }
+    window::window(rows, &over, funcs, &input_schema, schema)
 }
 
 /// Rewrites `plan` into a cheaper equivalent.
@@ -178,9 +301,18 @@ pub fn materialize(plan: &Arc<Plan>) -> Result<Plan> {
     Ok(memory(plan.schema(), collect(plan)?))
 }
 
-pub fn count(plan: &Arc<Plan>) -> Result<usize> {
-    let batches = execute(&optimize(plan))?;
-    batches.map(|batch| Ok(batch?.num_rows())).sum()
+/// The plan that counts the rows of `plan`. As it asks for no column of them, a file is read
+/// only as far as the steps before the count need it.
+pub fn count_plan(plan: &Arc<Plan>) -> Arc<Plan> {
+    let count = agg(AggFn::Count, None, ColType::required(DataType::Int));
+    aggregate_plan(plan, vec![("count".into(), count)])
+}
+
+pub fn count(plan: &Arc<Plan>) -> Result<i64> {
+    match to_rows(&count_plan(plan))?.pop().as_deref() {
+        Some([Scalar::Int(rows)]) => Ok(*rows),
+        _ => Err(Error::new("internal error: no row count")),
+    }
 }
 
 /// Runs `plan` and returns its rows as lists of values, in column order.
@@ -207,127 +339,6 @@ pub fn from_rows(schema: &Arc<Schema>, rows: &[Vec<Scalar>]) -> Result<Plan> {
     }
     let batch = convert::batch(schema, columns, rows.len())?;
     Ok(memory(schema.clone(), vec![batch]))
-}
-
-/// Replaces the columns whose values Arrow would print differently from the rest of the
-/// language, decimals, datetimes, and durations, by their text.
-fn printable(batch: &RecordBatch) -> Result<RecordBatch> {
-    let schema = batch.schema();
-    let mut fields = Vec::with_capacity(batch.num_columns());
-    let mut columns = Vec::with_capacity(batch.num_columns());
-    for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        match field.data_type() {
-            ArrowType::Decimal128(..) | ArrowType::Duration(_) | ArrowType::Timestamp(..) => {
-                fields.push(ArrowField::new(field.name(), ArrowType::Utf8, true));
-                columns.push(expr::to_strings(column)?);
-            }
-            _ => {
-                fields.push(field.as_ref().clone());
-                columns.push(column.clone());
-            }
-        }
-    }
-    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-    let schema = Arc::new(ArrowSchema::new(fields));
-    Ok(RecordBatch::try_new_with_options(
-        schema, columns, &options,
-    )?)
-}
-
-/// Runs `plan` and draws its first `max_rows` rows as a text table.
-pub fn format_table(plan: &Arc<Plan>, max_rows: usize) -> Result<String> {
-    let preview = Arc::new(Plan::Limit {
-        input: plan.clone(),
-        skip: 0,
-        fetch: Some(max_rows.saturating_add(1)),
-    });
-    let mut batches = collect(&preview)?;
-    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    if rows > max_rows {
-        let all = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
-        batches = vec![all.slice(0, max_rows)];
-    }
-    if batches.is_empty() {
-        let schema = convert::arrow_schema(&plan.schema());
-        batches.push(RecordBatch::new_empty(schema));
-    }
-    let batches = batches.iter().map(printable).collect::<Result<Vec<_>>>()?;
-    let options = FormatOptions::default().with_null("null");
-    let mut text = pretty_format_batches_with_options(&batches, &options)?.to_string();
-    text.push('\n');
-    if rows > max_rows {
-        text.push_str(&match max_rows {
-            0 => "... its rows are not shown\n".to_string(),
-            1 => "... only the first row is shown\n".to_string(),
-            shown => format!("... only the first {shown} rows are shown\n"),
-        });
-    }
-    Ok(text)
-}
-
-/// A file that is written under another name, and takes its own only once it is whole. A
-/// query that fails then leaves the file that was there as it was, and a query can replace a
-/// file that it is still reading.
-struct Draft {
-    written: PathBuf,
-    wanted: PathBuf,
-    kept: bool,
-}
-
-impl Draft {
-    /// Opens a file to write what `path` is to hold.
-    fn create(path: &Path) -> Result<(File, Draft)> {
-        let refuse =
-            |err: std::io::Error| Error(format!("cannot write {}: {err}", shown_path(path)));
-        let existing = std::fs::metadata(path).ok();
-        // Only a regular file is replaced. Anything else, such as a terminal or a pipe, is
-        // written to as it is.
-        if existing
-            .as_ref()
-            .is_some_and(|existing| !existing.is_file())
-        {
-            let draft = Draft {
-                written: path.to_path_buf(),
-                wanted: path.to_path_buf(),
-                kept: true,
-            };
-            return Ok((File::create(path).map_err(refuse)?, draft));
-        }
-        // What a link points to is replaced, not the link.
-        let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let name = wanted.file_name().unwrap_or_default().to_string_lossy();
-        let written = wanted.with_file_name(format!(".{name}.{}.partial", std::process::id()));
-        let file = File::create(&written).map_err(refuse)?;
-        if let Some(existing) = existing {
-            // Failing to keep the permissions of the old file is no reason not to write.
-            let _ = std::fs::set_permissions(&written, existing.permissions());
-        }
-        let draft = Draft {
-            written,
-            wanted,
-            kept: false,
-        };
-        Ok((file, draft))
-    }
-
-    /// Gives the file its own name, in place of the file that had it.
-    fn keep(mut self) -> Result<()> {
-        if !self.kept {
-            std::fs::rename(&self.written, &self.wanted).map_err(|err| {
-                Error(format!("cannot write {}: {err}", shown_path(&self.wanted)))
-            })?;
-            self.kept = true;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Draft {
-    fn drop(&mut self) {
-        if !self.kept {
-            let _ = std::fs::remove_file(&self.written);
-        }
-    }
 }
 
 /// Gives the columns of a batch the form they have in a text file, which is the form the
@@ -361,13 +372,13 @@ fn for_text_file(batch: &RecordBatch) -> Result<RecordBatch> {
     )?)
 }
 
-pub fn write_csv(plan: &Arc<Plan>, path: &Path, options: CsvOptions) -> Result<()> {
-    let (file, draft) = Draft::create(path)?;
-    csv_into(plan, path, file, options)?;
+pub fn write_csv(plan: &Arc<Plan>, target: &Target, options: CsvOptions) -> Result<()> {
+    let (file, draft) = Draft::create(target)?;
+    csv_into(plan, target, file, options)?;
     draft.keep()
 }
 
-fn csv_into(plan: &Arc<Plan>, path: &Path, file: File, options: CsvOptions) -> Result<()> {
+fn csv_into(plan: &Arc<Plan>, target: &Target, file: File, options: CsvOptions) -> Result<()> {
     let batches = execute(&optimize(plan))?;
     let builder = arrow::csv::WriterBuilder::new()
         .with_header(true)
@@ -388,10 +399,9 @@ fn csv_into(plan: &Arc<Plan>, path: &Path, file: File, options: CsvOptions) -> R
             let mut text = text.lock().expect("the writer does not panic");
             let bytes = encode(&String::from_utf8_lossy(&text), encoding).map_err(|c| {
                 let name = encoding.name().to_ascii_lowercase();
-                Error(format!("{c:?} cannot be written as {name}"))
+                Error::new(format!("{c:?} cannot be written as {name}"))
             })?;
-            let written = file.write_all(&bytes);
-            written.map_err(|err| Error(format!("cannot write {}: {err}", shown_path(path))))?;
+            file.write_all(&bytes).map_err(|err| target.refuse(err))?;
             text.clear();
         }
         Ok(())
@@ -453,8 +463,8 @@ fn encode(text: &str, encoding: &'static Encoding) -> std::result::Result<Vec<u8
 }
 
 /// Writes one JSON object per row, a row per line.
-pub fn write_json(plan: &Arc<Plan>, path: &Path) -> Result<()> {
-    let (file, draft) = Draft::create(path)?;
+pub fn write_json(plan: &Arc<Plan>, target: &Target) -> Result<()> {
+    let (file, draft) = Draft::create(target)?;
     let mut writer = arrow::json::LineDelimitedWriter::new(file);
     for batch in execute(&optimize(plan))? {
         writer.write_batches(&[&for_text_file(&batch?)?])?;
@@ -464,14 +474,14 @@ pub fn write_json(plan: &Arc<Plan>, path: &Path) -> Result<()> {
     draft.keep()
 }
 
-pub fn write_parquet(plan: &Arc<Plan>, path: &Path) -> Result<()> {
+pub fn write_parquet(plan: &Arc<Plan>, target: &Target) -> Result<()> {
     let schema = convert::arrow_schema(&plan.schema());
     let properties = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         // Row groups are the units a reader can work on in parallel.
         .set_max_row_group_row_count(Some(128 << 10))
         .build();
-    let (file, draft) = Draft::create(path)?;
+    let (file, draft) = Draft::create(target)?;
     let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(properties))?;
     for batch in execute(&optimize(plan))? {
         // The file declares which columns may hold nulls; batches are looser about it.
@@ -492,9 +502,9 @@ fn sql_name(name: &str) -> String {
 /// Writes the rows of `plan` as a table of a SQLite database, in place of the table of that
 /// name if the database has one; the database is created if it does not exist. Dates,
 /// datetimes, and decimals are stored as text, and durations as seconds.
-pub fn write_sqlite(plan: &Arc<Plan>, path: &Path, table: &str) -> Result<()> {
+pub fn write_sqlite(plan: &Arc<Plan>, target: &Target, table: &str) -> Result<()> {
     use rusqlite::types::Value;
-    let fail = |err: rusqlite::Error| Error(format!("{}: {err}", shown_path(path)));
+    let fail = |err: rusqlite::Error| target.refuse(err);
     let schema = plan.schema();
     let columns = schema.fields.iter().map(|field| {
         let kind = match field.ty.dtype {
@@ -508,7 +518,7 @@ pub fn write_sqlite(plan: &Arc<Plan>, path: &Path, table: &str) -> Result<()> {
     let columns: Vec<String> = columns.collect();
     // The query may read the very table it replaces, so it runs to its end first.
     let batches = collect(plan)?;
-    let mut connection = rusqlite::Connection::open(path).map_err(fail)?;
+    let mut connection = rusqlite::Connection::open(&target.path).map_err(fail)?;
     let transaction = connection.transaction().map_err(fail)?;
     let drop = format!("DROP TABLE IF EXISTS {}", sql_name(table));
     transaction.execute(&drop, []).map_err(fail)?;
@@ -555,24 +565,29 @@ fn agg(func: AggFn, arg: Option<Expr>, ty: ColType) -> AggCall {
         arg,
         arg2: None,
         ty,
+        origin: Origin::default(),
     }
 }
 
-/// Runs `aggs` over all of `plan` as one group and returns the single row of results.
-fn aggregate_all(plan: &Arc<Plan>, aggs: Vec<(Arc<str>, AggCall)>) -> Result<Vec<Scalar>> {
+/// `aggs` over all of `plan` as one group.
+fn aggregate_plan(plan: &Arc<Plan>, aggs: Vec<(Arc<str>, AggCall)>) -> Arc<Plan> {
     let fields = aggs
         .iter()
         .map(|(name, call)| Field::new(name.clone(), call.ty));
     let schema = Arc::new(Schema::new(fields.collect()));
-    let aggregate = Arc::new(Plan::Aggregate {
+    Arc::new(Plan::Aggregate {
         input: plan.clone(),
         keys: Vec::new(),
         aggs,
         schema,
-    });
-    let mut rows = to_rows(&aggregate)?;
+    })
+}
+
+/// Runs `aggs` over all of `plan` as one group and returns the single row of results.
+fn aggregate_all(plan: &Arc<Plan>, aggs: Vec<(Arc<str>, AggCall)>) -> Result<Vec<Scalar>> {
+    let mut rows = to_rows(&aggregate_plan(plan, aggs))?;
     rows.pop()
-        .ok_or_else(|| Error("internal error: an aggregate without a row".into()))
+        .ok_or_else(|| Error::new("internal error: an aggregate without a row"))
 }
 
 /// Summarizes each column of `plan`: how many values and nulls it has and, for numbers, their
@@ -609,12 +624,12 @@ pub fn describe(plan: &Arc<Plan>) -> Result<Plan> {
     }
     let mut results = aggregate_all(plan, aggs)?.into_iter();
     let Some(Scalar::Int(total)) = results.next() else {
-        return Err(Error("internal error: no row count".into()));
+        return Err(Error::new("internal error: no row count"));
     };
     let mut rows = Vec::with_capacity(schema.fields.len());
     for field in &schema.fields {
         let Some(Scalar::Int(count)) = results.next() else {
-            return Err(Error("internal error: no value count".into()));
+            return Err(Error::new("internal error: no value count"));
         };
         let mut row = vec![
             Scalar::Str(field.name.clone()),
@@ -629,59 +644,6 @@ pub fn describe(plan: &Arc<Plan>) -> Result<Plan> {
         rows.push(row);
     }
     from_rows(&Arc::new(describe_schema()), &rows)
-}
-
-/// Counts the values of a numeric column in `bins` ranges of equal width between its
-/// smallest and largest value. Nulls are left out.
-pub fn histogram(plan: &Arc<Plan>, column: &str, bins: usize) -> Result<Plan> {
-    let schema = plan.schema();
-    let field = schema.field(column);
-    let field = field.ok_or_else(|| Error(format!("internal error: no column `{column}`")))?;
-    let value = float_of(Expr::column(field.name.clone(), field.ty));
-    let float = ColType::nullable(DataType::Float);
-    let range = aggregate_all(
-        plan,
-        vec![
-            ("min".into(), agg(AggFn::Min, Some(value.clone()), float)),
-            ("max".into(), agg(AggFn::Max, Some(value.clone()), float)),
-        ],
-    )?;
-    let output = Arc::new(histogram_schema());
-    let (Scalar::Float(min), Scalar::Float(max)) = (&range[0], &range[1]) else {
-        return from_rows(&output, &[]);
-    };
-    let (min, max) = (*min, *max);
-    // When every value is the same there is nothing to divide: one bin holds them all.
-    let bins = if min == max { 1 } else { bins.max(1) };
-    let width = (max - min) / bins as f64;
-
-    let values = Arc::new(Plan::Project {
-        input: plan.clone(),
-        columns: vec![("value".into(), value.clone())],
-        schema: Arc::new(Schema::new(vec![Field::new("value", value.ty)])),
-    });
-    let mut counts = vec![0i64; bins];
-    for batch in execute(&optimize(&values))? {
-        let batch = batch?;
-        let floats = batch.column(0).as_primitive::<Float64Type>();
-        for value in floats.iter().flatten() {
-            // The largest value belongs to the last bin, not to one past it.
-            let bin = match width > 0.0 {
-                true => ((value - min) / width) as usize,
-                false => 0,
-            };
-            counts[bin.min(bins - 1)] += 1;
-        }
-    }
-    let rows = counts.into_iter().enumerate().map(|(bin, count)| {
-        let start = min + width * bin as f64;
-        let end = match bin + 1 == bins {
-            true => max,
-            false => min + width * (bin + 1) as f64,
-        };
-        vec![Scalar::Float(start), Scalar::Float(end), Scalar::Int(count)]
-    });
-    from_rows(&output, &rows.collect::<Vec<_>>())
 }
 
 /// A batch of one row and no columns, to evaluate expressions that read no column.

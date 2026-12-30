@@ -22,6 +22,15 @@
 (|> sales (call join other (how: "cross") (on: region)))
 (|> sales (call join sales (how: "cross")))
 (|> sales (call join other (how: "sideways")))
+(|> sales (call join other (on: (== region area))))
+(|> sales
+  (call join other
+    (on: (list region (and (== area region) (== region region))))))
+(|> sales (call join other (on: (< region area))))
+(|> sales (call join other (on: region)))
+(|> sales (call join other (on: area)))
+(|> sales (call join other (on: regoin)))
+(|> sales (call join sales (on: "region")))
 (|> sales (call tail))
 (|> sales (call tail "2"))
 (|> sales (call sample))

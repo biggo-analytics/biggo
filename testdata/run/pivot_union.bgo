@@ -1,0 +1,18 @@
+// Results that depend on which rows, and which table, a value comes from.
+
+type Sale = { region: string, product: string, day: date, units: int }
+let sales: table<Sale> = from_rows([
+  { region: "north", product: "widget", day: @2026-01-05, units: 10 },
+  { region: "north", product: "gadget", day: @2026-01-06, units: 30 },
+  { region: "south", product: "widget", day: @2026-01-07, units: 12 },
+  { region: "south", product: "widget", day: @2026-01-08, units: 2 },
+])
+// The day with the most units is looked for among the rows of the product alone.
+print(sales |> group(region) |> pivot(product, ["widget", "gadget"], best = arg_max(day, units), worst = arg_min(day, units)))
+
+// A column of a union can be null if it can be in any of the tables.
+type Line = { id: int, note: string? }
+let one = from_rows([{ id: 1, note: "a" }])
+let other: table<Line> = from_rows([{ id: 2, note: null }, { id: 3, note: "c" }])
+write_parquet(union(one, other), "out/union.parquet")
+print(read_parquet<Line>("out/union.parquet"))

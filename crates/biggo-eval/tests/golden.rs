@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use biggo_eval::Session;
+use biggo_eval::{Outcome, Session};
 use biggo_syntax::shown_path;
 
 fn testdata() -> PathBuf {
@@ -28,14 +28,18 @@ fn run(path: &Path, source: &str, explain: bool) -> String {
     let name = shown_path(path.strip_prefix(&root).unwrap());
     let mut session = Session::new(Vec::new());
     // Paths in a program are relative to the program's own directory.
-    session.vm().set_base_dir(path.parent().unwrap());
+    let folder = path.parent().unwrap();
+    session.vm().set_base_dir(folder);
     session.vm().set_explain(explain);
-    let result = session.run(&name, source, false);
+    let result = session.run(&name, source, Outcome::Unused);
     let mut output = String::from_utf8(std::mem::take(session.vm().output())).unwrap();
     if let Err(failure) = result {
         output.push_str(&failure.render());
     }
-    output
+    // What is said of a file that is not there names this directory, which is elsewhere on
+    // every machine.
+    let shown = shown_path(folder.strip_prefix(&root).unwrap());
+    output.replace(&shown_path(folder), &shown)
 }
 
 /// Compares `actual` with the snapshot file, or rewrites the file when `BIGGO_BLESS` is set.

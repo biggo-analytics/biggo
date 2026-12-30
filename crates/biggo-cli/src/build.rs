@@ -2,9 +2,11 @@
 //! program in a block of bytes reserved inside it; an executable that finds a program there
 //! runs it instead of reading a command line.
 
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use biggo_eval::{Session, normalize};
+use biggo_exec::{Target, write_file};
 use biggo_syntax::shown_path;
 
 /// The size of the reserved block, which bounds the size of an embedded program.
@@ -70,9 +72,37 @@ fn path_from(base: &Path, path: &Path) -> PathBuf {
     up.chain(path).collect()
 }
 
-/// Writes an executable to `output` that runs the program at `path`.
-pub fn build(path: &str, output: &str) -> Result<(), String> {
+/// Where in the file of a biggo executable the block is. A file that has more than one place
+/// like it, or none, is something else.
+fn block_of(executable: &[u8]) -> Option<usize> {
+    let marker = &payload()[..MAGIC.len()];
+    let mut places = executable
+        .windows(MAGIC.len())
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == marker);
+    match (places.next(), places.next()) {
+        (Some((start, _)), None) if executable.len() - start >= CAPACITY => Some(start),
+        _ => None,
+    }
+}
+
+/// Whether the file at `path` is an executable that `build` made: one that holds a program.
+fn is_built(path: &str) -> bool {
+    std::fs::read(path).is_ok_and(|file| {
+        block_of(&file).is_some_and(|start| file[start + MAGIC.len()..start + HEADER] != [0; 8])
+    })
+}
+
+/// Writes an executable that runs the program at `path`: to `output`, or else to a file in the
+/// current directory that has the name of the program.
+pub fn build(path: &str, output: Option<&str>) -> Result<(), String> {
     let shown = shown_path(path);
+    let own_name = || match Path::new(path).file_stem() {
+        Some(stem) => stem.to_string_lossy().into_owned(),
+        None => "program".into(),
+    };
+    let named = output.is_some();
+    let output = &*output.map_or_else(own_name, String::from);
     let source =
         std::fs::read_to_string(path).map_err(|err| format!("cannot read {shown}: {err}"))?;
     // An executable that cannot run is of no use: check the program first.
@@ -91,6 +121,24 @@ pub fn build(path: &str, output: &str) -> Result<(), String> {
     let name = Path::new(path)
         .file_name()
         .map_or(path.into(), |name| name.to_string_lossy());
+    // The program is worth more than the executable that would take its place.
+    let same = |other: &Path| match (std::fs::canonicalize(output), std::fs::canonicalize(other)) {
+        (Ok(output), Ok(other)) => output == other,
+        _ => false,
+    };
+    if same(Path::new(path)) || session.imported().any(same) {
+        return Err(format!(
+            "{} is part of the program; name another file for the executable with `-o`",
+            shown_path(output)
+        ));
+    }
+    if !named && std::fs::symlink_metadata(output).is_ok() && !is_built(output) {
+        return Err(format!(
+            "{} is there already, and `biggo build` did not make it; name the file for the \
+             executable with `-o`",
+            shown_path(output)
+        ));
+    }
     // The files the program imports go into the executable with it.
     let mut files = vec![(name.to_string(), source)];
     let mut imported: Vec<&Path> = session.imported().collect();
@@ -121,41 +169,39 @@ pub fn build(path: &str, output: &str) -> Result<(), String> {
         .map_err(|err| format!("cannot find the biggo executable: {err}"))?;
     let mut executable =
         std::fs::read(&tool).map_err(|err| format!("cannot read {}: {err}", shown_path(&tool)))?;
-    let marker = &payload()[..MAGIC.len()];
-    let mut places = executable
-        .windows(MAGIC.len())
-        .enumerate()
-        .filter(|(_, bytes)| *bytes == marker);
-    let (Some((start, _)), None) = (places.next(), places.next()) else {
+    let Some(start) = block_of(&executable) else {
         return Err("this biggo executable has no room for a program; reinstall biggo".into());
     };
     let length = (program.len() as u64).to_le_bytes();
     executable[start + MAGIC.len()..start + HEADER].copy_from_slice(&length);
     executable[start + HEADER..start + HEADER + program.len()].copy_from_slice(&program);
 
-    std::fs::write(output, executable)
-        .map_err(|err| format!("cannot write {}: {err}", shown_path(output)))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let executable = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(output, executable)
-            .map_err(|err| format!("cannot make {output} executable: {err}"))?;
-    }
-    // macOS refuses to run an executable whose contents no longer match its signature.
-    #[cfg(target_os = "macos")]
-    {
-        let signed = std::process::Command::new("codesign")
-            .args(["--force", "--sign", "-", output])
-            .output();
-        match signed {
-            Ok(result) if result.status.success() => {}
-            Ok(result) => {
-                let reason = String::from_utf8_lossy(&result.stderr);
-                return Err(format!("cannot sign {output}: {}", reason.trim()));
+    let target = Target::new(output, output);
+    // The name goes into the signature.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    let program = Path::new(output).file_name().unwrap_or_default();
+    write_file(&target, |mut file, path| -> Result<(), String> {
+        file.write_all(&executable).map_err(|err| err.to_string())?;
+        // macOS refuses to run an executable whose contents no longer match its signature.
+        #[cfg(target_os = "macos")]
+        {
+            let signed = std::process::Command::new("codesign")
+                .args(["--force", "--sign", "-", "--identifier"])
+                .args([program, path.as_os_str()])
+                .output()
+                .map_err(|err| format!("codesign, which signs it, does not run: {err}"))?;
+            if !signed.status.success() {
+                let reason = String::from_utf8_lossy(&signed.stderr);
+                return Err(format!("codesign cannot sign it: {}", reason.trim()));
             }
-            Err(err) => return Err(format!("cannot run codesign to sign {output}: {err}")),
         }
-    }
-    Ok(())
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(path, executable).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    })
+    .map_err(|err| err.to_string())
 }

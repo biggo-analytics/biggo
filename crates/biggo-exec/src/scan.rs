@@ -3,56 +3,50 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::Cursor;
+use std::io::Read as _;
 use std::ops::{Deref, Range};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, DurationMicrosecondArray, RecordBatch, StringArray};
-use arrow::compute::{CastOptions, cast_with_options, filter_record_batch};
-use arrow::csv::ReaderBuilder;
+use arrow::array::{
+    Array, ArrayRef, ArrowPrimitiveType, AsArray, BooleanArray, Decimal128Array,
+    DurationMicrosecondArray, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    new_null_array,
+};
+use arrow::compute::{CastOptions, and_kleene, cast_with_options, filter_record_batch};
 use arrow::datatypes::{
-    DataType as ArrowType, Field as ArrowField, Float64Type, Schema as ArrowSchema, SchemaRef,
+    DataType as ArrowType, Decimal128Type, Float32Type, Float64Type, Int64Type, TimeUnit,
 };
-use biggo_plan::Date;
+use biggo_plan::read::{self, Read, Unread};
 use biggo_plan::{
-    ColType, DataType, Expr, Field, Format, Scalar, Scan, Schema, scalar, shown_path,
-};
-use memmap2::Mmap;
-use parquet::arrow::ProjectionMask;
-use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+    ColType, DataType, Expr, Field, Format, Quoted, Scalar, Scan, Schema, Zone, shown_path,
 };
 use rayon::prelude::*;
-use regex::Regex;
 
-use crate::convert::{arrow_type, batch as make_batch, scalars_to_array};
-use crate::expr::eval_array;
-use crate::{BatchIter, Error, Result};
+use crate::convert::{arrow_type, batch as make_batch, decimals, scalars_to_array};
+use crate::expr::{eval_array, to_strings};
+use crate::fields::{Bad, Fault, Notation, Nulls, Plainly, Texts, checked, column};
+use crate::guard::guarded;
+use crate::mapped::Mapped;
+use crate::{BatchIter, Error, Result, csv, json, parts, stop};
 
 /// Rows per batch. Large enough that per-batch overhead is small, small enough that a batch
 /// of a few columns stays in the cache.
 pub const BATCH_ROWS: usize = 32_768;
 
-/// The size of the pieces a CSV file is cut into. It does not depend on the number of cores,
-/// so that a query sees the same batches, and gives the same result, on every machine.
-const PIECE_BYTES: usize = 2 << 20;
+/// The size of the pieces a text file is cut into. It does not depend on the number of
+/// cores, so that a query sees the same batches, and gives the same result, on every machine.
+pub(crate) const PIECE_BYTES: usize = 2 << 20;
 
 pub fn scan(scan: &Scan) -> Result<BatchIter> {
-    let mut pieces: Vec<Piece> = Vec::new();
-    for file in files(scan)? {
-        let shape = Arc::new(Shape::new(&file));
-        pieces.extend(match scan.format {
-            Format::Csv => csv_pieces(&file, &shape)?,
-            Format::Parquet => parquet_pieces(&file, &shape)?,
-            Format::Json => json_pieces(&file, &shape)?,
-            Format::Sqlite => sqlite_pieces(&file, &shape)?,
-            Format::Excel => crate::excel::pieces(&file, &shape)?,
-            Format::Postgres => crate::database::pieces(&file, &shape)?,
-            Format::Mysql => crate::database::mysql_pieces(&file, &shape)?,
-        });
-    }
+    let mut files = files(scan)?.into_iter();
+    // The first file is opened now, and each of the others when the reader gets to it.
+    let first = pieces(&files.next().expect("a scan has a file"))?;
+    let rest = files.flat_map(|file| {
+        pieces(&file).unwrap_or_else(|err| Box::new(std::iter::once(failed(err))))
+    });
     Ok(Box::new(ScanIter {
-        pieces: pieces.into_iter(),
+        pieces: Box::new(first.chain(rest)),
         ready: VecDeque::new(),
         error: None,
         remaining: scan.limit,
@@ -65,22 +59,61 @@ pub fn scan(scan: &Scan) -> Result<BatchIter> {
     }))
 }
 
-/// The files that a scan reads, each as a scan of its own: the file at the path, or, when
-/// there is none and the path has `*`, `?` or `[`, the files that it matches as a pattern.
-/// They come in the order of their names, so that a query reads them the same way each time.
+/// The pieces of one file.
+fn pieces(scan: &Scan) -> Result<Pieces> {
+    let shape = Arc::new(Shape::new(scan));
+    let pieces = guarded(&shape.file, || match scan.format {
+        Format::Csv => csv::pieces(scan, &shape),
+        Format::Parquet => parts::pieces(scan, &shape),
+        Format::Json => json::pieces(scan, &shape),
+        Format::Sqlite => sqlite_pieces(scan, &shape),
+        Format::Excel => crate::excel::pieces(scan, &shape),
+        Format::Postgres => crate::database::pieces(scan, &shape),
+        Format::Mysql => crate::database::mysql_pieces(scan, &shape),
+    })?;
+    Ok(Box::new(pieces.map(move |piece| {
+        let shape = shape.clone();
+        Box::new(move |batches: &mut Vec<_>| guarded(&shape.file, || piece(batches))) as Piece
+    })))
+}
+
+/// The files that a scan reads, each as a scan of its own: the file at the path, or those that
+/// match it as a pattern.
 fn files(scan: &Scan) -> Result<Vec<Scan>> {
-    let pattern = scan.path.to_string_lossy();
-    let one = matches!(
+    let database = matches!(
         scan.format,
         Format::Sqlite | Format::Postgres | Format::Mysql
-    ) || !pattern.contains(['*', '?', '['])
-        || scan.path.exists();
-    if one {
+    );
+    let found = match database {
+        true => None,
+        false => matching(&scan.path, &scan.display_path)?,
+    };
+    let Some(found) = found else {
         return Ok(vec![scan.clone()]);
+    };
+    let files = found.into_iter().map(|(path, shown)| Scan {
+        path,
+        display_path: shown.into(),
+        ..scan.clone()
+    });
+    Ok(files.collect())
+}
+
+/// The files that match `path` as a pattern, which `*`, `?` or `[` make it unless there is a
+/// file of that name, each with what messages call it. They come in the order of their names, so
+/// that a query reads them the same way each time. `None` if the path is no pattern.
+pub(crate) fn matching(path: &Path, shown: &str) -> Result<Option<Vec<(PathBuf, String)>>> {
+    let pattern = path.to_string_lossy();
+    if !pattern.contains(['*', '?', '[']) || path.exists() {
+        return Ok(None);
     }
-    let shown = &*scan.display_path;
-    let matches = glob::glob(&pattern)
-        .map_err(|err| Error(format!("{shown:?} is not a pattern for files: {}", err.msg)))?;
+    let matches = glob::glob(&pattern).map_err(|err| {
+        Error::new(format!(
+            "{} is not a pattern for files: {}",
+            Quoted(shown),
+            err.msg
+        ))
+    })?;
     // A file is named as the program names the pattern: without the folder of the program.
     let folder = match shown_path(&*pattern).ends_with(shown) {
         true => pattern.len() - shown.len(),
@@ -89,31 +122,39 @@ fn files(scan: &Scan) -> Result<Vec<Scan>> {
     let mut found = Vec::new();
     for path in matches {
         let path =
-            path.map_err(|err| Error(format!("cannot look for {shown}: {}", err.error())))?;
+            path.map_err(|err| Error::new(format!("cannot look for {shown}: {}", err.error())))?;
         if path.is_dir() {
             continue;
         }
-        let display_path = match path.to_string_lossy().get(folder..) {
-            Some(name) => shown_path(name).into(),
-            None => shown_path(&path).into(),
+        let named = match path.to_string_lossy().get(folder..) {
+            Some(name) => shown_path(name),
+            None => shown_path(&path),
         };
-        found.push(Scan {
-            path,
-            display_path,
-            ..scan.clone()
-        });
+        found.push((path, named));
     }
     match found.is_empty() {
-        true => Err(Error(format!("no file matches {shown}"))),
-        false => Ok(found),
+        true => {
+            let place = crate::looked_in(path, shown);
+            Err(Error::new(format!("no file matches {shown}{place}")))
+        }
+        false => Ok(Some(found)),
     }
 }
 
-/// A part of a file that can be decoded independently of the others.
-pub(crate) type Piece = Box<dyn FnOnce() -> Result<Vec<RecordBatch>> + Send>;
+/// A part of a file that can be decoded independently of the others. It adds its batches to
+/// those it is given; after an error, the batches before it are there.
+pub(crate) type Piece = Box<dyn FnOnce(&mut Vec<RecordBatch>) -> Result<()> + Send>;
+
+/// The pieces of a file in order, which are made as they are asked for.
+pub(crate) type Pieces = Box<dyn Iterator<Item = Piece> + Send>;
+
+/// Stands for a piece that cannot be read.
+pub(crate) fn failed(err: Error) -> Piece {
+    Box::new(|_| Err(err))
+}
 
 struct ScanIter {
-    pieces: std::vec::IntoIter<Piece>,
+    pieces: Pieces,
     ready: VecDeque<RecordBatch>,
     /// The error of a piece, to report once the batches of the pieces before it are given.
     error: Option<Error>,
@@ -139,6 +180,10 @@ impl Iterator for ScanIter {
             if let Some(err) = self.error.take() {
                 return Some(Err(err));
             }
+            if let Err(err) = stop::check() {
+                self.pieces = Box::new(std::iter::empty());
+                return Some(Err(err));
+            }
             let group: Vec<Piece> = self.pieces.by_ref().take(self.group).collect();
             if group.is_empty() {
                 return None;
@@ -147,19 +192,20 @@ impl Iterator for ScanIter {
             // Several pieces are decoded at once, but the reader sees them one after the
             // other: a piece that fails stops the scan only when the reader gets to it,
             // however many cores were decoding ahead.
-            let decoded: Vec<Result<Vec<RecordBatch>>> =
-                group.into_par_iter().map(|piece| piece()).collect();
-            for piece in decoded {
-                match piece {
-                    Ok(batches) => {
-                        let filled = batches.into_iter().filter(|batch| batch.num_rows() > 0);
-                        self.ready.extend(filled);
-                    }
-                    Err(err) => {
-                        self.pieces = Vec::new().into_iter();
-                        self.error = Some(err);
-                        break;
-                    }
+            let decode = |piece: Piece| {
+                let mut batches = Vec::new();
+                let done = piece(&mut batches);
+                (batches, done)
+            };
+            let decoded: Vec<(Vec<RecordBatch>, Result<()>)> =
+                group.into_par_iter().map(decode).collect();
+            for (batches, done) in decoded {
+                let filled = batches.into_iter().filter(|batch| batch.num_rows() > 0);
+                self.ready.extend(filled);
+                if let Err(err) = done {
+                    self.pieces = Box::new(std::iter::empty());
+                    self.error = Some(err);
+                    break;
                 }
             }
         }
@@ -170,21 +216,25 @@ impl Iterator for ScanIter {
 /// types, drops the rows that fail the scan's filters, and keeps the columns asked for.
 pub(crate) struct Shape {
     pub(crate) file: String,
-    format: Format,
+    /// The columns that the program declared.
+    declared: Arc<Schema>,
     /// The declared columns that are read from the file: those produced and those the
     /// filters need.
     pub(crate) read: Schema,
-    /// The columns the filters see: those of `read`, and after them the column that holds
-    /// the name of the file, if it is wanted.
-    whole: Schema,
+    /// The column that holds the name of the file, if it is wanted.
+    name: Option<Field>,
     output: Schema,
-    filters: Vec<Expr>,
+    /// The conditions that every row has to pass which is given on.
+    pub(crate) filters: Vec<Expr>,
+    /// The zone by whose clocks to read times with an offset from UTC.
+    pub(crate) zone: Option<Zone>,
+    limit: Option<usize>,
 }
 
 impl Shape {
     fn new(scan: &Scan) -> Self {
         let wanted = |name: &str| {
-            scan.schema.field(name).is_some()
+            !scan.counted && scan.schema.field(name).is_some()
                 || scan
                     .filters
                     .iter()
@@ -199,124 +249,231 @@ impl Shape {
             .filter(|f| wanted(&f.name))
             .cloned()
             .collect();
-        // The rows of a file are counted by reading something, even if only its name is
-        // wanted.
-        if read.is_empty() {
+        // A Parquet file says how many rows it has. The rows of the others are counted by
+        // reading something of them.
+        if read.is_empty() && scan.format != Format::Parquet {
             read.extend(in_file.first().copied().cloned());
         }
-        let mut whole = read.clone();
-        whole.extend(name.into_iter().filter(|f| wanted(&f.name)).cloned());
         Self {
             file: scan.display_path.to_string(),
-            format: scan.format,
+            declared: scan.declared.clone(),
             read: Schema::new(read),
-            whole: Schema::new(whole),
+            name: name.into_iter().find(|f| wanted(&f.name)).cloned(),
             output: (*scan.schema).clone(),
             filters: scan.filters.clone(),
+            zone: scan.read.zone,
+            limit: scan.limit,
         }
     }
 
-    /// Turns a decoded batch, whose columns are those of `read` in order, into output.
-    pub(crate) fn finish(&self, decoded: &RecordBatch) -> Result<RecordBatch> {
-        let rows = decoded.num_rows();
-        let mut columns = Vec::with_capacity(self.read.fields.len());
-        for (field, column) in self.read.fields.iter().zip(decoded.columns()) {
-            let mut column = column.clone();
-            let ty = arrow_type(field.ty.dtype);
-            let number = matches!(
-                column.data_type(),
-                ArrowType::Int64 | ArrowType::Int32 | ArrowType::Float64 | ArrowType::Float32
-            );
-            // A length of time is written as a number of seconds, which may come as text.
-            if field.ty.dtype == DataType::Duration && column.data_type() == &ArrowType::Utf8 {
-                let options = CastOptions {
-                    safe: false,
-                    ..CastOptions::default()
-                };
-                column =
-                    cast_with_options(&column, &ArrowType::Float64, &options).map_err(|err| {
-                        let problem = match quoted_value(&err.to_string()) {
-                            Some(value) => format!("cannot read '{value}' as a duration"),
-                            None => "holds text that is not a number of seconds".to_string(),
-                        };
-                        Error(format!(
-                            "column `{}` of {}: {problem}",
-                            field.name, self.file
-                        ))
-                    })?;
-            }
-            let number = number || column.data_type() == &ArrowType::Float64;
-            if field.ty.dtype == DataType::Duration && number {
-                column = seconds_to_durations(&column).map_err(|err| {
-                    Error(format!(
-                        "column `{}` of {}: {}",
-                        field.name, self.file, err.0
-                    ))
-                })?;
-            } else if column.data_type() != &ty {
-                let options = CastOptions {
-                    safe: false,
-                    ..CastOptions::default()
-                };
-                column = cast_with_options(&column, &ty, &options).map_err(|err| {
-                    let problem = match quoted_value(&err.to_string()) {
-                        Some(value) => {
-                            format!("cannot read '{value}' as {}", field.ty.dtype.with_article())
-                        }
-                        None => format!(
-                            "holds {}, which cannot be read as {}",
-                            column.data_type(),
-                            field.ty.dtype.with_article()
-                        ),
-                    };
-                    Error(format!(
-                        "column `{}` of {}: {problem}",
-                        field.name, self.file
-                    ))
-                })?;
-            }
-            if column.null_count() > 0 && !field.ty.nullable {
-                // An empty field or cell reads as null, but it is a fine value for a string.
-                let text = matches!(self.format, Format::Csv | Format::Excel);
-                if text && field.ty.dtype == DataType::Str {
-                    let strings = column.as_string::<i32>().iter();
-                    let filled: StringArray = strings.map(|s| Some(s.unwrap_or(""))).collect();
-                    column = Arc::new(filled);
-                } else {
-                    return Err(Error(format!(
-                        "column `{0}` of {1} has missing values, but is declared `{2}`; \
-                         declare it `{2}?`",
-                        field.name,
-                        self.file,
-                        field.ty.dtype.name()
-                    )));
-                }
-            }
-            // A file can hold negative zero and any "not a number"; a column holds one of each.
-            columns.push(crate::expr::canonical(column));
+    /// The shape of a scan that reads `fields` and gives them on as they are.
+    #[cfg(test)]
+    pub(crate) fn plain(file: &str, fields: Vec<Field>) -> Self {
+        let schema = Schema::new(fields);
+        Self {
+            file: file.to_string(),
+            declared: Arc::new(schema.clone()),
+            read: schema.clone(),
+            name: None,
+            output: schema,
+            filters: Vec::new(),
+            zone: None,
+            limit: None,
         }
-        if self.whole.fields.len() > self.read.fields.len() {
-            let name: StringArray = std::iter::repeat_n(Some(self.file.as_str()), rows).collect();
-            columns.push(Arc::new(name));
+    }
+
+    /// The most rows that are wanted of any piece. A row after them is not looked at, so
+    /// that `take(5)` does not fail for what is in the sixth. With a condition on the rows
+    /// it is not known how many it takes to find as many as are wanted.
+    pub(crate) fn most(&self) -> usize {
+        self.limit
+            .filter(|_| self.filters.is_empty())
+            .unwrap_or(usize::MAX)
+    }
+
+    /// The column of that name which the program declared.
+    pub(crate) fn declares(&self, name: &str) -> Option<&Field> {
+        self.declared.field(name)
+    }
+
+    /// Reads the first `count` rows of `texts`, where `places` says in which of its columns
+    /// each column that is read stands. At a value that cannot be read it stops after the
+    /// rows before that one, and returns the row, which column it is in, and what it is.
+    pub(crate) fn rows<T: Texts, N: Notation>(
+        &self,
+        texts: &T,
+        count: usize,
+        places: &[usize],
+        nulls: Nulls,
+        notation: &N,
+        batches: &mut Vec<RecordBatch>,
+    ) -> Result<Option<(usize, usize, Fault)>> {
+        for start in (0..count).step_by(BATCH_ROWS) {
+            let mut rows = start..(start + BATCH_ROWS).min(count);
+            let mut wrong = None;
+            let mut columns: Vec<ArrayRef> = Vec::with_capacity(places.len());
+            for (index, (field, &place)) in self.read.fields.iter().zip(places).enumerate() {
+                let read = |rows: Range<usize>| -> std::result::Result<ArrayRef, Bad> {
+                    column(texts, rows, place, field, nulls, notation)
+                };
+                columns.push(match read(rows.clone()) {
+                    Ok(values) => values,
+                    // Only the rows before this one count now, in every column.
+                    Err((row, fault)) => {
+                        rows.end = row;
+                        wrong = Some((row, index, fault));
+                        read(rows.clone()).expect("the rows before the first fault have none")
+                    }
+                });
+            }
+            for column in &mut columns {
+                *column = column.slice(0, rows.len());
+            }
+            if !rows.is_empty() {
+                batches.push(self.finish(columns, rows.len())?);
+            }
+            if wrong.is_some() {
+                return Ok(wrong);
+            }
         }
-        let mut batch = make_batch(&self.whole, columns, rows)?;
+        Ok(None)
+    }
+
+    /// A column as the file has it, once it is clear that it has no missing values if it is
+    /// declared to have none.
+    pub(crate) fn checked(&self, field: &Field, column: ArrayRef) -> Result<ArrayRef> {
+        if column.null_count() > 0 && !field.ty.nullable {
+            return Err(Error::new(format!(
+                "column `{0}` of {1} has missing values, but is declared `{2}`; \
+                 declare it `{2}?`",
+                field.name,
+                self.file,
+                field.ty.dtype.name()
+            )));
+        }
+        // A file can hold negative zero and any "not a number"; a column holds one of each.
+        Ok(crate::expr::canonical(column))
+    }
+
+    /// Turns decoded columns, which are those of `read` in order and in type, into output.
+    pub(crate) fn finish(&self, decoded: Vec<ArrayRef>, rows: usize) -> Result<RecordBatch> {
+        let fields: Vec<&Field> = self.read.fields.iter().collect();
+        let (batch, wanted) = self.tested(&fields, decoded, rows, false)?;
+        let columns = &batch.columns()[..fields.len()];
+        let output = self.output(&[(&fields, columns)], batch.num_rows())?;
+        Ok(match wanted {
+            Some(wanted) => filter_record_batch(&output, &wanted)?,
+            None => output,
+        })
+    }
+
+    /// The rows that pass the conditions, which read no other column of the file than
+    /// `fields`: the values of these columns, and the places the rows have in the batch.
+    pub(crate) fn passing(
+        &self,
+        fields: &[&Field],
+        decoded: Vec<ArrayRef>,
+        rows: usize,
+    ) -> Result<(Vec<ArrayRef>, Int64Array)> {
+        let (mut batch, wanted) = self.tested(fields, decoded, rows, true)?;
+        if let Some(wanted) = wanted {
+            batch = filter_record_batch(&batch, &wanted)?;
+        }
+        let places = batch.column(batch.num_columns() - 1);
+        let places = places.as_primitive::<Int64Type>().clone();
+        Ok((batch.columns()[..fields.len()].to_vec(), places))
+    }
+
+    /// Puts the decoded columns `fields` to the conditions. Returns a batch with these columns,
+    /// from which some rows may be gone, and which of its rows pass; all, if that is `None`.
+    /// Where the rows are `placed`, its last column has the place of each.
+    fn tested(
+        &self,
+        fields: &[&Field],
+        decoded: Vec<ArrayRef>,
+        rows: usize,
+        placed: bool,
+    ) -> Result<(RecordBatch, Option<BooleanArray>)> {
+        let mut schema: Vec<Field> = Vec::with_capacity(fields.len() + 2);
+        let mut columns = Vec::with_capacity(fields.len() + 2);
+        for (field, column) in fields.iter().zip(decoded) {
+            schema.push((*field).clone());
+            columns.push(self.checked(field, column)?);
+        }
+        if let Some(name) = &self.name {
+            schema.push(name.clone());
+            columns.push(self.file_name(rows));
+        }
+        if placed {
+            // No column of a table has an empty name.
+            schema.push(Field::new("", ColType::required(DataType::Int)));
+            columns.push(Arc::new(Int64Array::from_iter_values(0..rows as i64)));
+        }
+        let mut batch = make_batch(&Schema::new(schema), columns, rows)?;
+        // Which rows of the batch are wanted. To take them out of every column costs more than
+        // a cheap condition for all rows, so it is put off for as long as it can be: at best
+        // it is done once, for the columns that are still needed.
+        let mut wanted: Option<BooleanArray> = None;
         for filter in &self.filters {
-            let keep = eval_array(filter, &batch)?;
-            batch = filter_record_batch(&batch, keep.as_boolean())?;
+            // A condition that can stop the program must not meet a row that one before it
+            // drops, and one that takes long should not.
+            if (filter.can_fail() || filter.calls_a_function())
+                && let Some(wanted) = wanted.take()
+            {
+                batch = filter_record_batch(&batch, &wanted)?;
+            }
+            let keep = eval_array(filter, &batch)?.as_boolean().clone();
+            wanted = Some(match wanted {
+                Some(wanted) => and_kleene(&wanted, &keep)?,
+                None => keep,
+            });
         }
-        let output = self.output.fields.iter().map(|field| {
-            let index = self
-                .whole
-                .index_of(&field.name)
-                .expect("output columns are read");
-            batch.column(index).clone()
+        Ok((batch, wanted))
+    }
+
+    fn file_name(&self, rows: usize) -> ArrayRef {
+        let names: StringArray = std::iter::repeat_n(Some(self.file.as_str()), rows).collect();
+        Arc::new(names)
+    }
+
+    /// A batch of the columns that are asked for, out of those in `parts`.
+    pub(crate) fn output(
+        &self,
+        parts: &[(&[&Field], &[ArrayRef])],
+        rows: usize,
+    ) -> Result<RecordBatch> {
+        let columns = self.output.fields.iter().map(|field| {
+            let mut found = parts.iter().filter_map(|(fields, columns)| {
+                let place = fields.iter().position(|other| other.name == field.name)?;
+                Some(columns[place].clone())
+            });
+            match found.next() {
+                Some(column) => column,
+                None if self
+                    .name
+                    .as_ref()
+                    .is_some_and(|name| name.name == field.name) =>
+                {
+                    self.file_name(rows)
+                }
+                // Only the rows are counted.
+                None => new_null_array(&arrow_type(field.ty.dtype), rows),
+            }
         });
-        let output: Vec<ArrayRef> = output.collect();
-        make_batch(&self.output, output, batch.num_rows())
+        make_batch(&self.output, columns.collect(), rows)
+    }
+
+    /// Where each column that is read stands among those named `available`.
+    pub(crate) fn places(&self, available: &[String]) -> Result<Vec<usize>> {
+        let place = |field: &Field| {
+            let place = available.iter().position(|name| *name == *field.name);
+            place.ok_or_else(|| self.missing_column(&field.name, available))
+        };
+        self.read.fields.iter().map(place).collect()
     }
 
     pub(crate) fn missing_column(&self, name: &str, available: &[String]) -> Error {
-        Error(format!(
+        Error::new(format!(
             "{} has no column `{name}`; its columns are {}",
             self.file,
             available.join(", ")
@@ -324,274 +481,154 @@ impl Shape {
     }
 }
 
-/// The type a column is decoded as from a text file. A duration is written there as a number
-/// of seconds, which `Shape::finish` converts.
-fn file_type(dtype: DataType) -> ArrowType {
-    match dtype {
-        DataType::Duration => ArrowType::Float64,
-        other => arrow_type(other),
+/// Rows that a source gives a value at a time, on their way into batches.
+pub(crate) struct Gathered<'s> {
+    shape: &'s Shape,
+    /// The values of each column that is read, and how many rows of them there are.
+    columns: Vec<Vec<Scalar>>,
+    rows: usize,
+    /// The rows that are still wanted.
+    left: usize,
+}
+
+impl<'s> Gathered<'s> {
+    pub(crate) fn new(shape: &'s Shape) -> Self {
+        Gathered {
+            shape,
+            columns: vec![Vec::new(); shape.read.fields.len()],
+            rows: 0,
+            left: shape.most(),
+        }
+    }
+
+    pub(crate) fn wants_more(&self) -> bool {
+        self.left > 0
+    }
+
+    /// Adds a row, for which `value` gives the value of each column that is read. If one of
+    /// them is an error, the rows before this one are handed on first.
+    pub(crate) fn row(
+        &mut self,
+        batches: &mut Vec<RecordBatch>,
+        mut value: impl FnMut(usize, &Field) -> Result<Scalar>,
+    ) -> Result<()> {
+        for (index, field) in self.shape.read.fields.iter().enumerate() {
+            match value(index, field) {
+                Ok(value) => self.columns[index].push(value),
+                Err(err) => {
+                    self.flush(batches)?;
+                    return Err(err);
+                }
+            }
+        }
+        self.rows += 1;
+        self.left -= 1;
+        match self.rows == BATCH_ROWS {
+            true => self.flush(batches),
+            false => Ok(()),
+        }
+    }
+
+    /// Makes a batch of the rows that no batch has yet.
+    pub(crate) fn flush(&mut self, batches: &mut Vec<RecordBatch>) -> Result<()> {
+        let rows = std::mem::take(&mut self.rows);
+        if rows == 0 {
+            return Ok(());
+        }
+        stop::check()?;
+        let columns = self.shape.read.fields.iter().zip(&mut self.columns);
+        let arrays = columns.map(|(field, values)| {
+            // A row that was not finished may have left a value.
+            let values = std::mem::take(values).into_iter().take(rows);
+            scalars_to_array(values, field.ty.dtype)
+        });
+        let arrays: Result<Vec<ArrayRef>> = arrays.collect();
+        batches.push(self.shape.finish(arrays?, rows)?);
+        Ok(())
     }
 }
 
-/// Reads numbers as lengths of time in seconds.
-fn seconds_to_durations(column: &ArrayRef) -> Result<ArrayRef> {
-    let options = CastOptions::default();
-    let seconds = cast_with_options(column, &ArrowType::Float64, &options)?;
-    let seconds = seconds.as_primitive::<Float64Type>();
-    let micros: DurationMicrosecondArray = seconds.try_unary(|seconds| {
-        let micros = (seconds * 1e6).round();
-        match micros.is_finite() && micros.abs() < 9.2e18 {
-            true => Ok(micros as i64),
-            false => Err(arrow::error::ArrowError::ComputeError(format!(
-                "{seconds} seconds is too long for a duration"
-            ))),
-        }
-    })?;
-    Ok(Arc::new(micros))
-}
-
-/// The value that an Arrow message quotes as the one it could not convert.
-pub(crate) fn quoted_value(message: &str) -> Option<&str> {
-    let (_, rest) = message.split_once(['\'', '"'])?;
-    let (value, _) = rest.rsplit_once(['\'', '"'])?;
-    Some(value)
-}
-
-fn open(scan: &Scan) -> Result<File> {
+pub(crate) fn open(scan: &Scan) -> Result<File> {
     crate::open(&scan.path, &scan.display_path)
 }
 
-/// The end of the row that starts at `start`: the first line break outside quotes.
-pub(crate) fn row_end(data: &[u8], start: usize, mut quoted: bool) -> usize {
-    let mut pos = start;
-    while pos < data.len() {
-        match data[pos] {
-            b'"' => quoted = !quoted,
-            b'\n' if !quoted => return pos + 1,
-            _ => {}
+/// The bytes of a file: the file itself, mapped into memory, or a copy.
+pub(crate) enum Text {
+    Mapped(Box<Mapped>),
+    Held(Vec<u8>),
+}
+
+impl Text {
+    pub(crate) fn open(scan: &Scan) -> Result<Text> {
+        Text::of(open(scan)?, &scan.display_path)
+    }
+
+    /// The text of an open file, which messages call `shown`.
+    pub(crate) fn of(mut file: File, shown: &str) -> Result<Text> {
+        let fail = |err| Error::new(format!("cannot read {shown}: {err}"));
+        // Something that is no file on a disk, such as a pipe, has no length, and can only
+        // be read from its start to its end. So has a file that a system makes up as it is
+        // read, which is said to be empty.
+        let known = file.metadata().map_err(fail)?;
+        if known.is_file()
+            && known.len() > 0
+            && let Some(mapped) = Mapped::of(&file, known).map_err(fail)?
+        {
+            return Ok(Text::Mapped(Box::new(mapped)));
         }
-        pos += 1;
+        let mut held = Vec::new();
+        file.read_to_end(&mut held).map_err(fail)?;
+        Ok(Text::Held(held))
     }
-    data.len()
-}
 
-/// The end of the line that starts at `start`, whatever is in it.
-pub(crate) fn line_end(data: &[u8], start: usize) -> usize {
-    let line = data[start..].iter().position(|&byte| byte == b'\n');
-    line.map_or(data.len(), |end| start + end + 1)
-}
-
-/// A pattern for the fields that are null when a file says which texts mean null: those
-/// texts, and the empty field. `None` if the file names no texts.
-fn null_texts(texts: &[Arc<str>]) -> Result<Option<Regex>> {
-    if texts.is_empty() {
-        return Ok(None);
-    }
-    let texts: Vec<String> = texts.iter().map(|text| regex::escape(text)).collect();
-    let pattern = format!("^(?:{})?$", texts.join("|"));
-    let pattern = Regex::new(&pattern).map_err(|err| Error(format!("`nulls`: {err}")))?;
-    Ok(Some(pattern))
-}
-
-/// A pattern that no field matches, for reading a file with nothing taken as null.
-fn never() -> Regex {
-    Regex::new(r"[^\s\S]").expect("the pattern is valid")
-}
-
-pub(crate) fn header_names(line: &[u8], delimiter: u8) -> Vec<String> {
-    let delimiter = char::from(delimiter);
-    let line = String::from_utf8_lossy(line);
-    let line = line
-        .trim_end_matches(['\r', '\n'])
-        .trim_start_matches('\u{feff}');
-    let mut names = Vec::new();
-    let mut name = String::new();
-    let mut quoted = false;
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if quoted && chars.peek() == Some(&'"') => {
-                chars.next();
-                name.push('"');
-            }
-            '"' => quoted = !quoted,
-            c if c == delimiter && !quoted => names.push(std::mem::take(&mut name)),
-            _ => name.push(c),
+    /// What `read` makes of the text of the file that messages call `shown`. If the file
+    /// changes meanwhile, that is worth nothing, and so is an error about what is in it.
+    pub(crate) fn read<T>(&self, shown: &str, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+        let made = guarded(shown, || read(self));
+        match self.changed() {
+            true => Err(changed(shown)),
+            false => made,
         }
     }
-    names.push(name);
-    names
+
+    /// Whether another program wrote to the file since it was opened.
+    fn changed(&self) -> bool {
+        matches!(self, Text::Mapped(data) if data.changed())
+    }
 }
 
-/// Cuts `data[start..]` into ranges of whole rows of about `target` bytes each.
-fn split_rows(data: &[u8], start: usize, target: usize) -> Vec<Range<usize>> {
-    let body = &data[start..];
-    let cuts: Vec<usize> = (0..body.len().div_ceil(target))
-        .map(|i| i * target)
-        .collect();
-    // A line break inside a quoted field does not end a row. Whether a position is inside
-    // quotes depends on how many quotes come before it, which is counted on all cores.
-    let quotes: Vec<usize> = cuts
-        .par_iter()
-        .map(|&cut| {
-            let part = &body[cut..(cut + target).min(body.len())];
-            part.iter().filter(|&&byte| byte == b'"').count()
-        })
-        .collect();
-    let mut ranges = Vec::with_capacity(cuts.len());
-    let mut row_start = 0;
-    let mut quotes_before = 0;
-    for (index, &cut) in cuts.iter().enumerate().skip(1) {
-        quotes_before += quotes[index - 1];
-        if cut < row_start {
-            continue;
-        }
-        let end = row_end(body, cut, quotes_before % 2 == 1);
-        // `row_end` started in the middle of a row, so it found where that row stops.
-        if end > row_start && end < body.len() {
-            ranges.push(start + row_start..start + end);
-            row_start = end;
-        }
-    }
-    if row_start < body.len() {
-        ranges.push(start + row_start..data.len());
-    }
-    ranges
+/// What to say of a file that another program wrote to while it was read.
+pub(crate) fn changed(shown: &str) -> Error {
+    Error::new(format!(
+        "another program changed {shown} while it was being read"
+    ))
 }
 
-/// Rewrites a value error of the CSV reader in terms of the file: its line number and the
-/// name of the column. `line_of` gives the line of the file that a row starts on, where rows
-/// are counted from 0 as the reader counts them; `read` are the columns being read, and
-/// `header` says whether the file has one.
-fn csv_error(
-    message: &str,
+/// A piece that reads `text`, the text of `file`.
+pub(crate) fn reading(
+    text: &Arc<Text>,
     file: &str,
-    line_of: &dyn Fn(usize) -> usize,
-    names: &[String],
-    read: &Schema,
-    header: bool,
-) -> Error {
-    let located = |value: &str, column: &str, row: &str| {
-        let name = names.get(column.parse::<usize>().ok()?)?;
-        let line = line_of(row.parse().ok()?);
-        let ty = read.field(name)?.ty.dtype.with_article();
-        Some(format!(
-            "{file}, line {line}: cannot read '{value}' as {ty} for column `{name}`"
-        ))
-    };
-    // Most types are reported with the value, the column, and the row.
-    let value_error = || {
-        let rest = message.strip_prefix("Parser error: Error while parsing value '")?;
-        let (value, rest) = rest.split_once("' as type '")?;
-        let (_, rest) = rest.split_once("' for column ")?;
-        let (column, rest) = rest.split_once(" at line ")?;
-        located(value, column, rest.split_once('.')?.0)
-    };
-    // A datetime is reported by another part of the reader, in other words.
-    let column_error = || {
-        let rest = message.strip_prefix("Parser error: Error parsing column ")?;
-        let (column, rest) = rest.split_once(" at line ")?;
-        let (row, rest) = rest.split_once(": ")?;
-        located(quoted_value(rest)?, column, row)
-    };
-    // A decimal is reported with its value alone.
-    let decimal_error = || {
-        let value = quoted_value(message.strip_prefix("Parser error: Invalid decimal format: ")?)?;
-        let decimals = read.fields.iter();
-        let decimals: Vec<String> = decimals
-            .filter(|field| field.ty.dtype == DataType::Decimal)
-            .map(|field| format!("`{}`", field.name))
-            .collect();
-        let columns = match decimals.len() {
-            1 => format!("column {}", decimals[0]),
-            _ => format!("one of the columns {}", decimals.join(", ")),
-        };
-        Some(format!(
-            "{file}: cannot read '{value}' as a decimal for {columns}"
-        ))
-    };
-    // A row with more or fewer fields than the header is counted from 1.
-    let field_count = || {
-        let rest = message.strip_prefix("Csv error: incorrect number of fields for line ")?;
-        let (row, rest) = rest.split_once(", expected ")?;
-        let (expected, found) = rest.split_once(" got ")?;
-        let line = line_of(row.parse::<usize>().ok()?.checked_sub(1)?);
-        let fields = match found.trim() {
-            "1" => "1 field".to_string(),
-            found => format!("{found} fields"),
-        };
-        // The number of columns of a file is that of its first line.
-        let first = if header { "header" } else { "first row" };
-        Some(format!(
-            "{file}, line {line}: the row has {fields}, but the {first} has {expected}"
-        ))
-    };
-    if message.contains("invalid UTF-8") {
-        return not_utf8(file);
+    piece: impl FnOnce(&mut Vec<RecordBatch>) -> Result<()> + Send + 'static,
+) -> Piece {
+    let (text, file) = (text.clone(), file.to_string());
+    Box::new(move |batches| watched(&file, || text.changed(), batches, piece))
+}
+
+/// Runs `piece`, which reads a part of `file`. What it makes of it only counts if `written`
+/// does not say afterwards that another program wrote to the file meanwhile.
+pub(crate) fn watched(
+    file: &str,
+    written: impl FnOnce() -> bool,
+    batches: &mut Vec<RecordBatch>,
+    piece: impl FnOnce(&mut Vec<RecordBatch>) -> Result<()>,
+) -> Result<()> {
+    let before = batches.len();
+    let done = guarded(file, || piece(batches));
+    if written() {
+        batches.truncate(before);
+        return Err(changed(file));
     }
-    let rewritten = value_error()
-        .or_else(column_error)
-        .or_else(decimal_error)
-        .or_else(field_count);
-    Error(rewritten.unwrap_or_else(|| format!("{file}: {message}")))
-}
-
-/// The start of a value, when all of it would drown a message.
-fn shortened(value: &str) -> String {
-    const SHOWN: usize = 60;
-    match value.char_indices().nth(SHOWN) {
-        Some((end, _)) => format!("{}...", &value[..end]),
-        None => value.to_string(),
-    }
-}
-
-/// Rewrites a value error of the JSON reader in terms of the file and the declared columns.
-/// `each` is what holds one object in this file: a line, or an item of an array.
-fn json_error(message: &str, file: &str, read: &Schema, each: &str) -> Error {
-    let message = message.strip_prefix("Json error: ").unwrap_or(message);
-    let field_error = || {
-        let rest = message.strip_prefix("whilst decoding field '")?;
-        let (name, rest) = rest.split_once("': ")?;
-        let ty = read.field(name)?.ty.dtype.with_article();
-        // `failed to parse "x" as Int64`, or `expected boolean got "x"`.
-        let value = match rest.strip_prefix("failed to parse ") {
-            Some(rest) => rest.split_once(" as ")?.0,
-            None => rest.split_once(" got ")?.1,
-        };
-        let value = shortened(value);
-        Some(format!(
-            "{file}: cannot read {value} as {ty} for field `{name}`"
-        ))
-    };
-    let not_an_object = || {
-        let found = shortened(message.strip_prefix("expected { got ")?);
-        Some(format!(
-            "{file}: every {each} must be one JSON object, but one is {found}"
-        ))
-    };
-    let decimal_error = || {
-        let value = quoted_value(message.strip_prefix("Parser error: Invalid decimal format: ")?)?;
-        Some(format!("{file}: cannot read \"{value}\" as a decimal"))
-    };
-    let truncated = || {
-        message.starts_with("Truncated record").then(|| {
-            format!(
-                "{file}: a{} {each} is not a whole JSON object",
-                if each == "item" { "n" } else { "" }
-            )
-        })
-    };
-    let rewritten = field_error()
-        .or_else(decimal_error)
-        .or_else(not_an_object)
-        .or_else(truncated);
-    Error(rewritten.unwrap_or_else(|| format!("{file}: {message}")))
-}
-
-/// The text of a CSV file as UTF-8: the file itself, or a copy made from another encoding.
-enum Text {
-    Mapped(Mmap),
-    Decoded(Vec<u8>),
+    done
 }
 
 impl Deref for Text {
@@ -600,595 +637,413 @@ impl Deref for Text {
     fn deref(&self) -> &[u8] {
         match self {
             Text::Mapped(data) => data,
-            Text::Decoded(data) => data,
+            Text::Held(data) => data,
         }
     }
 }
 
-/// What to say of a CSV file that was read as UTF-8 and is not.
-fn not_utf8(file: &str) -> Error {
-    Error(format!(
-        "{file} is not UTF-8 text; if it is in another encoding, name it, \
-         as in `encoding = \"tis-620\"`"
-    ))
-}
-
-fn csv_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
-    let file = open(scan)?;
-    if file.metadata().map(|meta| meta.len() == 0).unwrap_or(false) {
-        return Err(Error(format!("{} is empty", scan.display_path)));
-    }
-    // SAFETY: the mapping is only read. If another process truncates the file while the
-    // query runs, the read fails with a signal instead of an error; that is the accepted
-    // cost of not copying the file into memory.
-    let mapped = unsafe { Mmap::map(&file) }
-        .map_err(|err| Error(format!("cannot read {}: {err}", scan.display_path)))?;
-    let data = Arc::new(match scan.csv.encoding {
-        None => Text::Mapped(mapped),
-        // The readers take UTF-8, so a file in another encoding is converted whole first.
-        // A byte order mark at the start of the file overrules the encoding that was named.
-        Some(encoding) => {
-            let (text, _, malformed) = encoding.decode(&mapped);
-            if malformed {
-                return Err(Error(format!(
-                    "{} is not {} text",
-                    scan.display_path,
-                    encoding.name().to_ascii_lowercase()
-                )));
-            }
-            Text::Decoded(text.into_owned().into_bytes())
-        }
-    });
-    let delimiter = scan.csv.delimiter;
-    // The lines before the table are not rows of it, so a quote in them opens nothing.
-    let mut start = 0;
-    for _ in 0..scan.read.skip {
-        start = line_end(&data, start);
-    }
-    if start == data.len() {
-        return Err(Error(format!(
-            "{} has nothing after the {} lines that `skip` passes over",
-            scan.display_path, scan.read.skip
-        )));
-    }
-    let first_end = row_end(&data, start, false);
-    if std::str::from_utf8(&data[start..first_end]).is_err() {
-        return Err(not_utf8(&scan.display_path));
-    }
-    let first = header_names(&data[start..first_end], delimiter);
-    let (names, body) = match scan.read.header {
-        true => (first, first_end),
-        // Without a header the columns are the declared ones, in the order they are
-        // declared, and the first line is a row.
-        false => {
-            let declared = scan.declared.fields.iter();
-            let in_file =
-                declared.filter(|field| scan.read.file_column.as_deref() != Some(&*field.name));
-            let mut names: Vec<String> = in_file.map(|field| field.name.to_string()).collect();
-            if first.len() < names.len() {
-                let columns = match first.len() {
-                    1 => "1 column".to_string(),
-                    count => format!("{count} columns"),
-                };
-                return Err(Error(format!(
-                    "{} has {columns}, but its row type has {}",
-                    scan.display_path,
-                    names.len()
-                )));
-            }
-            // Columns after the declared ones are not read.
-            names.extend((names.len()..first.len()).map(|index| format!("#{index}")));
-            (names, start)
-        }
+fn cast(column: &ArrayRef, to: &ArrowType) -> std::result::Result<ArrayRef, Unread> {
+    let options = CastOptions {
+        safe: false,
+        ..CastOptions::default()
     };
+    cast_with_options(column, to, &options).map_err(|_| Unread::Range)
+}
 
-    // The reader takes column types by position, so every column of the file needs one.
-    // Those that are not read are declared as strings and left out of the projection.
-    let mut fields: Vec<ArrowField> = (0..names.len())
-        .map(|index| ArrowField::new(format!("#{index}"), ArrowType::Utf8, true))
-        .collect();
-    let mut projection = Vec::with_capacity(shape.read.fields.len());
-    for field in &shape.read.fields {
-        let Some(index) = names.iter().position(|name| *name == *field.name) else {
-            let Error(mut message) = shape.missing_column(&field.name, &names);
-            // A header that is one long column was probably cut at the wrong character.
-            let other = [('\t', "\\t"), (';', ";"), ('|', "|")];
-            let other = other
-                .iter()
-                .find(|(c, _)| names.len() == 1 && names[0].contains(*c));
-            if let Some((_, written)) = other.filter(|_| delimiter == b',') {
-                message.push_str(&format!(
-                    "; if the file separates its columns with another character, name it, \
-                     as in `delimiter = \"{written}\"`"
-                ));
-            }
-            return Err(Error(message));
+/// Reads each value of a column with `read`. The error has the first value that has no
+/// equal of the wanted type.
+fn each<P: ArrowPrimitiveType, V>(
+    column: &ArrayRef,
+    read: impl Fn(P::Native) -> Read<V>,
+) -> std::result::Result<Vec<Option<V>>, (usize, Unread)> {
+    let values = column.as_primitive::<P>().iter().enumerate();
+    values
+        .map(|(row, value)| value.map(&read).transpose().map_err(|why| (row, why)))
+        .collect()
+}
+
+/// Turns a column as a typed file holds it into one of the type of `field`. A value has to
+/// be the same in both types: a fraction is not cut off to make an int of a float. `None` if
+/// values of the one type are not values of the other.
+pub(crate) fn declared(
+    column: &ArrayRef,
+    field: &Field,
+    zone: Option<Zone>,
+) -> std::result::Result<Option<ArrayRef>, Fault> {
+    use ArrowType::*;
+    let wanted = arrow_type(field.ty.dtype);
+    let from = column.data_type();
+    if *from == wanted {
+        return Ok(Some(column.clone()));
+    }
+    // What a message says of a value that has no equal: the value as the file holds it.
+    let shown = |row: usize, why: Unread| {
+        let (plain, mark) = match from {
+            Timestamp(unit, Some(_)) => (Timestamp(*unit, None), "Z"),
+            _ => (from.clone(), ""),
         };
-        fields[index] = ArrowField::new(&*field.name, file_type(field.ty.dtype), true);
-        projection.push(index);
-    }
-    let file_schema: SchemaRef = Arc::new(ArrowSchema::new(fields));
-
-    let ranges = split_rows(&data, body, PIECE_BYTES);
-    let names = Arc::new(names);
-    let nulls = null_texts(&scan.read.nulls)?;
-    // Where the texts that mean null are text all the same: the columns of strings that
-    // cannot be null, where an empty field is an empty string too.
-    let kept: Vec<usize> = match nulls {
-        Some(_) => (0..shape.read.fields.len())
-            .filter(|&index| shape.read.fields[index].ty == ColType::new(DataType::Str, false))
-            .collect(),
-        None => Vec::new(),
+        let text = cast(&column.slice(row, 1), &plain).and_then(|value| cast(&value, &Utf8));
+        let text = text.map(|text| format!("{}{mark}", text.as_string::<i32>().value(0)));
+        Fault::Unread(text.unwrap_or_else(|_| from.to_string()), why)
     };
-    let pieces = ranges.into_iter().map(|range| {
-        let (data, shape, names) = (data.clone(), shape.clone(), names.clone());
-        let (file_schema, projection) = (file_schema.clone(), projection.clone());
-        let (nulls, kept) = (nulls.clone(), kept.clone());
-        let header = scan.read.header;
-        Box::new(move || {
-            let reader = |nulls: Option<Regex>, projection: Vec<usize>| {
-                let builder = ReaderBuilder::new(file_schema.clone())
-                    .with_header(false)
-                    .with_delimiter(delimiter)
-                    .with_batch_size(BATCH_ROWS)
-                    .with_projection(projection);
-                let builder = match nulls {
-                    Some(nulls) => builder.with_null_regex(nulls),
-                    None => builder,
-                };
-                builder.build(Cursor::new(&data[range.clone()]))
-            };
-            // A second reading of the columns of `kept`, in which nothing is null. It is
-            // made only if one of them turns out to hold a text that means null.
-            let mut as_written: Option<Vec<RecordBatch>> = None;
-            let mut batches = Vec::new();
-            for (number, batch) in reader(nulls.clone(), projection.clone())?.enumerate() {
-                let batch = batch.map_err(|err| {
-                    // The reader counts rows from the start of its piece, passing over
-                    // the lines with nothing on them, and columns by position; say where
-                    // that is in the file.
-                    let line_of = |row: usize| {
-                        let (mut start, mut rows) = (range.start, 0);
-                        while start < range.end {
-                            let end = row_end(&data, start, false);
-                            let blank = data[start..end].iter().all(|byte| b"\r\n".contains(byte));
-                            if !blank && rows == row {
-                                break;
-                            }
-                            rows += usize::from(!blank);
-                            start = end;
-                        }
-                        data[..start].iter().filter(|&&byte| byte == b'\n').count() + 1
-                    };
-                    csv_error(
-                        &err.to_string(),
-                        &shape.file,
-                        &line_of,
-                        &names,
-                        &shape.read,
-                        header,
-                    )
-                })?;
-                let mut columns = batch.columns().to_vec();
-                for (place, &index) in kept.iter().enumerate() {
-                    if columns[index].null_count() == 0 {
-                        continue;
-                    }
-                    if as_written.is_none() {
-                        let columns: Vec<usize> = kept.iter().map(|&i| projection[i]).collect();
-                        let batches: std::result::Result<_, _> =
-                            reader(Some(never()), columns)?.collect();
-                        as_written = Some(batches?);
-                    }
-                    let written = as_written.as_ref().expect("it was just read");
-                    columns[index] = written[number].column(place).clone();
-                }
-                let batch = RecordBatch::try_new(batch.schema(), columns)?;
-                batches.push(shape.finish(&batch)?);
-            }
-            Ok(batches)
-        }) as Piece
-    });
-    Ok(pieces.collect())
-}
-
-fn parquet_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
-    // The footer describes the whole file. It is read once and shared by the pieces.
-    let metadata = ArrowReaderMetadata::load(&open(scan)?, ArrowReaderOptions::new())?;
-    let available: Vec<String> = metadata
-        .schema()
-        .fields()
-        .iter()
-        .map(|field| field.name().clone())
-        .collect();
-    for field in &shape.read.fields {
-        if !available.iter().any(|name| *name == *field.name) {
-            return Err(shape.missing_column(&field.name, &available));
-        }
-    }
-    let names: Arc<Vec<String>> = Arc::new(
-        shape
-            .read
-            .fields
-            .iter()
-            .map(|f| f.name.to_string())
-            .collect(),
+    let whole = |why: Unread| Fault::Unread(format!("a column of {from}"), why);
+    let recast = |to: &ArrowType| cast(column, to).map_err(whole);
+    let int = matches!(
+        from,
+        Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64
     );
-    let row_groups = metadata.metadata().num_row_groups();
-    let path = scan.path.clone();
-    let pieces = (0..row_groups).map(|row_group| {
-        let (shape, path, names, metadata) =
-            (shape.clone(), path.clone(), names.clone(), metadata.clone());
-        Box::new(move || {
-            let file = crate::open(&path, &shape.file)?;
-            let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(file, metadata);
-            let columns = names.iter().map(String::as_str);
-            let mask = ProjectionMask::columns(builder.parquet_schema(), columns);
-            let reader = builder
-                .with_projection(mask)
-                .with_row_groups(vec![row_group])
-                .with_batch_size(BATCH_ROWS)
-                .build()?;
-            let mut batches = Vec::new();
-            for batch in reader {
-                // The file stores its columns in its own order.
-                let batch = batch?;
-                let mut columns = Vec::with_capacity(names.len());
-                for name in names.iter() {
-                    let column = batch.column_by_name(name).cloned();
-                    let column = column
-                        .ok_or_else(|| Error(format!("{} has no column `{name}`", shape.file)))?;
-                    columns.push((name.as_str(), column, true));
-                }
-                let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
-                batches.push(shape.finish(&batch)?);
-            }
-            Ok(batches)
-        }) as Piece
-    });
-    Ok(pieces.collect())
-}
-
-/// Cuts `data` into ranges of whole lines of about `target` bytes each.
-fn split_lines(data: &[u8], target: usize) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    while start < data.len() {
-        let from = (start + target).min(data.len());
-        let end = data[from..]
-            .iter()
-            .position(|&byte| byte == b'\n')
-            .map_or(data.len(), |newline| from + newline + 1);
-        ranges.push(start..end);
-        start = end;
-    }
-    ranges
-}
-
-/// Calls `found` with the place of each comma of `text` that is outside every string,
-/// object and array: in the items of a JSON array, the commas between the items.
-pub(crate) fn outer_commas(text: &[u8], mut found: impl FnMut(usize)) {
-    let (mut depth, mut quoted, mut escaped) = (0usize, false, false);
-    for (at, &byte) in text.iter().enumerate() {
-        if quoted {
-            match byte {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => quoted = false,
-                _ => {}
-            }
-            continue;
-        }
-        match byte {
-            b'"' => quoted = true,
-            b'{' | b'[' => depth += 1,
-            b'}' | b']' => depth = depth.saturating_sub(1),
-            b',' if depth == 0 => found(at),
-            _ => {}
-        }
-    }
-}
-
-/// If `data` is one JSON array, the range of what is between its brackets.
-pub(crate) fn array_items(data: &[u8], file: &str) -> Result<Option<Range<usize>>> {
-    let space = |byte: &u8| byte.is_ascii_whitespace();
-    let Some(open) = data.iter().position(|byte| !space(byte)) else {
-        return Ok(None);
-    };
-    if data[open] != b'[' {
-        return Ok(None);
-    }
-    match data.iter().rposition(|byte| !space(byte)) {
-        Some(close) if close > open && data[close] == b']' => Ok(Some(open + 1..close)),
-        _ => Err(Error(format!(
-            "{file} starts a JSON array with `[`, but does not end with `]`"
-        ))),
-    }
-}
-
-/// Cuts the items of a JSON array into ranges of whole items of about `target` bytes each.
-fn split_items(data: &[u8], items: Range<usize>, target: usize) -> Vec<Range<usize>> {
-    let mut ranges = Vec::new();
-    let mut start = 0;
-    outer_commas(&data[items.clone()], |comma| {
-        if comma - start >= target {
-            ranges.push(items.start + start..items.start + comma);
-            start = comma + 1;
-        }
-    });
-    ranges.push(items.start + start..items.end);
-    ranges
-}
-
-/// A file of JSON objects: one per line, or the items of one array. A field that an object
-/// lacks reads as null.
-fn json_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
-    let file = open(scan)?;
-    if file.metadata().map(|meta| meta.len() == 0).unwrap_or(false) {
-        return Ok(Vec::new());
-    }
-    // SAFETY: as for CSV files, the mapping is only read.
-    let data = Arc::new(
-        unsafe { Mmap::map(&file) }
-            .map_err(|err| Error(format!("cannot read {}: {err}", scan.display_path)))?,
+    let float = matches!(from, Float16 | Float32 | Float64);
+    let decimal = matches!(
+        from,
+        Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..)
     );
-    let fields = shape
-        .read
-        .fields
-        .iter()
-        .map(|field| ArrowField::new(&*field.name, file_type(field.ty.dtype), true));
-    let schema: SchemaRef = Arc::new(ArrowSchema::new(fields.collect::<Vec<_>>()));
-    let items = array_items(&data, &scan.display_path)?;
-    let ranges = match &items {
-        Some(items) => split_items(&data, items.clone(), PIECE_BYTES),
-        None => split_lines(&data, PIECE_BYTES),
-    };
-    let array = items.is_some();
-    let pieces = ranges.into_iter().map(move |range| {
-        let (data, shape, schema) = (data.clone(), shape.clone(), schema.clone());
-        Box::new(move || {
-            let each = if array { "item" } else { "line" };
-            let fail = |err: arrow::error::ArrowError| {
-                json_error(&err.to_string(), &shape.file, &shape.read, each)
-            };
-            // The reader takes objects one after another, so in a copy of the items of an
-            // array the commas between them are blanked.
-            let text: std::borrow::Cow<[u8]> = match array {
-                true => {
-                    let mut text = data[range].to_vec();
-                    let mut commas = Vec::new();
-                    outer_commas(&text, |comma| commas.push(comma));
-                    commas.into_iter().for_each(|comma| text[comma] = b' ');
-                    // An item that is not an object, such as a number, ends at a space.
-                    text.push(b'\n');
-                    text.into()
-                }
-                false => (&data[range]).into(),
-            };
-            let reader = arrow::json::ReaderBuilder::new(schema)
-                .with_batch_size(BATCH_ROWS)
-                .build(Cursor::new(text))
-                .map_err(fail)?;
-            let mut batches = Vec::new();
-            for batch in reader {
-                batches.push(shape.finish(&batch.map_err(fail)?)?);
+    Ok(Some(match (from, field.ty.dtype) {
+        (Dictionary(_, values), _) => return declared(&recast(values)?, field, zone),
+        (Utf8 | LargeUtf8 | Utf8View | Binary | LargeBinary | BinaryView, dtype) => {
+            let texts = recast(&Utf8)?;
+            if dtype == DataType::Str {
+                return Ok(Some(texts));
             }
-            Ok(batches)
-        }) as Piece
-    });
-    Ok(pieces.collect())
-}
-
-/// Converts a value of a SQLite row to the declared type of its column.
-fn sql_value(value: rusqlite::types::ValueRef, field: &Field) -> Result<Scalar> {
-    use rusqlite::types::ValueRef;
-    let text = |bytes| std::str::from_utf8(bytes).ok();
-    let converted = match (value, field.ty.dtype) {
-        (ValueRef::Null, _) => Some(Scalar::Null),
-        (ValueRef::Integer(value), DataType::Int) => Some(Scalar::Int(value)),
-        (ValueRef::Integer(value), DataType::Float) => Some(Scalar::Float(value as f64)),
-        (ValueRef::Integer(value), DataType::Bool) => Some(Scalar::Bool(value != 0)),
+            let texts: &StringArray = texts.as_string();
+            // That a value is missing which should not be is for `Shape::finish` to say.
+            let field = Field::new(field.name.clone(), ColType::nullable(dtype));
+            let rows = 0..texts.len();
+            let read =
+                crate::fields::column(texts, rows, 0, &field, Nulls::None, &Plainly { zone });
+            return read.map(Some).map_err(|(_, fault)| fault);
+        }
+        (_, DataType::Int) if int => recast(&wanted)?,
+        (_, DataType::Int) if float => {
+            let floats = recast(&Float64)?;
+            let ints = each::<Float64Type, _>(&floats, read::int_of_float);
+            let ints = ints.map_err(|(row, why)| shown(row, why))?;
+            Arc::new(Int64Array::from(ints))
+        }
+        (
+            Decimal32(_, scale) | Decimal64(_, scale) | Decimal128(_, scale) | Decimal256(_, scale),
+            DataType::Int,
+        ) => {
+            let scale = (*scale).max(0);
+            let exact = recast(&Decimal128(38, scale))?;
+            let unit = 10i128.pow(scale as u32);
+            let ints = each::<Decimal128Type, _>(&exact, |value| match value % unit {
+                0 => i64::try_from(value / unit).map_err(|_| Unread::Range),
+                _ => Err(Unread::Fraction),
+            });
+            Arc::new(Int64Array::from(
+                ints.map_err(|(row, why)| shown(row, why))?,
+            ))
+        }
+        (_, DataType::Float) if int || float || decimal => recast(&wanted)?,
+        (_, DataType::Decimal) if int => recast(&wanted)?,
+        (Float32, DataType::Decimal) => {
+            // The digits that a short float is sure of are those it is written with.
+            let read = |value: f32| read::decimal(&value.to_string());
+            let values = each::<Float32Type, _>(column, read);
+            let values = values.map_err(|(row, why)| shown(row, why))?;
+            decimals(Decimal128Array::from(values)).map_err(|_| whole(Unread::Range))?
+        }
+        (_, DataType::Decimal) if float => {
+            let floats = recast(&Float64)?;
+            let values = each::<Float64Type, _>(&floats, read::decimal_of_float);
+            let values = values.map_err(|(row, why)| shown(row, why))?;
+            decimals(Decimal128Array::from(values)).map_err(|_| whole(Unread::Range))?
+        }
+        (
+            Decimal32(_, scale) | Decimal64(_, scale) | Decimal128(_, scale) | Decimal256(_, scale),
+            DataType::Decimal,
+        ) => match u32::try_from(*scale - 6) {
+            // The digits past the sixth place have to be zeros.
+            Ok(more @ 1..) => {
+                let exact = recast(&Decimal128(38, *scale))?;
+                let unit = 10i128.pow(more);
+                let values = each::<Decimal128Type, _>(&exact, |value| match value % unit {
+                    0 => Ok(value / unit),
+                    _ => Err(Unread::Places),
+                });
+                let values = values.map_err(|(row, why)| shown(row, why))?;
+                decimals(Decimal128Array::from(values)).map_err(|_| whole(Unread::Range))?
+            }
+            _ => recast(&wanted)?,
+        },
+        // 0 and 1 stand for the truth values where there are no others.
+        (_, DataType::Bool) if int || float => {
+            let numbers = recast(&Float64)?;
+            let read = |value: f64| match value {
+                0.0 => Ok(false),
+                1.0 => Ok(true),
+                _ => Err(Unread::Form),
+            };
+            let values = each::<Float64Type, _>(&numbers, read);
+            let values = values.map_err(|(row, why)| shown(row, why))?;
+            Arc::new(BooleanArray::from(values))
+        }
+        (Date64, DataType::Date) | (Date32 | Date64, DataType::DateTime) => recast(&wanted)?,
+        (Timestamp(unit, place), DataType::Date | DataType::DateTime) => {
+            let micros = |value: i64| match unit {
+                TimeUnit::Second => value.checked_mul(1_000_000),
+                TimeUnit::Millisecond => value.checked_mul(1000),
+                TimeUnit::Microsecond => Some(value),
+                TimeUnit::Nanosecond => Some(value.div_euclid(1000)),
+            };
+            // With a zone, whichever it is, the values are moments in UTC, which a clock
+            // somewhere shows.
+            let read = |value: i64| {
+                let value = micros(value).ok_or(Unread::Range)?;
+                match place {
+                    None => Ok(value),
+                    Some(_) => {
+                        let zone = zone.ok_or(Unread::Offset)?;
+                        zone.local(value).ok_or(Unread::Range)
+                    }
+                }
+            };
+            let clocks = each::<Int64Type, _>(&recast(&Int64)?, read);
+            let clocks = clocks.map_err(|(row, why)| shown(row, why))?;
+            let clocks: ArrayRef = Arc::new(TimestampMicrosecondArray::from(clocks));
+            match field.ty.dtype {
+                DataType::Date => cast(&clocks, &wanted).map_err(whole)?,
+                _ => clocks,
+            }
+        }
+        (Duration(_), DataType::Duration) => recast(&wanted)?,
         // A number is a length of time in seconds.
-        (ValueRef::Integer(value), DataType::Duration) => {
-            value.checked_mul(1_000_000).map(Scalar::Duration)
+        (_, DataType::Duration) if int || float || decimal => {
+            let seconds = recast(&Float64)?;
+            let values = each::<Float64Type, _>(&seconds, read::seconds);
+            let values = values.map_err(|(row, why)| shown(row, why))?;
+            Arc::new(DurationMicrosecondArray::from(values))
         }
-        (ValueRef::Real(value), DataType::Duration) => {
-            let micros = (value * 1e6).round();
-            (micros.abs() < 9.2e18).then_some(Scalar::Duration(micros as i64))
+        // The text of a value is what it is printed as.
+        (Timestamp(..), DataType::Str) => {
+            let moment = Field::new(field.name.clone(), ColType::nullable(DataType::DateTime));
+            let clocks = declared(column, &moment, zone)?.expect("it is a time");
+            to_strings(&clocks).map_err(|_| whole(Unread::Range))?
         }
-        (ValueRef::Integer(value), DataType::Decimal) => {
-            Some(Scalar::Decimal(scalar::decimal_from_int(value)))
+        (Float32 | Float64, DataType::Str) => {
+            let floats = recast(&Float64)?;
+            to_strings(&floats).map_err(|_| whole(Unread::Range))?
         }
-        (ValueRef::Integer(value), DataType::Str) => Some(Scalar::Str(value.to_string().into())),
-        (ValueRef::Real(value), DataType::Float) => Some(Scalar::Float(value)),
-        (ValueRef::Real(value), DataType::Decimal) => {
-            scalar::decimal_from_float(value).map(Scalar::Decimal)
-        }
-        (ValueRef::Real(value), DataType::Str) => Some(Scalar::Str(value.to_string().into())),
-        (ValueRef::Text(bytes), dtype) => text(bytes).and_then(|text| match dtype {
-            DataType::Str => Some(Scalar::Str(text.into())),
-            DataType::Int => text.trim().parse().ok().map(Scalar::Int),
-            DataType::Float => text.trim().parse().ok().map(Scalar::Float),
-            DataType::Bool => match text.trim() {
-                "true" | "1" => Some(Scalar::Bool(true)),
-                "false" | "0" => Some(Scalar::Bool(false)),
-                _ => None,
-            },
-            DataType::Date => Date::parse(text.get(..10)?).map(|date| Scalar::Date(date.to_days())),
-            DataType::DateTime => scalar::parse_datetime(text)
-                .or_else(|| scalar::parse_datetime(&format!("{text}T00:00")))
-                .map(Scalar::DateTime),
-            DataType::Decimal => scalar::parse_decimal(text).map(Scalar::Decimal),
-            DataType::Duration => None,
-        }),
-        _ => None,
+        (Boolean | Date32 | Date64 | Time32(_) | Time64(_), DataType::Str) => recast(&wanted)?,
+        (_, DataType::Str) if int || float || decimal => recast(&wanted)?,
+        _ => return Ok(None),
+    }))
+}
+
+/// Reads a value of a SQLite row as one of the type of its column.
+fn sql_value(
+    value: rusqlite::types::ValueRef,
+    field: &Field,
+    zone: Option<Zone>,
+) -> std::result::Result<Scalar, Fault> {
+    use rusqlite::types::ValueRef;
+    let dtype = field.ty.dtype;
+    let read = match value {
+        ValueRef::Null => Ok(Scalar::Null),
+        ValueRef::Integer(value) => read::of_int(value, dtype),
+        ValueRef::Real(value) => read::of_float(value, dtype),
+        ValueRef::Text(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| Unread::Form)
+            .and_then(|text| read::value(text, dtype, zone)),
+        ValueRef::Blob(_) => Err(Unread::Form),
     };
-    converted.ok_or_else(|| {
-        let shown = match value {
-            ValueRef::Text(bytes) => format!("'{}'", String::from_utf8_lossy(bytes)),
-            ValueRef::Integer(value) => value.to_string(),
-            ValueRef::Real(value) => value.to_string(),
-            _ => "a blob".to_string(),
-        };
-        Error(format!(
-            "cannot read {shown} as {} for column `{}`",
-            field.ty.dtype.with_article(),
-            field.name
-        ))
+    checked(read, field, || match value {
+        ValueRef::Null => String::new(),
+        ValueRef::Integer(value) => value.to_string(),
+        ValueRef::Real(value) => value.to_string(),
+        ValueRef::Text(bytes) => String::from_utf8_lossy(bytes).into_owned(),
+        ValueRef::Blob(_) => "a blob".to_string(),
     })
 }
 
 /// The rows of a query on a SQLite database, read by one piece.
-fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
+fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let Some(query) = scan.query.clone() else {
-        return Err(Error(
-            "internal error: a database scan without a query".into(),
-        ));
+        return Err(Error::new("internal error: a SQLite scan without a query"));
     };
+    if !scan.path.exists() {
+        return Err(crate::no_such_file(&scan.path, &shape.file));
+    }
     let (path, shape) = (scan.path.clone(), shape.clone());
-    let piece = move || {
-        let fail = |err: rusqlite::Error| Error(format!("{}: {err}", shape.file));
-        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let piece = move |batches: &mut Vec<RecordBatch>| {
+        use rusqlite::OpenFlags;
+        let fail = |err: rusqlite::Error| Error::new(format!("{}: {err}", shape.file));
+        // No other thread uses the connection, so SQLite does not have to guard it.
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = rusqlite::Connection::open_with_flags(&path, flags).map_err(fail)?;
         let mut statement = connection.prepare(&query).map_err(fail)?;
-        let names: Vec<String> = statement
-            .column_names()
-            .iter()
-            .map(|n| n.to_string())
-            .collect();
-        let fields = &shape.read.fields;
-        let mut positions = Vec::with_capacity(fields.len());
-        for field in fields {
-            let position = names.iter().position(|name| *name == *field.name);
-            positions.push(position.ok_or_else(|| shape.missing_column(&field.name, &names))?);
-        }
-
-        let mut batches = Vec::new();
-        let mut columns: Vec<Vec<Scalar>> = vec![Vec::new(); fields.len()];
-        let mut flush = |columns: &mut Vec<Vec<Scalar>>| -> Result<()> {
-            let mut arrays = Vec::with_capacity(fields.len());
-            for (field, values) in fields.iter().zip(columns.iter_mut()) {
-                let values = std::mem::take(values).into_iter();
-                arrays.push((
-                    &*field.name,
-                    scalars_to_array(values, field.ty.dtype)?,
-                    true,
-                ));
-            }
-            if !arrays.is_empty() {
-                let batch = RecordBatch::try_from_iter_with_nullable(arrays)?;
-                batches.push(shape.finish(&batch)?);
-            }
-            Ok(())
-        };
+        let names = statement.column_names().map(String::from);
+        let places = shape.places(&names.collect::<Vec<_>>())?;
+        let mut gathered = Gathered::new(&shape);
         let mut rows = statement.query([]).map_err(fail)?;
-        while let Some(row) = rows.next().map_err(fail)? {
-            for ((field, position), column) in fields.iter().zip(&positions).zip(&mut columns) {
-                let value = row.get_ref(*position).map_err(fail)?;
-                let value = sql_value(value, field);
-                column.push(value.map_err(|err| Error(format!("{}: {}", shape.file, err.0)))?);
-            }
-            if columns
-                .first()
-                .is_some_and(|column| column.len() == BATCH_ROWS)
-            {
-                flush(&mut columns)?;
-            }
+        while gathered.wants_more() {
+            let row = match rows.next() {
+                Ok(Some(row)) => row,
+                Ok(None) => break,
+                Err(err) => {
+                    gathered.flush(batches)?;
+                    return Err(fail(err));
+                }
+            };
+            gathered.row(batches, |index, field| {
+                let value = row.get_ref(places[index]).map_err(fail)?;
+                sql_value(value, field, shape.zone).map_err(|fault| {
+                    Error::new(format!(
+                        "{}: {}",
+                        shape.file,
+                        fault.message(field, "column")
+                    ))
+                })
+            })?;
         }
-        if columns.first().is_some_and(|column| !column.is_empty()) {
-            flush(&mut columns)?;
-        }
-        Ok(batches)
+        gathered.flush(batches)
     };
-    Ok(vec![Box::new(piece)])
+    Ok(Box::new(std::iter::once(Box::new(piece) as Piece)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{
+        Date32Array, Date64Array, DictionaryArray, Float32Array, Float64Array, Int32Array,
+        LargeStringArray, ListArray, Time64MicrosecondArray, TimestampMillisecondArray,
+        TimestampNanosecondArray, UInt64Array,
+    };
+    use arrow::datatypes::Int32Type;
 
-    #[test]
-    fn splits_at_row_boundaries_only() {
-        let data = b"h1,h2\na,\"x\ny\"\nb,2\nc,\"say \"\"hi\"\"\n\"\nd,4\n";
-        let start = row_end(data, 0, false);
-        for target in 1..data.len() {
-            let ranges = split_rows(data, start, target);
-            let rows: Vec<&[u8]> = ranges.iter().map(|range| &data[range.clone()]).collect();
-            assert_eq!(rows.concat(), &data[start..], "target {target}");
-            for row in rows {
-                let quotes = row.iter().filter(|&&byte| byte == b'"').count();
-                assert!(
-                    quotes % 2 == 0 && row.ends_with(b"\n"),
-                    "target {target}: {row:?}"
-                );
-            }
-        }
+    /// The values of a column of a typed file, read as `dtype` by the clocks of `zone`, or
+    /// what a message says of the first that cannot be read.
+    fn read(column: impl Array + 'static, dtype: DataType, zone: &str) -> String {
+        let field = Field::new("v", ColType::nullable(dtype));
+        let zone = (!zone.is_empty()).then(|| Zone::named(zone).unwrap());
+        let values = match declared(&(Arc::new(column) as ArrayRef), &field, zone) {
+            Ok(Some(values)) => values,
+            Ok(None) => return "no".into(),
+            Err(fault) => return fault.message(&field, "column"),
+        };
+        assert_eq!(*values.data_type(), arrow_type(dtype));
+        let texts = to_strings(&values).unwrap();
+        let texts = texts.as_string::<i32>().iter();
+        let texts: Vec<&str> = texts.map(|text| text.unwrap_or("null")).collect();
+        texts.join(" ")
     }
 
     #[test]
-    fn rewrites_reader_errors() {
-        use biggo_plan::ColType;
-        let names = ["date".to_string(), "region".to_string()];
-        let read = Schema::new(vec![
-            Field::new("date", ColType::required(DataType::DateTime)),
-            Field::new("region", ColType::required(DataType::Int)),
-        ]);
-        let message = "Parser error: Error while parsing value 'north' as type 'Int64' \
-                       for column 1 at line 3. Row data: '[2026-01-05,north]'";
+    fn numbers_of_a_typed_file_keep_their_value() {
+        use DataType::*;
+        let ints = || Int32Array::from(vec![Some(1), None, Some(-5)]);
+        assert_eq!(read(ints(), Int, ""), "1 null -5");
+        assert_eq!(read(ints(), Float, ""), "1.0 null -5.0");
+        assert_eq!(read(ints(), Decimal, ""), "1 null -5");
+        assert_eq!(read(ints(), Str, ""), "1 null -5");
+        assert_eq!(read(ints(), Date, ""), "no");
+        assert_eq!(read(Int64Array::from(vec![0, 1]), Bool, ""), "false true");
+        assert!(read(Int64Array::from(vec![2]), Bool, "").starts_with("cannot read '2' as a bool"));
         assert_eq!(
-            csv_error(message, "sales.csv", &|row| 10 + row, &names, &read, true).0,
-            "sales.csv, line 13: cannot read 'north' as an int for column `region`"
+            read(Float32Array::from(vec![Some(1.0), None]), Bool, ""),
+            "true null"
         );
-        let message = "Parser error: Error parsing column 0 at line 2: Parser error: \
-                       Error parsing timestamp from 'soon': error parsing date";
+        assert_eq!(read(Int64Array::from(vec![90]), Duration, ""), "00:01:30");
+        let large = read(UInt64Array::from(vec![u64::MAX]), Int, "");
+        assert!(large.contains("outside the range of an int"), "{large}");
+
+        let floats = |values: &[f64]| Float64Array::from(values.to_vec());
+        assert_eq!(read(floats(&[2.0, -3.0]), Int, ""), "2 -3");
         assert_eq!(
-            csv_error(message, "sales.csv", &|row| 10 + row, &names, &read, true).0,
-            "sales.csv, line 12: cannot read 'soon' as a datetime for column `date`"
+            read(floats(&[2.0, 2.5]), Int, ""),
+            "cannot read '2.5' as an int for column `v`; it has digits after the point, so \
+             read it as `float` or `decimal`"
         );
-        let message = "Csv error: incorrect number of fields for line 2, expected 2 got 3";
+        assert_eq!(read(floats(&[0.1 + 0.2]), Decimal, ""), "0.3");
+        assert_eq!(read(Float32Array::from(vec![0.1]), Decimal, ""), "0.1");
         assert_eq!(
-            csv_error(message, "sales.csv", &|row| 10 + row, &names, &read, true).0,
-            "sales.csv, line 11: the row has 3 fields, but the header has 2"
+            read(floats(&[0.1234567]), Decimal, ""),
+            "cannot read '0.1234567' as a decimal for column `v`; a decimal has 6 digits after \
+             the point, so read it as `float`, or as `string`"
+        );
+
+        let decimals = |digits: u8, scale: i8, values: &[i128]| {
+            let values = Decimal128Array::from(values.to_vec());
+            values.with_precision_and_scale(digits, scale).unwrap()
+        };
+        assert_eq!(
+            read(decimals(10, 2, &[1999, 2000]), Decimal, ""),
+            "19.99 20"
         );
         assert_eq!(
-            csv_error(
-                "something else",
-                "sales.csv",
-                &|row| 1 + row,
-                &names,
-                &read,
-                true
-            )
-            .0,
-            "sales.csv: something else"
+            read(decimals(10, 2, &[1999, 2000]), Float, ""),
+            "19.99 20.0"
+        );
+        assert_eq!(read(decimals(10, 2, &[1900, 2000]), Int, ""), "19 20");
+        let cents = read(decimals(10, 2, &[1900, 1999]), Int, "");
+        assert!(
+            cents.starts_with("cannot read '19.99' as an int"),
+            "{cents}"
         );
         assert_eq!(
-            json_error(
-                "Json error: expected { got [1, 2]",
-                "sales.json",
-                &read,
-                "line"
-            )
-            .0,
-            "sales.json: every line must be one JSON object, but one is [1, 2]"
+            read(decimals(38, 10, &[15_000_000_000]), Decimal, ""),
+            "1.5"
         );
-        let message = "Json error: whilst decoding field 'region': failed to parse \"x\" as Int64";
-        assert_eq!(
-            json_error(message, "sales.json", &read, "line").0,
-            "sales.json: cannot read \"x\" as an int for field `region`"
-        );
+        // It is not 2, however close it is.
+        let close = || decimals(38, 10, &[19_999_999_999]);
+        assert!(read(close(), Int, "").contains("has digits after the point"));
+        assert!(read(close(), Decimal, "").contains("a decimal has 6 digits after the point"));
     }
 
     #[test]
-    fn reads_header_names() {
+    fn moments_of_a_typed_file_need_a_zone() {
+        use DataType::*;
+        // 1969-12-31T20:00:00.5, as three programs keep it.
+        let millis = || TimestampMillisecondArray::from(vec![-14_399_500]);
+        let nanos = || TimestampNanosecondArray::from(vec![-14_399_500_000_001]);
+        assert_eq!(read(millis(), DateTime, ""), "1969-12-31T20:00:00.5");
+        assert_eq!(read(millis(), Date, "Asia/Bangkok"), "1969-12-31");
+        assert_eq!(read(nanos(), DateTime, ""), "1969-12-31T20:00:00.499999");
+        let utc = || millis().with_timezone("UTC");
+        let refused = read(utc(), DateTime, "");
+        assert!(
+            refused.starts_with("cannot read '1969-12-31T20:00:00.500Z' as a datetime")
+                && refused.contains("say by whose clocks"),
+            "{refused}"
+        );
+        assert_eq!(read(utc(), DateTime, "UTC"), "1969-12-31T20:00:00.5");
         assert_eq!(
-            header_names(b"a,b c,\"d,e\",\"f\"\"g\"\r\n", b','),
-            ["a", "b c", "d,e", "f\"g"]
+            read(utc(), DateTime, "Asia/Bangkok"),
+            "1970-01-01T03:00:00.5"
+        );
+        assert_eq!(read(utc(), Date, "Asia/Bangkok"), "1970-01-01");
+        assert_eq!(read(utc(), Date, "UTC"), "1969-12-31");
+        assert_eq!(read(utc(), Str, "+07:00"), "1970-01-01T03:00:00.5");
+        // Where nothing is written, no zone is missed.
+        let none = TimestampMicrosecondArray::from(vec![None, None]).with_timezone("UTC");
+        assert_eq!(read(none, DateTime, ""), "null null");
+
+        assert_eq!(
+            read(Date32Array::from(vec![-1]), DateTime, ""),
+            "1969-12-31T00:00:00"
         );
         assert_eq!(
-            header_names("\u{feff}id,ชื่อ\n".as_bytes(), b','),
-            ["id", "ชื่อ"]
+            read(Date64Array::from(vec![86_400_000]), Date, ""),
+            "1970-01-02"
         );
-        assert_eq!(header_names(b"a,b\t\"c\td\"\n", b'\t'), ["a,b", "c\td"]);
+        assert_eq!(read(Date32Array::from(vec![0]), Int, ""), "no");
+        let time = Time64MicrosecondArray::from(vec![34_200_000_000]);
+        assert_eq!(read(time, Str, ""), "09:30:00");
+    }
+
+    #[test]
+    fn texts_of_a_typed_file_are_read_like_those_of_others() {
+        use DataType::*;
+        let texts = || LargeStringArray::from(vec![Some("5"), None, Some(" 7 ")]);
+        assert_eq!(read(texts(), Int, ""), "5 null 7");
+        assert_eq!(read(texts(), Str, ""), "5 null  7 ");
+        let words: DictionaryArray<Int32Type> = vec!["a", "b", "a"].into_iter().collect();
+        assert_eq!(read(words, Str, ""), "a b a");
+        // The file says itself what is missing, so an empty text is one.
+        assert_eq!(read(StringArray::from(vec!["", "x"]), Str, ""), " x");
+        let offset = StringArray::from(vec!["2026-01-05T02:30:00Z"]);
+        assert_eq!(read(offset, DateTime, "+07:00"), "2026-01-05T09:30:00");
+        let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(1)])]);
+        assert_eq!(read(lists, Str, ""), "no");
     }
 }

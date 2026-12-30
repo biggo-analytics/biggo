@@ -1,0 +1,15 @@
+// Orders of one quarter with a line that came too late, by priority.
+import "tables.bgo"
+
+orders
+  |> where(o_orderdate >= @1993-07-01 and o_orderdate < @1993-10-01)
+  |> join(
+    lineitem |> where(l_commitdate < l_receiptdate),
+    left_on = o_orderkey,
+    right_on = l_orderkey,
+    how = "semi",
+  )
+  |> group(o_orderpriority)
+  |> agg(order_count = count())
+  |> sort(o_orderpriority)
+  |> print()

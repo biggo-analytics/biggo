@@ -1,0 +1,70 @@
+(type Row {id: int, n: int, k: string, raw: string})
+(let t: table<Row>
+  (call from_rows
+    (list
+      (record (id: 1) (n: 0) (k: "b") (raw: "n/a"))
+      (record (id: 2) (n: 3) (k: "a") (raw: "7"))
+      (record (id: 3) (n: 9) (k: "b") (raw: "12"))
+      (record (id: 4) (n: 0) (k: "a") (raw: "n/a")))))
+(let names
+  (call from_rows
+    (list (record (id: 2) (w: "two")) (record (id: 3) (w: "three")))))
+(call print (|> t (call where (!= n 0)) (call where (== (% 10 n) 1))))
+(call print
+  (|> t
+    (call derive (ok: (!= n 0)))
+    (call where (and ok (== (% 10 n) 1)))
+    (call select id)))
+(call print
+  (|> t
+    (call join names (on: id))
+    (call where (== (% 10 n) 1))
+    (call select id w)))
+(call print
+  (|> t
+    (call join names (on: id) (how: "left"))
+    (call where (not (call is_null w)))
+    (call where (> (call to_int raw) 7))
+    (call select id)))
+(call print
+  (|> t
+    (call group n)
+    (call agg (rows: (call count)))
+    (call where (and (== rows 1) (== (% 10 n) 1)))))
+(call print
+  (|> t
+    (call window (by: n) (rows: (call count)))
+    (call where (== rows 1))
+    (call where (== (% 10 n) 1))
+    (call select id)))
+(call print
+  (call to_rows
+    (|> t (call sort (call desc n)) (call sort k) (call select k n))))
+(call print
+  (call to_rows
+    (|> t
+      (call sort (call desc n))
+      (call where (< id 4))
+      (call sort k)
+      (call take 2)
+      (call select k n))))
+(call print
+  (|> t
+    (call sort (call desc n))
+    (call sort k)
+    (call group k)
+    (call agg (first: (call first n)) (last: (call last n)))))
+(call write_csv
+  (|> t (call sort (call desc id)) (call sort k))
+  "out/step_order.csv")
+(call print (|> (call read_csv <Row> "out/step_order.csv") (call select k id)))
+(let wanted false)
+(call print (|> t (call agg (rows: (call count))) (call where wanted)))
+(call print
+  (call count (|> t (call agg (rows: (call count))) (call where (> rows 9)))))
+(call print
+  (|> t
+    (call where (> id 9))
+    (call derive (zero: 0))
+    (call where (== (% 1 zero) 0))
+    (call count)))

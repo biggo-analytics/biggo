@@ -28,3 +28,21 @@ optimized plan:
   Limit: take 5
     Scan csv "data/sales.csv": product, qty limit 5
 
+plan:
+  Project: region
+    Limit: take 2
+      Limit: skip 1
+        Union
+          Scan csv "data/sales.csv": date, region, product, qty, price
+          Sort: qty
+            Scan csv "data/sales.csv": date, region, product, qty, price
+optimized plan:
+  Limit: skip 1 take 2
+    Union
+      Limit: take 3
+        Scan csv "data/sales.csv": region limit 3
+      Project: region
+        Limit: take 3
+          Sort: qty (first 3)
+            Scan csv "data/sales.csv": region, qty
+

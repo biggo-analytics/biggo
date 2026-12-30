@@ -46,7 +46,7 @@ error: unexpected character '$'
 9 | let x = 5 $ 3
   |           ^
 
-error: expected a variable name, found `in`
+error: `in` is a word of the language; a column, a field or a variable of that name is written in backticks: `in`
   --> errors/syntax.bgo:10:5
    |
 10 | let in = 5

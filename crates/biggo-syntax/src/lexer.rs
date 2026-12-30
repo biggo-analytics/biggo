@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::diag::Diagnostic;
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -63,6 +65,28 @@ impl Lexer<'_> {
         self.diags.push(Diagnostic::new(span, message));
     }
 
+    /// Reports the characters from `start` on, once for all the places that have them.
+    fn error_once(&mut self, start: usize, message: &str) {
+        if !self.diags.iter().any(|diag| diag.message == message) {
+            self.error(start, message);
+        }
+    }
+
+    /// Takes a token as another language writes it. The parser goes on with what is meant, so
+    /// that one slip has one message.
+    fn foreign(&mut self, len: usize, kind: TokenKind, message: &str) -> TokenKind {
+        let start = self.pos;
+        self.pos += len;
+        self.error(start, message);
+        kind
+    }
+
+    fn skip_line(&mut self) {
+        while !matches!(self.byte(0), None | Some(b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
     /// Skips whitespace and `//` comments; returns whether a line break was skipped.
     fn skip_trivia(&mut self) -> bool {
         let mut newline = false;
@@ -75,10 +99,21 @@ impl Lexer<'_> {
                 Some(b' ' | b'\t' | b'\r') => self.pos += 1,
                 Some(b'/') if self.byte(1) == Some(b'/') => {
                     let start = self.pos;
-                    while !matches!(self.byte(0), None | Some(b'\n' | b'\r')) {
-                        self.pos += 1;
-                    }
+                    self.skip_line();
                     self.comments.push(Span::new(start as u32, self.pos as u32));
+                }
+                Some(b'#') => {
+                    let start = self.pos;
+                    self.pos += 1;
+                    self.error_once(start, "a comment begins with `//`, not with `#`");
+                    self.skip_line();
+                }
+                Some(b';') => {
+                    let start = self.pos;
+                    self.pos += 1;
+                    let message = "a statement ends where its line does; leave out the `;`";
+                    self.error_once(start, message);
+                    newline = true;
                 }
                 _ => return newline,
             }
@@ -105,27 +140,68 @@ impl Lexer<'_> {
             }
             '.' => self.take(1, Dot),
             '+' => self.take(1, Plus),
+            '*' if self.byte(1) == Some(b'*') => {
+                self.foreign(2, Star, "`a ** b` is written `pow(a, b)`")
+            }
             '*' => self.take(1, Star),
             '/' => self.take(1, Slash),
             '%' => self.take(1, Percent),
             '-' => self.either(b'>', Arrow, Minus),
             '=' if self.byte(1) == Some(b'>') => self.take(2, FatArrow),
+            '=' if self.byte(1) == Some(b'=') && self.byte(2) == Some(b'=') => {
+                self.foreign(3, EqEq, "`===` is written `==`")
+            }
             '=' => self.either(b'=', EqEq, Eq),
+            '<' if self.byte(1) == Some(b'>') => self.foreign(2, NotEq, "`<>` is written `!=`"),
             '<' => self.either(b'=', LtEq, Lt),
             '>' => self.either(b'=', GtEq, Gt),
             '?' => self.either(b'?', Coalesce, Question),
+            '|' if self.byte(1) == Some(b'|') => self.foreign(2, Or, "`||` is written `or`"),
             '|' => self.either(b'>', Pipe, Bar),
+            '!' if self.byte(1) == Some(b'=') && self.byte(2) == Some(b'=') => {
+                self.foreign(3, NotEq, "`!==` is written `!=`")
+            }
             '!' if self.byte(1) == Some(b'=') => self.take(2, NotEq),
+            '!' => self.foreign(1, Not, "`!` is written `not`"),
+            '~' => self.foreign(1, Not, "`~` is written `not`"),
+            '&' if self.byte(1) == Some(b'&') => self.foreign(2, And, "`&&` is written `and`"),
+            '&' => self.foreign(1, And, "`&` is written `and`"),
             '"' => self.string(),
             // A raw string: `r"\d+"` is a backslash, a `d`, and a plus.
             'r' if self.byte(1) == Some(b'"') => self.raw_string(),
             '`' => self.quoted_name(),
             '@' => self.date(),
+            '0'..='9' if self.at_bare_date() => {
+                self.date();
+                let text = &self.src[start..self.pos];
+                let message = format!(
+                    "a date has an `@` in front, as in `@{text}`; to subtract, write spaces around `-`"
+                );
+                self.error(start, message);
+                Error
+            }
             '0'..='9' => self.number(),
             _ if c == '_' || unicode_ident::is_xid_start(c) => self.word(),
+            '\'' | '\u{2018}' | '\u{201c}' => self.other_quotes(c),
             _ => {
                 self.pos += c.len_utf8();
-                self.error(start, format!("unexpected character {c:?}"));
+                let message = match c {
+                    // They come along when text is copied from a page or a document.
+                    '\u{a0}' | '\u{202f}' | '\u{2007}' | '\u{3000}' => format!(
+                        "this looks like a space and is another character, U+{:04X}; \
+                         write a plain space",
+                        u32::from(c)
+                    ),
+                    '\u{200b}'..='\u{200f}' | '\u{2060}' | '\u{feff}' => format!(
+                        "there is a character here that cannot be seen, U+{:04X}; delete it",
+                        u32::from(c)
+                    ),
+                    '\\' => "unexpected character `\\`; a function is written as in \
+                             `fn(x) { x + 1 }`"
+                        .to_string(),
+                    _ => format!("unexpected character {c:?}"),
+                };
+                self.error(start, message);
                 Error
             }
         }
@@ -146,26 +222,9 @@ impl Lexer<'_> {
     }
 
     fn word(&mut self) -> TokenKind {
-        use TokenKind::*;
         let start = self.pos;
         self.skip_ident();
-        match &self.src[start..self.pos] {
-            "let" => Let,
-            "type" => Type,
-            "fn" => Fn,
-            "if" => If,
-            "else" => Else,
-            "and" => And,
-            "or" => Or,
-            "not" => Not,
-            "in" => In,
-            "true" => True,
-            "false" => False,
-            "null" => Null,
-            "match" => Match,
-            "import" => Import,
-            _ => Ident,
-        }
+        TokenKind::of_word(&self.src[start..self.pos])
     }
 
     fn skip_ident(&mut self) {
@@ -236,6 +295,31 @@ impl Lexer<'_> {
         }
     }
 
+    /// A string in single quotes, or in those that a word processor writes.
+    fn other_quotes(&mut self, open: char) -> TokenKind {
+        let start = self.pos;
+        let close = match open {
+            '\'' => '\'',
+            '\u{2018}' => '\u{2019}',
+            _ => '\u{201d}',
+        };
+        self.pos += open.len_utf8();
+        let rest = &self.src[self.pos..];
+        let line = rest.split(['\n', '\r']).next().unwrap_or(rest);
+        match line.find(close) {
+            Some(end) => {
+                self.pos += end + close.len_utf8();
+                let message = match open {
+                    '\'' => "a string is written in double quotes, as in `\"text\"`",
+                    _ => "a string is written in plain double quotes, as in `\"text\"`",
+                };
+                self.error(start, message);
+            }
+            None => self.error(start, format!("unexpected character {open:?}")),
+        }
+        TokenKind::Error
+    }
+
     /// A string in which a backslash stands for itself, so it ends at the first quote.
     fn raw_string(&mut self) -> TokenKind {
         let start = self.pos;
@@ -255,12 +339,14 @@ impl Lexer<'_> {
         }
     }
 
-    /// A name in backticks, which may contain spaces or be a keyword: `` `order type` ``.
+    /// A name in backticks, which may contain spaces or be a keyword: `` `order type` ``. It
+    /// takes the same escapes as a string.
     fn quoted_name(&mut self) -> TokenKind {
         let start = self.pos;
         self.pos += 1;
         while !matches!(self.byte(0), None | Some(b'\n' | b'`')) {
-            self.pos += 1;
+            let escape = self.byte(0) == Some(b'\\') && !matches!(self.byte(1), None | Some(b'\n'));
+            self.pos += 1 + usize::from(escape);
         }
         if self.byte(0) != Some(b'`') {
             self.error(start, "unterminated quoted name");
@@ -275,6 +361,19 @@ impl Lexer<'_> {
     }
 
     /// Takes everything that could belong to a date literal; the parser validates it.
+    /// Whether `2026-01-31` comes next, which would be a subtraction: the year 1994.
+    fn at_bare_date(&self) -> bool {
+        let next = &self.src.as_bytes()[self.pos..];
+        let digits = |range: Range<usize>| {
+            let digits = next.get(range);
+            digits.is_some_and(|digits| digits.iter().all(u8::is_ascii_digit))
+        };
+        let dash = |place: usize| next.get(place) == Some(&b'-');
+        let fits = digits(0..4) && dash(4) && digits(5..7) && dash(7) && digits(8..10);
+        let ends = |b: &u8| !b.is_ascii_digit() && !matches!(b, b'_' | b'.');
+        fits && next.get(10).is_none_or(ends)
+    }
+
     fn date(&mut self) -> TokenKind {
         self.pos += 1;
         let mut in_time = false;
@@ -317,6 +416,8 @@ mod tests {
         assert_eq!(kinds("`order type` + `if`"), [Ident, Plus, Ident, Eof]);
         assert_eq!(errors("`abc"), ["unterminated quoted name"]);
         assert_eq!(errors("``"), ["a quoted name cannot be empty"]);
+        assert_eq!(kinds(r"`a\`b` + `c\\`"), [Ident, Plus, Ident, Eof]);
+        assert_eq!(errors("`abc\\"), ["unterminated quoted name"]);
         let lexed = lex("a // one\n// two\nb");
         let comments: Vec<_> = lexed.comments.iter().map(|span| span.range()).collect();
         assert_eq!(comments, [2..8, 9..15]);
@@ -352,6 +453,15 @@ mod tests {
         );
         assert_eq!(errors("1e3d"), ["invalid number literal"]);
         assert_eq!(errors("5days"), ["invalid number literal"]);
+        for date in ["2026-01-31", "2026-01-31T18:30:00.5"] {
+            let message = format!(
+                "a date has an `@` in front, as in `@{date}`; to subtract, write spaces around `-`"
+            );
+            assert_eq!(errors(date), [&*message]);
+            assert_eq!(errors(&format!("f({date})")), [message]);
+        }
+        assert_eq!(kinds("2026-1-31"), [Int, Minus, Int, Minus, Int, Eof]);
+        assert_eq!(kinds("2026-01-311"), [Int, Minus, Int, Minus, Int, Eof]);
     }
 
     #[test]
@@ -415,6 +525,57 @@ mod tests {
         assert_eq!(errors("\"abc\\"), ["unterminated string literal"]);
         assert_eq!(errors("12abc"), ["invalid number literal"]);
         assert_eq!(errors("a $ b"), ["unexpected character '$'"]);
-        assert_eq!(errors("a ; b"), ["unexpected character ';'"]);
+    }
+
+    #[test]
+    fn what_other_languages_write_is_understood() {
+        let lexed = |source: &str| {
+            let lexed = lex(source);
+            let kinds: Vec<_> = lexed.tokens.iter().map(|token| token.kind).collect();
+            let said: Vec<_> = lexed.diags.into_iter().map(|diag| diag.message).collect();
+            (kinds, said)
+        };
+        for (source, kind, said) in [
+            ("a && b", And, "`&&` is written `and`"),
+            ("a & b", And, "`&` is written `and`"),
+            ("a || b", Or, "`||` is written `or`"),
+            ("a <> b", NotEq, "`<>` is written `!=`"),
+            ("a === b", EqEq, "`===` is written `==`"),
+            ("a !== b", NotEq, "`!==` is written `!=`"),
+            ("a ** b", Star, "`a ** b` is written `pow(a, b)`"),
+        ] {
+            let expected = (vec![Ident, kind, Ident, Eof], vec![said.to_string()]);
+            assert_eq!(lexed(source), expected, "{source}");
+        }
+        assert_eq!(kinds("a != b"), [Ident, NotEq, Ident, Eof]);
+        assert_eq!(lexed("!a").0, [Not, Ident, Eof]);
+        // A semicolon ends the statement, as was meant, and is reported once.
+        let (kinds, said) = lexed("a; b;");
+        assert_eq!(kinds, [Ident, Ident, Eof]);
+        assert_eq!(
+            said,
+            ["a statement ends where its line does; leave out the `;`"]
+        );
+        assert!(lex("a; b").tokens[1].newline_before);
+        let (kinds, said) = lexed("a # one\nb # two");
+        assert_eq!(kinds, [Ident, Ident, Eof]);
+        assert_eq!(said, ["a comment begins with `//`, not with `#`"]);
+        assert_eq!(
+            errors("'North'"),
+            ["a string is written in double quotes, as in `\"text\"`"]
+        );
+        assert_eq!(
+            errors("“North”"),
+            ["a string is written in plain double quotes, as in `\"text\"`"]
+        );
+        assert_eq!(errors("don't"), ["unexpected character '\\''"]);
+        assert_eq!(
+            errors("a\u{a0}b"),
+            ["this looks like a space and is another character, U+00A0; write a plain space"]
+        );
+        assert_eq!(
+            errors("a \u{200b}b"),
+            ["there is a character here that cannot be seen, U+200B; delete it"]
+        );
     }
 }

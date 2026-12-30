@@ -1,0 +1,64 @@
+(type Sale {date: date, region: string, product: string, qty: int, price: float?})
+(let sales (call read_csv <Sale> "data/sales.csv"))
+(let since "")
+(let until "2026-01-31")
+(let parts 0)
+(let regions: list<string> (list))
+(let nothing: string? null)
+(fn rows(t: table<Sale>) -> int (block (|> t (call count))))
+(call print "all" (|> sales (call count)))
+(call print "or"
+  (call rows
+    (|> sales (call where (or (== since "") (>= date (call to_date since)))))))
+(call print "or"
+  (call rows
+    (|> sales (call where (or (== until "") (<= date (call to_date until)))))))
+(call print "and"
+  (call rows
+    (|> sales (call where (and (!= since "") (>= date (call to_date since)))))))
+(call print "not"
+  (call rows
+    (|> sales
+      (call where (not (and (!= since "") (< date (call to_date since))))))))
+(call print "null"
+  (call rows
+    (|> sales
+      (call where
+        (or (call is_null nothing) (== date (call to_date (?? nothing "none"))))))))
+(call print "in"
+  (call rows
+    (|> sales
+      (call where
+        (or
+          (== (call len regions) 0)
+          (in region (list (index regions 0) "north")))))))
+(call print "inner"
+  (call rows
+    (|> sales
+      (call where
+        (and (> qty 2) (or (== since "") (>= date (call to_date since))))))))
+(call print "if"
+  (call rows
+    (|> sales
+      (call where (if (!= parts 0) (block (> qty (% 10 parts))) (block true))))))
+(call print "else"
+  (call rows
+    (|> sales
+      (call where
+        (if
+          (== parts 0)
+          (block (> qty 2))
+          (if (== (% 10 parts) 1) (block true) (block false)))))))
+(fn given(text: string) -> bool (block (!= text "")))
+(fn from(day: date, start: string) -> bool
+  (block (or (not (call given start)) (>= day (call to_date start)))))
+(call print "function"
+  (call rows (|> sales (call where (call from date since))))
+  (call rows (|> sales (call where (call from date until)))))
+(let share
+  (|> sales
+    (call derive
+      (part: (if (== parts 0) (block 0) (block (+ (% qty parts) (% 10 parts))))))
+    (call select part)
+    (call distinct)))
+(call print share)

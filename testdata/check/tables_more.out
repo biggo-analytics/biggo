@@ -16,7 +16,7 @@ error: `count_by` names its result `count`; rename this column first
 8 | sales |> count_by(count)
   |                   ^^^^^
 
-error: `count_by` takes column names here; write `name = expression` to compute a column
+error: `count_by` takes column names here; compute the column with `derive` first
  --> check/tables_more.bgo:9:19
   |
 9 | sales |> count_by(qty + 1)
@@ -124,92 +124,134 @@ error: `how` must be one of "inner", "left", "right", "full", "semi", "anti", or
 26 | sales |> join(other, how = "sideways")
    |                            ^^^^^^^^^^
 
-error: `tail` takes a table and a number of rows
-  --> check/tables_more.bgo:27:1
+error: `on` names columns that both tables have; for these write `left_on = region, right_on = area`
+  --> check/tables_more.bgo:27:27
    |
-27 | sales |> tail()
+27 | sales |> join(other, on = region == area)
+   |                           ^^^^^^^^^^^^^^
+
+error: `on` names columns that both tables have; for these write `left_on = [region, region, region], right_on = [region, area, region]`
+  --> check/tables_more.bgo:28:27
+   |
+28 | sales |> join(other, on = [region, area == region and region == region])
+   |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `join` pairs the rows whose keys are equal, and `on` names the keys; any other condition goes into a `where` after it
+  --> check/tables_more.bgo:29:27
+   |
+29 | sales |> join(other, on = region < area)
+   |                           ^^^^^^^^^^^^^
+
+error: both tables have a column `qty`; rename or drop one before the join
+  --> check/tables_more.bgo:30:1
+   |
+30 | sales |> join(other, on = region)
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `on` names a column of both tables, as `left_on` and `right_on` do for a key with two names, and neither has a column `area`; both have region, qty
+  --> check/tables_more.bgo:31:27
+   |
+31 | sales |> join(other, on = area)
+   |                           ^^^^
+
+error: `on` names a column of both tables, as `left_on` and `right_on` do for a key with two names, and neither has a column `regoin`; did you mean `region`?
+  --> check/tables_more.bgo:32:27
+   |
+32 | sales |> join(other, on = regoin)
+   |                           ^^^^^^
+
+error: "region" is a string, the same for every row; for the column write `region`, without quotes
+  --> check/tables_more.bgo:33:27
+   |
+33 | sales |> join(sales, on = "region")
+   |                           ^^^^^^^^
+
+error: `tail` takes a table and a number of rows
+  --> check/tables_more.bgo:34:1
+   |
+34 | sales |> tail()
    | ^^^^^^^^^^^^^^^
 
 error: the number of rows must be int, found string
-  --> check/tables_more.bgo:28:15
+  --> check/tables_more.bgo:35:15
    |
-28 | sales |> tail("2")
+35 | sales |> tail("2")
    |               ^^^
 
 error: `sample` takes a table and a number of rows, or `fraction = 0.1`
-  --> check/tables_more.bgo:29:1
+  --> check/tables_more.bgo:36:1
    |
-29 | sales |> sample()
+36 | sales |> sample()
    | ^^^^^^^^^^^^^^^^^
 
 error: `sample` takes a table and a number of rows, or `fraction = 0.1`
-  --> check/tables_more.bgo:30:1
+  --> check/tables_more.bgo:37:1
    |
-30 | sales |> sample(2, fraction = 0.5)
+37 | sales |> sample(2, fraction = 0.5)
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: the fraction of `sample` is from 0 to 1, not 1.5
-  --> check/tables_more.bgo:31:28
+  --> check/tables_more.bgo:38:28
    |
-31 | sales |> sample(fraction = 1.5)
+38 | sales |> sample(fraction = 1.5)
    |                            ^^^
 
 error: the seed must be int, found string
-  --> check/tables_more.bgo:32:27
+  --> check/tables_more.bgo:39:27
    |
-32 | sales |> sample(2, seed = "x")
+39 | sales |> sample(2, seed = "x")
    |                           ^^^
 
 error: `sample` has no argument `weight`; it takes `fraction` and `seed`
-  --> check/tables_more.bgo:33:20
+  --> check/tables_more.bgo:40:20
    |
-33 | sales |> sample(2, weight = 1)
+40 | sales |> sample(2, weight = 1)
    |                    ^^^^^^
 
 error: the number of rows must be int, found string
-  --> check/tables_more.bgo:34:17
+  --> check/tables_more.bgo:41:17
    |
-34 | sales |> sample("some")
+41 | sales |> sample("some")
    |                 ^^^^^^
 
 error: `nulls` must be "first" or "last"
-  --> check/tables_more.bgo:35:28
+  --> check/tables_more.bgo:42:28
    |
-35 | sales |> sort(qty, nulls = "middle")
+42 | sales |> sort(qty, nulls = "middle")
    |                            ^^^^^^^^
 
-error: `sort` has no argument `order`; it takes `nulls`
-  --> check/tables_more.bgo:36:20
+error: `sort` has no argument `order`; `desc(...)` around a key puts the largest first, as in `sort(desc(qty))`
+  --> check/tables_more.bgo:43:20
    |
-36 | sales |> sort(qty, order = "desc")
+43 | sales |> sort(qty, order = "desc")
    |                    ^^^^^
 
 error: `sort` needs at least one key
-  --> check/tables_more.bgo:37:1
+  --> check/tables_more.bgo:44:1
    |
-37 | sales |> sort(nulls = "first")
+44 | sales |> sort(nulls = "first")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: `hash` takes 1 or 2 arguments
-  --> check/tables_more.bgo:38:1
+  --> check/tables_more.bgo:45:1
    |
-38 | hash()
+45 | hash()
    | ^^^^^^
 
 error: `hash` takes 1 or 2 arguments
-  --> check/tables_more.bgo:39:1
+  --> check/tables_more.bgo:46:1
    |
-39 | hash(1, 2, 3)
+46 | hash(1, 2, 3)
    | ^^^^^^^^^^^^^
 
 error: `hash` expects an int, found string
-  --> check/tables_more.bgo:40:9
+  --> check/tables_more.bgo:47:9
    |
-40 | hash(1, "seed")
+47 | hash(1, "seed")
    |         ^^^^^^
 
 error: the seed of `hash` cannot depend on a column
-  --> check/tables_more.bgo:41:21
+  --> check/tables_more.bgo:48:21
    |
-41 | sales |> derive(h = hash(region, qty))
+48 | sales |> derive(h = hash(region, qty))
    |                     ^^^^^^^^^^^^^^^^^

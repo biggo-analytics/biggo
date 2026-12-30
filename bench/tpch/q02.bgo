@@ -1,0 +1,17 @@
+// The cheapest suppliers in Europe of parts of one size and kind.
+import "tables.bgo"
+
+let european = supplier
+  |> join(nation, left_on = s_nationkey, right_on = n_nationkey)
+  |> join(region |> where(r_name == "EUROPE"), left_on = n_regionkey, right_on = r_regionkey)
+
+part
+  |> where(p_size == 15 and ends_with(p_type, "BRASS"))
+  |> join(partsupp, left_on = p_partkey, right_on = ps_partkey)
+  |> join(european, left_on = ps_suppkey, right_on = s_suppkey)
+  |> window(by = p_partkey, order = ps_supplycost, place = rank())
+  |> where(place == 1)
+  |> select(s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, s_comment)
+  |> sort(desc(s_acctbal), n_name, s_name, p_partkey)
+  |> take(100)
+  |> print(rows = 100)

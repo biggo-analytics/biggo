@@ -140,15 +140,31 @@ fn div_round(numerator: i128, denominator: i128) -> Option<i128> {
     quotient.checked_add(if rounds_up { away } else { 0 })
 }
 
+/// `a * b / c` as `div_round` gives it, if all of it fits in 64 bits. Most amounts of money do,
+/// and a division then takes a fraction of the time.
+#[inline]
+fn mul_div_small(a: i128, b: i128, c: i128) -> Option<i128> {
+    let small = |number: i128| i64::try_from(number).ok();
+    let (product, c) = (small(a)?.checked_mul(small(b)?)?, small(c)?);
+    let quotient = product.checked_div(c)?;
+    let rest = (product % c).unsigned_abs();
+    let away = match rest >= c.unsigned_abs() - rest {
+        true if (product < 0) != (c < 0) => -1,
+        true => 1,
+        false => 0,
+    };
+    Some(i128::from(quotient) + away)
+}
+
 /// The product of two decimals, rounded to six places; `None` if it is out of range.
 pub fn decimal_mul(a: i128, b: i128) -> Option<i128> {
-    div_round(a.checked_mul(b)?, DECIMAL_ONE)
+    mul_div_small(a, b, DECIMAL_ONE).or_else(|| div_round(a.checked_mul(b)?, DECIMAL_ONE))
 }
 
 /// The quotient of two decimals, rounded to six places; `None` if it is out of range or `b`
 /// is zero.
 pub fn decimal_div(a: i128, b: i128) -> Option<i128> {
-    div_round(a.checked_mul(DECIMAL_ONE)?, b)
+    mul_div_small(a, DECIMAL_ONE, b).or_else(|| div_round(a.checked_mul(DECIMAL_ONE)?, b))
 }
 
 /// Rounds a decimal to `places` digits after the point; negative places round whole digits.
@@ -237,6 +253,14 @@ pub fn decimal_to_float(value: i128) -> f64 {
     value as f64 / DECIMAL_ONE as f64
 }
 
+/// The mean of `count` ints with the sum `sum`, or of as many decimals when `decimal` is
+/// true. The sum is exact, so the mean does not depend on the order of the values, nor on
+/// how many of them are added up at a time.
+pub fn exact_mean(sum: i128, count: u64, decimal: bool) -> f64 {
+    let unit = if decimal { DECIMAL_ONE as f64 } else { 1.0 };
+    sum as f64 / (count as f64 * unit)
+}
+
 /// The decimal nearest to `value`; `None` if it is not finite or out of range.
 pub fn decimal_from_float(value: f64) -> Option<i128> {
     let scaled = (value * DECIMAL_ONE as f64).round();
@@ -280,6 +304,54 @@ mod tests {
             "1d 01:01:01.25"
         );
         assert_eq!(format_duration(-2 * DAY), "-2d 00:00:00");
+    }
+
+    /// Products and quotients that fit in 64 bits are worked out another way than the others.
+    #[test]
+    fn small_and_large_decimals_are_rounded_alike() {
+        let by_128_bits = |a: i128, b: i128, c: i128| div_round(a.checked_mul(b)?, c);
+        let mut state = 1u64;
+        let mut number = |bits: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            i128::from(state as i64 >> (63 - bits % 64))
+        };
+        let edges = [
+            0,
+            1,
+            -1,
+            2,
+            499_999,
+            500_000,
+            -500_000,
+            1_500_000,
+            i64::MAX.into(),
+        ];
+        let edges = edges
+            .into_iter()
+            .chain([i64::MIN.into(), i128::from(i64::MAX) + 1]);
+        let mut pairs: Vec<(i128, i128)> = Vec::new();
+        for a in edges.clone() {
+            pairs.extend(edges.clone().map(|b| (a, b)));
+        }
+        pairs.extend((0..20_000).map(|bits| (number(bits), number(bits / 7))));
+        for (a, b) in pairs {
+            assert_eq!(
+                decimal_mul(a, b),
+                by_128_bits(a, b, DECIMAL_ONE),
+                "{a} * {b}"
+            );
+            assert_eq!(
+                decimal_div(a, b),
+                by_128_bits(a, DECIMAL_ONE, b),
+                "{a} / {b}"
+            );
+        }
+        assert_eq!(decimal_mul(1_500_000, 1), Some(2));
+        assert_eq!(decimal_mul(-1_500_000, 1), Some(-2));
+        assert_eq!(decimal_div(1, 3_000_000), Some(0));
+        assert_eq!(decimal_div(2_000_000, -3_000_000), Some(-666_667));
     }
 
     #[test]

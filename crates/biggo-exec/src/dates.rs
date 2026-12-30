@@ -1,6 +1,8 @@
 //! Scalar functions on dates, datetimes and durations, computed a row at a time with the
 //! calendar functions that the virtual machine also uses.
 
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -10,12 +12,12 @@ use arrow::array::{
 use biggo_plan::dates::{self, Era, Pattern};
 use biggo_plan::{DataType, ScalarFn};
 
-use crate::expr::Col;
+use crate::expr::{Col, zone};
 use crate::rows::{Ints, Moments, Numbers, Spans, Strs, result, shape};
 use crate::{Error, Result};
 
 fn out_of_range() -> Error {
-    Error(dates::OUT_OF_RANGE.into())
+    Error::new(dates::OUT_OF_RANGE)
 }
 
 /// One int per row, where `f` gives `None` for a null.
@@ -44,13 +46,13 @@ fn held<T>(value: Option<T>) -> Result<Option<T>> {
 fn pattern(args: &[Col]) -> Result<Option<Pattern>> {
     let era = match args.get(2) {
         Some(era) => match Strs::new(era).get(0) {
-            Some(era) => Era::named(era).map_err(Error)?,
+            Some(era) => Era::named(era).map_err(Error::new)?,
             None => return Ok(None),
         },
         None => Era::Common,
     };
     match Strs::new(&args[1]).get(0) {
-        Some(text) => Pattern::new(text, era).map(Some).map_err(Error),
+        Some(text) => Pattern::new(text, era).map(Some).map_err(Error::new),
         None => Ok(None),
     }
 }
@@ -169,8 +171,9 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                     return Ok(None);
                 };
                 let made = dates::make_date(year, month, day);
-                made.map(Some)
-                    .ok_or_else(|| Error(format!("there is no date {year}-{month:02}-{day:02}")))
+                made.map(Some).ok_or_else(|| {
+                    Error::new(format!("there is no date {year}-{month:02}-{day:02}"))
+                })
             })?
         }
         MakeDateTime => {
@@ -185,7 +188,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 }
                 dates::make_datetime(values).map(Some).ok_or_else(|| {
                     let [year, month, day, hour, minute, second] = values;
-                    Error(format!(
+                    Error::new(format!(
                         "there is no datetime \
                          {year}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
                     ))
@@ -196,10 +199,21 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
             let when = Moments::new(first);
             let pattern = pattern(args)?;
             let mut texts = StringBuilder::new();
+            // To write a date takes far longer than to look it up, and a column has few
+            // different days.
+            let mut known: HashMap<i64, String> = HashMap::new();
             for row in 0..rows {
                 match (when.micros(row), &pattern) {
                     (Some(micros), Some(pattern)) => {
-                        texts.append_value(pattern.format(micros).ok_or_else(out_of_range)?);
+                        let write = || pattern.format(micros).ok_or_else(out_of_range);
+                        if !pattern.is_of_whole_days() {
+                            texts.append_value(write()?);
+                            continue;
+                        }
+                        match known.entry(micros.div_euclid(dates::DAY)) {
+                            Entry::Occupied(known) => texts.append_value(known.get()),
+                            Entry::Vacant(place) => texts.append_value(place.insert(write()?)),
+                        }
                     }
                     _ => texts.append_null(),
                 }
@@ -217,7 +231,7 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 } else {
                     "datetime"
                 };
-                Error(format!(
+                Error::new(format!(
                     "cannot read '{text}' as a {what} in the pattern `{}`",
                     pattern.text()
                 ))
@@ -243,12 +257,22 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                 })?,
             }
         }
+        ToZone | ToUtc => {
+            let (when, zone) = (Moments::new(first), zone(args.get(1))?);
+            moments(rows, |row| match (when.micros(row), zone) {
+                (Some(micros), Some(zone)) => held(match func {
+                    ToZone => zone.local(micros),
+                    _ => zone.utc(micros),
+                }),
+                _ => Ok(None),
+            })?
+        }
         TimeBucket => {
             let (when, size) = (Moments::new(first), Spans::new(&args[1]));
             moments(rows, |row| match (when.micros(row), size.get(row)) {
-                (Some(micros), Some(size)) => {
-                    dates::time_bucket(micros, size).map(Some).map_err(Error)
-                }
+                (Some(micros), Some(size)) => dates::time_bucket(micros, size)
+                    .map(Some)
+                    .map_err(Error::new),
                 _ => Ok(None),
             })?
         }
@@ -266,12 +290,14 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
         FiscalYear => {
             let (when, first_month) = (Moments::new(first), Ints::new(&args[1]));
             ints(rows, |row| match (when.day(row), first_month.get(row)) {
-                (Some(day), Some(month)) => dates::fiscal_year(day, month).map(Some).map_err(Error),
+                (Some(day), Some(month)) => {
+                    dates::fiscal_year(day, month).map(Some).map_err(Error::new)
+                }
                 _ => Ok(None),
             })?
         }
         other => {
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "internal error: `{}` is not a date function",
                 other.name()
             )));

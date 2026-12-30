@@ -8,13 +8,13 @@ use arrow::array::{
     Int64Array, new_null_array,
 };
 use arrow::compute::kernels::{boolean, cmp, zip};
-use arrow::compute::{CastOptions, binary, cast_with_options, nullif, try_binary};
+use arrow::compute::{binary, nullif, try_binary};
 use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
 use arrow::error::ArrowError;
 use biggo_plan::{DataType, ScalarFn, scalar, text};
 
-use crate::convert::{arrow_type, decimals};
-use crate::expr::{Col, canonical};
+use crate::convert::decimals;
+use crate::expr::{Col, canonical, convert, zone};
 use crate::rows::{Bools, Ints, Strs, result, shape};
 use crate::{Error, Result};
 
@@ -64,15 +64,6 @@ fn extreme(largest: bool, left: &Col, right: &Col, rows: usize) -> Result<Col> {
     Ok(result(single, zip::zip(&both, &chosen, &nulls)?))
 }
 
-/// Converts with nulls for the values that do not convert.
-fn try_convert(array: &ArrayRef, to: DataType) -> Result<ArrayRef> {
-    let options = CastOptions {
-        safe: true,
-        ..CastOptions::default()
-    };
-    Ok(cast_with_options(array, &arrow_type(to), &options)?)
-}
-
 fn try_to_int(array: &ArrayRef) -> Result<ArrayRef> {
     Ok(match array.data_type() {
         // Converting to an int drops the fraction; Arrow would round instead.
@@ -90,7 +81,7 @@ fn try_to_int(array: &ArrayRef) -> Result<ArrayRef> {
             let ints: Int64Array = values.unary_opt(|value| i64::try_from(value / one).ok());
             Arc::new(ints)
         }
-        _ => try_convert(array, DataType::Int)?,
+        _ => convert(array, DataType::Int, None, true)?,
     })
 }
 
@@ -99,7 +90,7 @@ fn try_to_int(array: &ArrayRef) -> Result<ArrayRef> {
 fn to_bool(col: &Col, strict: bool) -> Result<Col> {
     let single = col.is_scalar();
     let rows = col.values().len();
-    let refuse = |shown: String| Error(format!("cannot convert {shown} to a bool"));
+    let refuse = |shown: String| Error::new(format!("cannot convert {shown} to a bool"));
     let mut built = BooleanBuilder::with_capacity(rows);
     match col.values().data_type() {
         ArrowType::Boolean => {
@@ -201,7 +192,8 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
         }
         TryToInt => first.clone().map(try_to_int),
         TryToFloat | TryToDecimal | TryToDate | TryToDateTime => {
-            first.clone().map(|array| try_convert(array, dtype))
+            let zone = zone(args.get(1))?;
+            first.clone().map(|array| convert(array, dtype, zone, true))
         }
         ToBool => to_bool(first, true),
         TryToBool => to_bool(first, false),
@@ -273,12 +265,17 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
         ParseNumber => {
             let (rows, single) = shape(args, rows);
             let texts = Strs::new(first);
+            let mark = match args.get(1).map(|mark| Strs::new(mark).get(0)) {
+                Some(Some(mark)) => Some(text::decimal_mark(mark).map_err(Error::new)?),
+                Some(None) => None,
+                None => Some('.'),
+            };
             let numbers: Float64Array = (0..rows)
-                .map(|row| text::parse_number(texts.get(row)?))
+                .map(|row| text::parse_number(texts.get(row)?, mark?))
                 .collect();
             Ok(result(single, Arc::new(numbers)))
         }
-        other => Err(Error(format!(
+        other => Err(Error::new(format!(
             "internal error: `{}` is not computed here",
             other.name()
         ))),

@@ -7,3 +7,4 @@ repository.workspace = true
 
 [dependencies]
 unicode-ident.workspace = true
+unicode-width.workspace = true

@@ -5,7 +5,7 @@ the other pages. This page is for quick lookup.
 
 Notation in the tables: *number* means `int`, `float` or `decimal`; *moment* means `date` or
 `datetime`; *any* means any type that can be a column. Every scalar function propagates null: if an
-argument is null, the result is null (except `is_null`).
+argument is null, the result is null (except for `is_null`, and for `concat`, which leaves nulls out).
 
 A built-in function can only be called. It cannot be used as a value (`map(xs, upper)` does not
 work; write `map(xs, fn(s) { upper(s) })` instead), and you cannot give your own function the same
@@ -251,6 +251,8 @@ error: `([a-z]+-` is not a regular expression: unclosed group
 | `parse_date(s, pattern)`, `parse_datetime(s, pattern)` | `string`s | `date`, `datetime` | Text in a pattern as a date or a datetime |
 | `try_parse_date(s, pattern)`, `try_parse_datetime(s, pattern)` | `string`s | `date?`, `datetime?` | The same, with null for text that does not fit |
 | `time_bucket(t, size)` | moment, `duration` | `datetime` | The start of the interval of length `size` that `t` falls in |
+| `to_zone(t, zone)` | moment, `string` | `datetime` | What the clocks of a time zone show when those of UTC show `t` |
+| `to_utc(t, zone)` | moment, `string` | `datetime` | What the clocks of UTC show when those of a time zone show `t` |
 | `to_unix(t)` | moment | `int` | Seconds since 1970-01-01T00:00:00 |
 | `from_unix(n)` | `int` or `float` | `datetime` | The moment `n` seconds after 1970-01-01T00:00:00 |
 | `fiscal_year(d, first_month)` | moment, `int` | `int` | The fiscal year that `d` belongs to |
@@ -303,6 +305,13 @@ print(make_date(2026, 2, 28), time_bucket(@2026-10-09T14:44:59, minutes(15)), fi
   that start in October, `fiscal_year(@2026-10-09, 10)` is 2027.
 - `make_date` and `make_datetime` stop the program for parts that are no date, such as day 30 of
   month 2. No date is earlier than the year 0 or later than the year 9999.
+- A time zone is a place, as in `"Asia/Bangkok"`, `"UTC"`, or a distance from UTC, as in `"+07:00"`.
+  From one place to another go through UTC: `to_zone(to_utc(t, "Asia/Bangkok"), "Asia/Tokyo")`.
+  When summer time ends, clocks show an hour twice, and `to_utc` takes the first of the two; when it
+  starts, they pass over an hour, and a time in it counts as that long after the change.
+  Files with times in them are best read [with `zone`](05-data-sources.md#times-with-an-offset-from-utc).
+- `to_unix` and `from_unix` take the datetime for one in UTC. The Unix time of a clock in Bangkok is
+  `to_unix(to_utc(t, "Asia/Bangkok"))`.
 - `today()` and `now()` read the clock of the machine, in its own time zone, the first time the
   program asks, and give that same moment for the rest of the run. Set the environment variable
   `BIGGO_NOW` to run a program as of another moment: `BIGGO_NOW=2026-01-31T18:30:00 biggo run report.bgo`.
@@ -344,7 +353,9 @@ A pattern is text in which each `%` code stands for a part of the date:
   [chrono library](https://docs.rs/chrono/latest/chrono/format/strftime/index.html), which biggo
   uses. Codes for a time zone are refused, because a `datetime` has none.
 - Names of months and days are in English.
-- Reading is lenient about padding: `%d/%m/%Y` reads both `09/10/2026` and `9/10/2026`.
+- Reading is lenient about padding: `%d/%m/%Y` reads both `09/10/2026` and `9/10/2026`. It is
+  strict about the year: `%Y` needs all four digits, so `31/12/25` does not become the year 25.
+  `%y` reads two, 69 to 99 as 1969 to 1999 and 00 to 68 as 2000 to 2068.
 - `parse_date` and `parse_datetime` stop the program for text that does not fit the pattern or
   that is no real date. The `try_` forms give null instead.
 - `parse_datetime` with a pattern that has no time of day gives the start of the day.
@@ -362,11 +373,11 @@ A pattern is text in which each `%` code stands for a part of the date:
 | `to_float(x)` | `int` `float` `decimal` `string` | `float` |
 | `to_decimal(x)` | `int` `float` `decimal` `string` | `decimal` |
 | `to_string(x)` | any | `string` |
-| `to_date(x)` | `string` `date` `datetime` | `date` |
-| `to_datetime(x)` | `string` `date` `datetime` | `datetime` |
+| `to_date(x)`, `to_date(s, zone)` | `string` `date` `datetime` | `date` |
+| `to_datetime(x)`, `to_datetime(s, zone)` | `string` `date` `datetime` | `datetime` |
 | `to_bool(x)` | `string` `int` `bool` | `bool` |
 | `try_to_int(x)`, `try_to_float(x)`, `try_to_decimal(x)`, `try_to_date(x)`, `try_to_datetime(x)`, `try_to_bool(x)` | as the function without `try_` | the same type, nullable |
-| `parse_number(s)` | `string` | `float?` |
+| `parse_number(s)`, `parse_number(s, decimal = ",")` | `string` | `float?` |
 | `hash(x)`, `hash(x, seed)` | any, `int` | `int` |
 | `null_if(x, value)` | two values of one type | that type, nullable |
 
@@ -378,24 +389,36 @@ let answers = from_rows([{ age: "42", joined: "yes" }, { age: "n/a", joined: "-"
 answers
   |> derive(years = try_to_int(age), member = try_to_bool(joined), known = null_if(joined, "-"))
   |> print()
-print(parse_number("1,234.50"), parse_number("45%"), parse_number("(120)"), parse_number("twelve"))
+print(parse_number("1,234.50"), parse_number("45%"), parse_number("(120)"), parse_number("฿1,500"), parse_number("twelve"))
+print(parse_number("1.234,50 €", decimal = ","), parse_number("12,90"), parse_number("12,90", decimal = ","))
 ```
 
 ```text output
 +-----+--------+-------+--------+-------+
 | age | joined | years | member | known |
 +-----+--------+-------+--------+-------+
-| 42  | yes    | 42    | true   | yes   |
-| n/a | -      | null  | null   | null  |
-| 17  | N      | 17    | false  | N     |
+| 42  | yes    |    42 | true   | yes   |
+| n/a | -      |  null | null   | null  |
+| 17  | N      |    17 | false  | N     |
 +-----+--------+-------+--------+-------+
-1234.5 0.45 -120.0 null
+1234.5 0.45 -120.0 1500.0 null
+1234.5 null 12.9
 ```
 
-- `to_bool` reads `true` / `false`, `t` / `f`, `yes` / `no`, `y` / `n` and `1` / `0`, in any letter
-  case and with spaces around them, and the ints 1 and 0.
-- `parse_number` reads numbers as people write them: with `,` between thousands, with `%` (the
-  result is divided by 100), and in parentheses for a negative amount. Anything else gives null.
+- Texts are read by the rules that also hold [for files](05-data-sources.md#how-values-look-in-files).
+  `to_bool` reads `true` / `false`, `t` / `f`, `yes` / `no`, `y` / `n`, `on` / `off` and `1` / `0`, in
+  any letter case and with spaces around them, and the ints 1 and 0.
+- A text with an offset from UTC, such as `"2026-01-05T09:30:00+07:00"`, needs a time zone:
+  `to_datetime(s, "Asia/Bangkok")` is what the clocks of Bangkok show at that moment, and
+  `to_date(s, "Asia/Bangkok")` the day that it is there.
+- `to_decimal` stops the program for a text with more than 6 digits after the point, and rounds a
+  `float` to 6: `to_decimal(to_float(s))` is the way to round the text.
+- `parse_number` reads numbers as people write them: with `,`, a space or `'` between thousands, with
+  `%` (the result is divided by 100), with the sign or the code of a currency (`$5`, `1,500 THB`), and
+  with a minus on either side or parentheses for a negative amount. `decimal = ","` is for numbers
+  with a comma before the fraction, `1.234,50`. The marks between thousands have to stand where they
+  belong, or the number could mean something else than it seems to: `"12,90"` is null without
+  `decimal = ","`, and so is everything that is not a number.
 - `hash(x)` is a number from 0 up that is the same for the same value on every machine and in
   every version, and spread evenly: `where(hash(customer) % 10 == 0)` keeps the same tenth of
   the customers in every table. A `seed` gives another spread.
@@ -464,10 +487,10 @@ t
 
 ```text output
 +---+---+----+-------+-------------------+-----+--------+------+-------+-------+-------+
-| g | n | ys | total | avg               | mid | spread | low  | start | r     | line  |
+| g | n | ys | total |               avg | mid | spread |  low | start |     r |  line |
 +---+---+----+-------+-------------------+-----+--------+------+-------+-------+-------+
-| a | 3 | 3  | 7     | 4.666666666666667 | 2.0 | 1.528  | 2.0  | 1     | 0.991 | 1.786 |
-| b | 1 | 0  | 5     | null              | 5.0 | null   | null | 5     | null  | null  |
+| a | 3 |  3 |     7 | 4.666666666666667 | 2.0 |  1.528 |  2.0 |     1 | 0.991 | 1.786 |
+| b | 1 |  0 |     5 |              null | 5.0 |   null | null |     5 |  null |  null |
 +---+---+----+-------+-------------------+-----+--------+------+-------+-------+-------+
 ```
 
@@ -488,13 +511,13 @@ read_csv<Sale>("data/sales.csv")
 ```
 
 ```text output
-+--------+-----+-------+--------------------+-------------------------------+--------+------+
-| region | big | every | p90                | products                      | best   | paid |
-+--------+-----+-------+--------------------+-------------------------------+--------+------+
-| east   | 1   | true  | 3.6                | gizmo, widget, gadget         | widget | 31.4 |
-| north  | 2   | true  | 9.100000000000001  | widget, gadget, widget, gizmo | widget | 8.21 |
-| south  | 2   | false | 10.600000000000001 | widget, gadget, widget        | widget | 2.5  |
-+--------+-----+-------+--------------------+-------------------------------+--------+------+
++--------+-----+-------+--------------------+-------------------------------+--------+-------+
+| region | big | every |                p90 | products                      | best   |  paid |
++--------+-----+-------+--------------------+-------------------------------+--------+-------+
+| east   |   1 | true  |  3.6               | gizmo, widget, gadget         | widget | 31.4  |
+| north  |   2 | true  |  9.100000000000001 | widget, gadget, widget, gizmo | widget |  8.21 |
+| south  |   2 | false | 10.600000000000001 | widget, gadget, widget        | widget |  2.5  |
++--------+-----+-------+--------------------+-------------------------------+--------+-------+
 ```
 
 - `quantile` places the share between the two nearest values, in proportion: of the values 1, 2,
@@ -525,10 +548,10 @@ Used only inside `window(...)`. They give one value per row.
 | `ntile(n)` | `int` | Which of `n` groups of nearly equal size the row is in, from 1: `ntile(4)` gives quartiles |
 | `lag(x)`, `lag(x, n)` | type of `x` (nullable) | The value `n` rows earlier |
 | `lead(x)`, `lead(x, n)` | type of `x` (nullable) | The value `n` rows later |
-| `diff(x)`, `diff(x, n)` | type of `x` (nullable) | `x` less its value `n` rows earlier |
+| `diff(x)`, `diff(x, n)` | type of `x` (nullable), `duration?` for a moment | `x` less its value `n` rows earlier |
 | `pct_change(x)`, `pct_change(x, n)` | `float?` | That change as a share of the earlier value: 0.25 is 25% up |
 | `fill_forward(x)`, `fill_backward(x)` | type of `x` | `x`, or where it is null the last value before it, or the next one after it |
-| `cumsum(x)` | type of `x` | Cumulative sum (`int` or `float`) |
+| `cumsum(x)` | type of `x` | The sum so far, of numbers or of durations |
 | `cum_count()`, `cum_count(x)` | `int` | The number of rows so far, or of non-null values of `x` |
 | `cum_min(x)`, `cum_max(x)` | type of `x` | The smallest and the largest value so far |
 | `cum_mean(x)` | `float` | The mean of the values so far |
@@ -557,13 +580,13 @@ read_csv<Visit>("data/visits.csv")
 +------------+------+--------+--------+--------+--------+------+-------+------+
 | day        | site | visits | filled | change | growth | best | last2 | half |
 +------------+------+--------+--------+--------+--------+------+-------+------+
-| 2026-01-01 | a    | 10     | 10     | null   | null   | 10   | 10    | 1    |
-| 2026-01-02 | a    | 15     | 15     | 5      | 0.5    | 15   | 25    | 1    |
-| 2026-01-03 | a    | null   | 15     | null   | null   | 15   | 15    | 2    |
-| 2026-01-04 | a    | 20     | 20     | null   | null   | 20   | 20    | 2    |
-| 2026-01-01 | b    | 7      | 7      | null   | null   | 7    | 7     | 1    |
-| 2026-01-02 | b    | 7      | 7      | 0      | 0.0    | 7    | 14    | 1    |
-| 2026-01-03 | b    | 3      | 3      | -4     | -0.57  | 7    | 10    | 2    |
+| 2026-01-01 | a    |     10 |     10 |   null |   null |   10 |    10 |    1 |
+| 2026-01-02 | a    |     15 |     15 |      5 |   0.5  |   15 |    25 |    1 |
+| 2026-01-03 | a    |   null |     15 |   null |   null |   15 |    15 |    2 |
+| 2026-01-04 | a    |     20 |     20 |   null |   null |   20 |    20 |    2 |
+| 2026-01-01 | b    |      7 |      7 |   null |   null |    7 |     7 |    1 |
+| 2026-01-02 | b    |      7 |      7 |      0 |   0.0  |    7 |    14 |    1 |
+| 2026-01-03 | b    |      3 |      3 |     -4 |  -0.57 |    7 |    10 |    2 |
 +------------+------+--------+--------+--------+--------+------+-------+------+
 ```
 
@@ -611,7 +634,7 @@ noted).
 | `union(a, b, ...)` | Appends the rows of several tables; columns go by name |
 | `intersect(a, b)` | The distinct rows of `a` that are also rows of `b` |
 | `except(a, b)` | The distinct rows of `a` that are not rows of `b` |
-| `pivot(t, column, [values], aggregate)` | The values of `column` become columns |
+| `pivot(t, column, [values], aggregate, others = "other")` | The values of `column` become columns. `others` names a column for the rows with any other value, or is `null` to leave them out; without it such a row stops the program |
 | `unpivot(t, a, b, names = "name", values = "value")` | Columns become rows |
 | `explode(t, column)`, `explode(t, column, sep)` | Splits a string that holds several values into several rows |
 | `collect(t)` | Runs the query and keeps the result in memory |
@@ -632,21 +655,21 @@ print(columns(sales))
 +---------+-------+
 | product | count |
 +---------+-------+
-| widget  | 5     |
-| gadget  | 3     |
-| gizmo   | 2     |
+| widget  |     5 |
+| gadget  |     3 |
+| gizmo   |     2 |
 +---------+-------+
 9
 +-------+
 | least |
 +-------+
-| 0.0   |
+|   0.0 |
 +-------+
 +---------+-------+
 | product | price |
 +---------+-------+
-| gadget  | null  |
-| widget  | 2.5   |
+| gadget  |  null |
+| widget  |   2.5 |
 +---------+-------+
 +------------+---------+
 | date       | product |
@@ -686,6 +709,7 @@ Details: [Working with tables](04-tables.md)
 | Function | Meaning |
 | --- | --- |
 | `read_csv<T>(path)`, `read_csv<T>(path, delimiter = d, encoding = e, header = false, skip = n, nulls = [...])` | A table from a CSV file, which can have another delimiter than `,`, another encoding than UTF-8, lines before its header or no header, and texts that mean null |
+| `read_csv<T>(path, zone = "Asia/Bangkok")`, and so every other function that reads | Times with an offset from UTC, `2026-01-05T09:30:00+07:00`, are read as what the clocks of the zone show. Without `zone` they are an error |
 | `read_parquet<T>(path)` | A table from a Parquet file |
 | `read_json<T>(path)` | A table from a file of JSON objects: one per line, or one array of them |
 | `read_csv<T>(pattern, file_name = "column")`, and so `read_json` and `read_parquet` | A table from every file that a pattern such as `"logs/*.csv"` matches; the column named takes the path of the file of each row |
@@ -830,7 +854,7 @@ Details: [statistics](04-tables.md#statistics)
 
 | Function | Meaning |
 | --- | --- |
-| `print(a, b, ...)`, `print(t, rows = n)` | Prints the values separated by spaces, then a newline; a table is run and its first 50 rows are printed, or its first `n` |
+| `print(a, b, ...)`, `print(t, rows = n)` | Prints the values separated by spaces, then a newline; a table is run and its first 50 rows are printed, or its first `n`. On a terminal, a wide table is made to fit |
 | `to_markdown(t)`, `to_html(t)` | The whole table as the text of a Markdown table, or of an HTML `<table>` |
 | `write_markdown(t, path)`, `write_html(t, path)` | Writes the whole table as a Markdown file, or as a page that a browser opens |
 | `explain(t)` | Prints the query's plan, both before and after it is optimized, without running it |
@@ -857,7 +881,8 @@ optimized plan:
     Table: 2 rows
 ```
 
-`print` shows strings and dates bare when they are top-level values, and as literals
+In a table, a character that cannot be seen shows as it is written in a program: a line break as
+`\n`. Outside of tables, `print` shows strings and dates bare when they are top-level values, and as literals
 (with `"` or `@`) when they are inside a list, record or map. Details of `assert`:
 [biggo test](07-tools.md#biggo-test)
 
@@ -909,10 +934,10 @@ write_html(totals, "out/totals.html")
 +--------+-------+-------+
 | branch | units | share |
 +--------+-------+-------+
-| north  | 21    | 0.467 |
-| south  | 17    | 0.378 |
+| north  |    21 | 0.467 |
+| south  |    17 | 0.378 |
 +--------+-------+-------+
-... only the first 2 rows are shown
+... 2 of 3 rows are shown
 | branch | units | share |
 | --- | ---: | --- |
 | north | 21 | 46.7% |
@@ -930,3 +955,28 @@ write_html(totals, "out/totals.html")
   the file.
 - To choose how numbers look, format them into text first, with `format_number` or
   `format_percent`.
+
+## Keywords and operators
+
+These are not functions, but the words and signs of the language itself. They are listed here so
+that `biggo help match` and `biggo help '??'` find them.
+
+| Form | Meaning |
+| --- | --- |
+| `let name = value`, `let name: int = value` | Gives a value a [name](02-language.md#variables) |
+| `fn name(x: int) -> int { ... }` | Declares a [function](02-language.md#functions) |
+| `fn(x) { ... }` | A function without a name, to pass to [another one](02-language.md#lambda-and-functions-as-values) |
+| `type Name = { column: type, ... }` | Names a [record type](03-types.md), such as that of the rows of a file |
+| `{ ...record, field: value }` | A [record](02-language.md#record) made from another one, with the fields that are written out new or replaced |
+| `import "file.bgo"` | Brings in the functions, variables and types of [another file](02-language.md#import) |
+| `if condition { a } else { b }` | `a` or `b`, by a [condition](02-language.md#if). It works on columns too |
+| `match value { 1 => a, 2 \| 3 => b, _ => c }` | The arm of the first [pattern](02-language.md#match) that the value fits. It works on columns too |
+| `true`, `false`, `null` | The truth values, and a [value that is missing](02-language.md#null) |
+| `a and b`, `a or b`, `not a` | Whether both, one or none of the conditions hold |
+| `x in list`, `x not in list` | Whether a list has the value |
+| `a == b`, `a != b`, `a < b`, `a <= b`, `a > b`, `a >= b` | Comparisons. Compared with null, a value gives null: use `is_null(x)` |
+| `a ?? b` | `a` if it is not null, otherwise `b` |
+| `a + b`, `a - b`, `a * b`, `a / b`, `a % b` | Arithmetic. `/` gives a fraction and `%` the remainder; `+` also joins strings and lists |
+| `x \|> f(y)` | `f(x, y)`: passes a value on to the next [step](02-language.md#pipeline) |
+
+The order in which operators bind is in [Operators](02-language.md#operators).

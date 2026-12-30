@@ -47,6 +47,37 @@ print(total, longer)
 The exceptions are `-`, `(` and `[`: at the start of a line they always begin a new statement,
 because each of the three can start an expression by itself (`-x`, `(a + b)`, `[1, 2]`).
 
+### A value that nothing uses
+
+A statement that only computes a value does nothing, so it is an error. Most often a `print` is
+missing, or the line was meant to go on:
+
+```biggo error
+let price = 100
+let fee = 5
+let total = price
+  - fee
+total == 95
+print(total)
+```
+
+```text output
+error: this value is not used, as a line that begins with `-` starts a new statement; to go on from the line above, put the whole expression in parentheses, or move the `-` to the end of the line above
+ --> example.bgo:4:3
+  |
+4 |   - fee
+  |   ^^^^^
+
+error: this comparison is not used; `==` compares, and `let name = value` gives a name a value
+ --> example.bgo:5:1
+  |
+5 | total == 95
+  | ^^^^^^^^^^^
+```
+
+The same goes for a statement inside a block, except the last one, whose value is that of the block.
+At the prompt of the REPL a value is shown, so it is used.
+
 ### comment
 
 `//` to the end of the line is a comment. There are no multi-line comments.
@@ -74,9 +105,9 @@ true false null
 | `int` | `42`, `1_000_000` | 64-bit integer. `_` can separate digits |
 | `float` | `3.14`, `2.5e3` | 64-bit floating point (IEEE 754) |
 | `decimal` | `19.99d`, `5d` | Exact decimal with 6 decimal places. Ends with `d` |
-| `string` | `"text"`, `r"\d+"` | UTF-8. Supported escapes: `\n` `\t` `\r` `\0` `\\` `\"`. In a raw string, written with `r` in front, a backslash is only a backslash, and the string ends at the first `"` |
+| `string` | `"text"`, `r"\d+"` | UTF-8. Supported escapes: `\n` `\t` `\r` `\0` `\\` `\"` `` \` ``, and `\u{e3f}` for the character with that number in Unicode, here `฿`. In a raw string, written with `r` in front, a backslash is only a backslash, and the string ends at the first `"` |
 | `bool` | `true`, `false` | |
-| `date` | `@2026-01-31` | A calendar date. It must be a date that exists |
+| `date` | `@2026-01-31` | A calendar date. It must be a date that exists. The `@` tells it from a subtraction |
 | `datetime` | `@2026-01-31T18:30:00` | Seconds are optional. Up to 6 digits of fractional seconds. No time zone |
 | null | `null` | "No value". Allowed only with a type that ends in `?` |
 
@@ -190,7 +221,7 @@ if n > 1 { print("big") }
 ```
 
 ```text output
-error: this condition can be null; say what null means, for example with `?? false`
+error: this condition can be null; say what null means, with the condition in parentheses, for example `(a > b) ?? false`
  --> example.bgo:2:4
   |
 2 | if n > 1 { print("big") }
@@ -198,7 +229,8 @@ error: this condition can be null; say what null means, for example with `?? fal
 ```
 
 The condition of an `if` must be a `bool` that is not null. The program has to say for itself what
-null means, for example `if n > 1 ?? false { ... }`.
+null means, for example `if (n > 1) ?? false { ... }`. The parentheses are needed, because `??`
+binds more tightly than a comparison.
 
 ```biggo error
 let n: int? = null
@@ -652,8 +684,9 @@ print(counts)
 - `m[key]` has the type `V?`: it is null when the key is not there. Use `??` to set a default value.
 - A map remembers the order in which its keys were first inserted. `keys`, `values` and printing
   follow that order.
-- `put` does not modify the original map. It returns a new map (it has to copy the whole map, so it
-  suits small to medium maps).
+- `put` does not modify the original map. It returns a new map. Where nothing else holds the original,
+  as in the `fold` above, nothing has to be copied for that, so a map of many thousand keys can be built
+  one `put` at a time.
 
 A `{ ... }` that starts with `name:` is a record, one that starts with `literal:` is a map, and
 anything else is a block. So the keys of a map that is written out directly must be literals. If a
@@ -714,11 +747,13 @@ print(area(door), area(unit_square))
 - `import` must be at the top of the file, before any other statement.
 - An imported file is *run* once (its top-level statements really execute, including `print`),
   before the file that imports it. It runs only once, no matter how many places import it.
+- All the files are checked before the first of them runs, so an error in any of them stops the
+  program before it has done anything.
 - All names live in one place (there are no namespaces): names from an imported file, including
   names from the files that it imports in turn, can be used directly. A name that is declared again
   later shadows the earlier one.
 - The paths of data files in an imported file are relative to the location of that file itself.
-- A circular import (A imports B, B imports A) is an error.
+- A circular import (A imports B, B imports A) is an error, and so is a file larger than 16 MB.
 - `biggo build` also bundles the imported files into the executable.
 
 ## Names
@@ -741,7 +776,10 @@ print(`unit price` * 4)
 10.0
 ```
 
-Keywords: `let` `fn` `type` `import` `if` `else` `match` `and` `or` `not` `true` `false` `null`
+In backticks, a line break, a backtick and a backslash are written `\n`, `` \` `` and `\\`, as in a
+string: a column with the header `Price`, a line break and `(THB)` is `` `Price\n(THB)` ``.
+
+Keywords: `let` `fn` `type` `import` `if` `else` `match` `and` `or` `not` `in` `true` `false` `null`
 
 The name of a built-in function (such as `print`, `sum`, `map`, `where`) cannot be used to name a
 function, but it can be used as the name of a variable or a column, because a built-in function is
@@ -767,6 +805,28 @@ error: division by zero
   |
 2 |   id % buckets
   |   ^^^^^^^^^^^^
+```
+
+A query runs when its result is needed, which can be far from where it is written. Its error points at
+the expression that failed, with the values that it read in the first row that it failed for, what could
+be written instead, and the line at which the query ran:
+
+```biggo error
+let orders = from_rows([{ id: 1, paid: "250" }, { id: 2, paid: "1,200" }])
+let amounts = orders |> derive(amount = to_int(paid))
+
+print(amounts |> agg(total = sum(amount)))
+```
+
+```text output
+error: cannot convert '1,200' to an int
+ --> example.bgo:2:41
+  |
+2 | let amounts = orders |> derive(amount = to_int(paid))
+  |                                         ^^^^^^^^^^^^
+  = in the row with paid = "1,200"
+  = `try_to_int` gives null instead, and `parse_number` reads it as 1200.0
+  = the query runs at line 4
 ```
 
 The runtime errors of the language (not counting those that come from data, such as a missing file

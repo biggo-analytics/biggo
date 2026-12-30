@@ -72,7 +72,7 @@ pub fn scalar_array(value: &Scalar, dtype: DataType) -> Result<ArrayRef> {
         Scalar::DateTime(value) => Arc::new(TimestampMicrosecondArray::from(vec![*value])),
         Scalar::Duration(value) => Arc::new(DurationMicrosecondArray::from(vec![*value])),
         Scalar::Decimal(value) => decimals(Decimal128Array::from(vec![*value]))?,
-        Scalar::List(_) => return Err(Error("a list is not a value of a column".into())),
+        Scalar::List(_) => return Err(Error::new("a list is not a value of a column")),
     })
 }
 
@@ -98,14 +98,14 @@ pub fn scalar_at(array: &dyn Array, index: usize) -> Result<Scalar> {
         ArrowType::Decimal128(..) => {
             Scalar::Decimal(array.as_primitive::<Decimal128Type>().value(index))
         }
-        other => return Err(Error(format!("unexpected column type {other}"))),
+        other => return Err(Error::new(format!("unexpected column type {other}"))),
     })
 }
 
 /// Builds a column of type `dtype` from single values.
 pub fn scalars_to_array(values: impl Iterator<Item = Scalar>, dtype: DataType) -> Result<ArrayRef> {
     let mismatch = |value: &Scalar| {
-        Error(format!(
+        Error::new(format!(
             "internal error: {value} in a {} column",
             dtype.name()
         ))

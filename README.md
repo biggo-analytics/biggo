@@ -5,9 +5,13 @@ A program reads data in as tables, transforms them with pipelines, and prints or
 Everything is type-checked before the program runs, including the name and type of every column,
 and queries run on a columnar engine that uses every core of the machine.
 
-**Status:** version 0.2.0. It works as documented, but the language can still change. Its tests
-run on macOS, Linux and Windows; it has been used by hand on macOS (Apple Silicon) only. See the
-[known limitations](#known-limitations) and the [roadmap](ROADMAP.md).
+**Status:** the released version is 0.2.0. It works as documented, but the language can still change.
+Its tests run on macOS, Linux and Windows; it has been used by hand on macOS (Apple Silicon) only. See
+the [known limitations](#known-limitations) and the [roadmap](ROADMAP.md).
+
+This page and the [documentation](docs) describe the code in this repository, which is ahead of the
+release. [CHANGELOG.md](CHANGELOG.md) lists what is different, under "Not released yet", and the pages
+of 0.2.0 are [at its tag](https://github.com/biggo-analytics/biggo/tree/v0.2.0).
 
 ```biggo
 type Sale = { date: date, region: string, product: string, qty: int, price: float? }
@@ -26,9 +30,9 @@ read_csv<Sale>("docs/data/sales.csv")
 +--------+-------+-------+--------+
 | region | month | total | orders |
 +--------+-------+-------+--------+
-| east   | 2     | 199.8 | 1      |
-| north  | 3     | 100.0 | 1      |
-| north  | 1     | 55.0  | 2      |
+| east   |     2 | 199.8 |      1 |
+| north  |     3 | 100.0 |      1 |
+| north  |     1 |  55.0 |      2 |
 +--------+-------+-------+--------+
 ```
 
@@ -37,7 +41,10 @@ read_csv<Sale>("docs/data/sales.csv")
 - **Errors are caught before the program runs.** The whole language is statically typed: a
   misspelled column name, a mismatched type, or a null you forgot to handle is a compile error
   with a location and a hint, before a single row of data is read.
-- **Fast.** A query over a 5-million-row CSV file takes about 0.2 seconds on an 8-core laptop,
+- **No guessing about data.** A number that does not fit its column, a time with an offset from UTC and
+  no word on how to read it, or a row that a `pivot` has no column for is not rounded, moved or left
+  out. It stops the program, with a message that names the place and says what to write.
+- **Fast.** A query over a 5-million-row CSV file takes about 0.15 seconds on an 8-core laptop,
   in the same range as DuckDB and Polars ([Performance](#performance) shows where it is ahead
   and where it is behind). It computes column by column on Apache Arrow, has an optimizer, and
   runs every stage in parallel.
@@ -54,24 +61,25 @@ read_csv<Sale>("docs/data/sales.csv")
 
 ## Getting started
 
-You need Rust (tested with 1.99) and the system's C compiler.
+On macOS and Linux, this puts the latest release in `~/.local/bin`, after checking it against the
+checksums of the release. The [releases](https://github.com/biggo-analytics/biggo/releases) also have an
+executable for Windows.
 
 ```sh
-git clone https://github.com/biggo-analytics/biggo.git && cd biggo
-cargo build --release
-cp target/release/biggo ~/.local/bin/      # or anywhere on your PATH
+curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh | sh
 
 biggo run hello.bgo          # run a program
 biggo repl                   # try things one line at a time
 biggo check hello.bgo        # type-check only
 ```
 
-Releases, starting with 0.2.0, come with executables built for macOS, Linux and Windows, so
-that Rust is not needed. This puts the latest one in `~/.local/bin`, after checking it against
-the checksums of the release:
+To build it yourself, you need Rust (tested with 1.99 and with the newest stable version) and the
+system's C compiler:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh | sh
+git clone https://github.com/biggo-analytics/biggo.git && cd biggo
+cargo build --release
+cp target/release/biggo ~/.local/bin/      # or anywhere on your PATH
 ```
 
 Read on: [Getting started](docs/01-getting-started.md)
@@ -147,23 +155,23 @@ print(describe(sales |> select(qty, price)))
 +---------+-------+-------+------+
 | product | north | south | east |
 +---------+-------+-------+------+
-| gadget  | 3     | 5     | 1    |
-| gizmo   | 1     | null  | 2    |
-| widget  | 17    | 12    | 4    |
+| gadget  |     3 |     5 |    1 |
+| gizmo   |     1 |  null |    2 |
+| widget  |    17 |    12 |    4 |
 +---------+-------+-------+------+
 +--------+---------+-----+
 | region | product | qty |
 +--------+---------+-----+
-| east   | widget  | 4   |
-| north  | widget  | 10  |
-| south  | widget  | 12  |
+| east   | widget  |   4 |
+| north  | widget  |  10 |
+| south  | widget  |  12 |
 +--------+---------+-----+
-+--------+--------+-------+-------+--------------------+-------------------+-----+--------+-------+
-| column | type   | count | nulls | mean               | stddev            | min | median | max   |
-+--------+--------+-------+-------+--------------------+-------------------+-----+--------+-------+
-| qty    | int    | 10    | 0     | 4.5                | 4.034572812303401 | 0.0 | 3.5    | 12.0  |
-| price  | float? | 9     | 1     | 25.822222222222223 | 42.14584136595739 | 2.5 | 2.5    | 100.0 |
-+--------+--------+-------+-------+--------------------+-------------------+-----+--------+-------+
++--------+--------+-------+-------+--------------------+--------------------+-----+--------+-------+
+| column | type   | count | nulls |               mean |             stddev | min | median |   max |
++--------+--------+-------+-------+--------------------+--------------------+-----+--------+-------+
+| qty    | int    |    10 |     0 |  4.5               |  4.034572812303401 | 0.0 |    3.5 |  12.0 |
+| price  | float? |     9 |     1 | 25.822222222222223 | 42.14584136595739  | 2.5 |    2.5 | 100.0 |
++--------+--------+-------+-------+--------------------+--------------------+-----+--------+-------+
 ```
 
 The type of a table is tracked through the whole pipeline:
@@ -178,7 +186,7 @@ read_csv<Sale>("docs/data/sales.csv")
 ```
 
 ```text output
-error: `product` is a built-in function, which can only be called; to pass it along, wrap it in a function: `fn(x) { product(x) }`
+error: there is no column or variable `product`; the table has region, units; the function of that name is called, as in `product(...)`
  --> example.bgo:5:12
   |
 5 |   |> where(product == "widget")
@@ -212,13 +220,13 @@ ok
 | --- | --- |
 | `biggo run file.bgo` | Runs a program; `biggo run -e '...'` runs one given on the command line |
 | `biggo repl` | Interactive mode, with line editing, history, `:type` and `:help` |
-| `biggo check file.bgo` | Reports syntax and type errors without running the program |
-| `biggo explain file.bgo` | Shows each query's plan before and after optimization, without running it |
+| `biggo check paths` | Reports syntax and type errors without running the programs. A path is a file or a folder |
+| `biggo explain file.bgo` | Shows each query's plan before and after optimization, in place of its result |
 | `biggo test [path]` | Runs the tests in `*_test.bgo` files |
-| `biggo fmt [--check] files` | Formats code |
+| `biggo fmt [--check] paths` | Formats code, or lists the files that need it |
 | `biggo build file.bgo -o app` | Builds a standalone executable |
-| `biggo infer data.csv` | Prints the row type of a data file, so that it need not be typed |
-| `biggo help substring` | What a built-in function does |
+| `biggo infer data.csv` | Prints the row type of a data file, or of all files that a pattern matches, and the call that reads it |
+| `biggo help substring` | What a function, a keyword or an operator does; `biggo help --list` names them all |
 | `biggo lsp` | Language server for editors (errors as you type, hover, completion, formatting) |
 
 The VS Code extension is in [`editors/vscode`](editors/vscode).
@@ -230,16 +238,20 @@ start-up; the others' do not.
 
 | Query | biggo | DuckDB 1.5.6 | Polars 2.0.0 |
 | --- | --- | --- | --- |
-| Filter + group (CSV) | 0.21 | 0.27 | 0.15 |
-| Group into 1 million groups (CSV) | 0.38 | 0.29 | 0.14 |
-| Join + group (CSV) | 0.24 | 0.27 | 0.13 |
-| Top 5 by a computed value (CSV) | 0.24 | 0.27 | 0.14 |
+| Filter + group (CSV) | 0.14 | 0.26 | 0.14 |
+| Group into 1 million groups (CSV) | 0.25 | 0.29 | 0.13 |
+| Join + group (CSV) | 0.14 | 0.26 | 0.12 |
+| Top 5 by a computed value (CSV) | 0.13 | 0.26 | 0.13 |
 | Filter + group (Parquet) | 0.06 | 0.02 | 0.02 |
-| Pivot (CSV) | 0.24 | 0.27 | 0.15 |
-| Window over 1 million partitions (CSV) | 0.47 | 0.47 | 0.45 |
-| Filter + group (JSON Lines) | 0.43 | 0.19 | 0.56 |
-| Count distinct (CSV) | 0.22 | 0.30 | 0.19 |
-| Decimal sum (CSV) | 0.18 | 0.25 | 0.14 |
+| Pivot (CSV) | 0.19 | 0.26 | 0.12 |
+| Window over 1 million partitions (CSV) | 0.38 | 0.44 | 0.46 |
+| Filter + group (JSON Lines) | 0.35 | 0.18 | 0.54 |
+| Count distinct (CSV) | 0.15 | 0.28 | 0.18 |
+| Decimal sum (CSV) | 0.12 | 0.24 | 0.13 |
+
+These are the times of the code in this repository on 30 December 2026, which is faster than the release
+0.2.0. In the 22 queries of TPC-H, which join up to eight tables, biggo gives the same answers as DuckDB
+and takes about twice as long.
 
 The method, the detailed results, scaling with thread count, the speed of the VM, and the slow
 spots are in [Performance](docs/09-performance.md).
@@ -248,7 +260,7 @@ spots are in [Performance](docs/09-performance.md).
 
 | Page | Contents |
 | --- | --- |
-| [Getting started](docs/01-getting-started.md) | Building, a first program, the REPL |
+| [Getting started](docs/01-getting-started.md) | Installing, a first program, the REPL |
 | [The language](docs/02-language.md) | Syntax, variables, functions, lambdas, `if`, `match`, lists, records, maps, `import` |
 | [The type system](docs/03-types.md) | Every type, nullable types, conversions, type inference |
 | [Working with tables](docs/04-tables.md) | `where` `select` `group` `agg` `join` `window` `pivot`, statistics and more |
@@ -259,6 +271,7 @@ spots are in [Performance](docs/09-performance.md).
 | [Performance](docs/09-performance.md) | Benchmarks, method, limitations |
 | [Grammar](docs/10-grammar.md) | The formal grammar |
 | [Roadmap](ROADMAP.md) | What comes next |
+| [Changes](CHANGELOG.md) | What is new, and what programs written for an older version may need |
 
 Every example program in the documentation is run by `cargo test`, and the output shown is
 compared with the real output.
@@ -276,6 +289,7 @@ crates/
   biggo-lsp/      language server
   biggo-cli/      the biggo command
 ROADMAP.md        what comes next
+CHANGELOG.md      what is new in each version
 docs/             documentation and sample data
 editors/vscode/   VS Code extension
 bench/            benchmarks, and scripts that compare with DuckDB / Polars / CPython
@@ -294,8 +308,8 @@ python3 bench/run.py           # benchmarks (build with --release and generate t
 
 ## Known limitations
 
-- The data of a query that sorts a whole table, uses `window`, is the right side of a `join`, or
-  groups into many groups has to fit in RAM (nothing spills to disk yet).
+- The data of a query that sorts a whole table, uses `window`, joins two large tables, or groups
+  into many groups has to fit in RAM (nothing spills to disk yet).
 - A `where` in biggo is not made part of the SQL that a database runs: filter a large table in
   the query. Of the database servers, PostgreSQL, MySQL and MariaDB can be read and written.
 - There are no `for` or `while` loops (use `map`, `filter`, `fold`, `each`, or recursion), and a
@@ -309,16 +323,16 @@ python3 bench/run.py           # benchmarks (build with --release and generate t
 
 ## Roadmap
 
-What comes next, in the order it will be built and with no dates. [ROADMAP.md](ROADMAP.md) lists
+The goals, in the order in which they are worked on and with no dates. [ROADMAP.md](ROADMAP.md) lists
 every function and feature that is planned, with its priority.
 
-| Release | Goal | Main work |
+| Goal | Built | Still to come |
 | --- | --- | --- |
-| 0.2 | The standard library | `in`, math, safe conversion, date functions, quantiles and other aggregates, more window functions, `count_by`, sampling, list functions, number formatting; CI and prebuilt binaries |
-| 0.3 | Data in and out | `biggo infer`, Excel, files without a header, many files with `*`, PostgreSQL and MySQL, Markdown and HTML output |
-| 0.4 | A language with more reuse | User-defined functions on columns, functions that accept more than one table shape, generics, `import ... as` |
-| 0.5 | A faster engine, and data larger than memory | Parquet row-group skipping, grouping into many groups, parallel `join`, spilling to disk |
-| 1.0 | Stable | A frozen language, fuzzing, checking results against DuckDB |
+| 0.2: the standard library | Math, safe conversion, dates, aggregates, window functions, sampling, lists, number formatting; CI and prebuilt executables | `recode` for codes and labels, `cut` for ranges, values written inside strings, subtotals |
+| 0.3: data in and out | `biggo infer`, Excel, many files by a pattern, PostgreSQL and MySQL, time zones, Markdown and HTML output | Compressed files, appending, standard input, `where` as a part of the SQL |
+| 0.4: a language with more reuse | Functions of the program on columns, and over any table that has the columns they name; defaults for parameters | Generic functions, `import ... as`, a fuller `match` |
+| 0.5: a faster engine, and data larger than memory | Readers of its own for CSV and JSON, faster keys for `group` and `join`, results made a batch at a time | Queries that run as pipelines, a parallel `join`, a memory limit, spilling to disk |
+| 1.0: stable | | A frozen language, fuzzing, random queries compared with DuckDB |
 
 Found a bug, or want to propose a feature? Open an issue at
 <https://github.com/biggo-analytics/biggo/issues>.

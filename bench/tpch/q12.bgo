@@ -1,0 +1,13 @@
+// Whether a slower way to ship made urgent orders late.
+import "tables.bgo"
+
+lineitem
+  |> where(
+    l_shipmode in ["MAIL", "SHIP"] and l_commitdate < l_receiptdate and l_shipdate < l_commitdate and l_receiptdate >= @1994-01-01 and l_receiptdate < @1995-01-01,
+  )
+  |> join(orders, left_on = l_orderkey, right_on = o_orderkey)
+  |> derive(urgent = o_orderpriority in ["1-URGENT", "2-HIGH"])
+  |> group(l_shipmode)
+  |> agg(high_line_count = count_if(urgent), low_line_count = count_if(not urgent))
+  |> sort(l_shipmode)
+  |> print()

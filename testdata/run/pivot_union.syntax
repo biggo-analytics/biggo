@@ -1,0 +1,38 @@
+(type Sale {region: string, product: string, day: date, units: int})
+(let sales: table<Sale>
+  (call from_rows
+    (list
+      (record
+        (region: "north")
+        (product: "widget")
+        (day: @2026-01-05)
+        (units: 10))
+      (record
+        (region: "north")
+        (product: "gadget")
+        (day: @2026-01-06)
+        (units: 30))
+      (record
+        (region: "south")
+        (product: "widget")
+        (day: @2026-01-07)
+        (units: 12))
+      (record
+        (region: "south")
+        (product: "widget")
+        (day: @2026-01-08)
+        (units: 2)))))
+(call print
+  (|> sales
+    (call group region)
+    (call pivot product
+      (list "widget" "gadget")
+      (best: (call arg_max day units))
+      (worst: (call arg_min day units)))))
+(type Line {id: int, note: string?})
+(let one (call from_rows (list (record (id: 1) (note: "a")))))
+(let other: table<Line>
+  (call from_rows
+    (list (record (id: 2) (note: null)) (record (id: 3) (note: "c")))))
+(call write_parquet (call union one other) "out/union.parquet")
+(call print (call read_parquet <Line> "out/union.parquet"))

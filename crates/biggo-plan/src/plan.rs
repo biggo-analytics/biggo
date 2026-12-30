@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use crate::csv::{CsvOptions, ReadOptions};
 use crate::expr::{AggCall, Expr, SortKey, WindowCall};
-use crate::schema::{Field, Name, Scalar, Schema};
-use crate::shown_path;
+use crate::schema::{ColType, Field, Scalar, Schema};
+use crate::zone::Zone;
+use crate::{Name, Quoted, shown_path, source};
 
 /// A query: a tree of relational operators, each producing a table from its inputs. Plans are
 /// immutable and shared, so one table value can feed several pipelines.
@@ -124,9 +125,22 @@ pub struct Scan {
     /// The columns the program declared for the file.
     pub declared: Arc<Schema>,
     pub schema: Arc<Schema>,
+    /// Whether the rows are only counted. Nobody looks at what the column of `schema` holds
+    /// then, and it is not read.
+    pub counted: bool,
     pub filters: Vec<Expr>,
     /// Stop after producing this many rows.
     pub limit: Option<usize>,
+}
+
+impl Scan {
+    /// The names of the declared columns that are in the file, in the order they are
+    /// declared: all but the one that takes the name of the file.
+    pub fn names_in_file(&self) -> Vec<String> {
+        let names = self.declared.fields.iter().map(|field| &field.name);
+        let names = names.filter(|name| self.read.file_column.as_ref() != Some(*name));
+        names.map(|name| name.to_string()).collect()
+    }
 }
 
 /// A table held in memory. The engine that created `data` knows its concrete type.
@@ -204,7 +218,23 @@ impl Plan {
             | Plan::Window { schema, .. }
             | Plan::Unpivot { schema, .. } => schema.clone(),
             Plan::Join(join) => join.schema.clone(),
-            Plan::Union { inputs } => inputs[0].schema(),
+            // The names and types are the same in every input. A column can be null in the
+            // union if it can be in one of them.
+            Plan::Union { inputs } => {
+                let mut schema = inputs[0].schema();
+                for input in &inputs[1..] {
+                    let other = input.schema();
+                    let wider = schema.fields.iter().zip(&other.fields);
+                    if wider.clone().any(|(a, b)| b.ty.nullable && !a.ty.nullable) {
+                        let fields = wider.map(|(a, b)| {
+                            let nullable = a.ty.nullable || b.ty.nullable;
+                            Field::new(a.name.clone(), ColType::new(a.ty.dtype, nullable))
+                        });
+                        schema = Arc::new(Schema::new(fields.collect()));
+                    }
+                }
+                schema
+            }
         }
     }
 
@@ -231,15 +261,15 @@ impl Plan {
 #[derive(Clone, Debug)]
 pub enum TableOp {
     /// Parameter 0 is the path, which for a file can be a pattern that matches several. For
-    /// a database, parameter 1 is the query. For a CSV file, parameters 1 to 5 are the
-    /// delimiter, the encoding, whether there is a header, the lines to skip, and the texts
-    /// that mean null. For a workbook the last three are the same, after the sheet and the
-    /// range, each a string or null.
+    /// a database, parameter 1 is the query. The parameters after them are the values of
+    /// `options`, in the same order.
     Read {
         format: Format,
         schema: Arc<Schema>,
         /// The column that holds the path of the file each row came from, if one does.
         file_column: Option<Arc<str>>,
+        /// The names of the options that the call gives, such as `skip`.
+        options: Vec<&'static str>,
     },
     Filter {
         predicate: Expr,
@@ -289,14 +319,16 @@ pub enum TableOp {
 }
 
 impl TableOp {
-    /// Builds the plan node. `base_dir` is the directory that relative file paths start from.
+    /// Builds the plan node. `base_dir` is the directory that relative file paths start from,
+    /// and `source` the number that errors name the text by that the operation is written in.
     pub fn build(
         &self,
         mut inputs: Vec<Arc<Plan>>,
         params: &[Scalar],
         base_dir: &Path,
+        source: u32,
     ) -> Result<Plan, String> {
-        let bind = |expr: &Expr| expr.bind(params);
+        let bind = |expr: &Expr| expr.bind(params, source);
         let bind_named = |columns: &[(Arc<str>, Expr)]| -> Vec<(Arc<str>, Expr)> {
             let bound = columns
                 .iter()
@@ -322,6 +354,7 @@ impl TableOp {
                 format,
                 schema,
                 file_column,
+                options,
             } => {
                 let text = |index: usize, what: &str| match params.get(index) {
                     Some(Scalar::Str(text)) => Ok(text.clone()),
@@ -334,49 +367,55 @@ impl TableOp {
                     file_column: file_column.clone(),
                     ..ReadOptions::default()
                 };
-                match format {
-                    Format::Sqlite => query = Some(text(1, "the query")?),
-                    Format::Csv | Format::Excel => {
-                        if *format == Format::Csv {
-                            csv.delimiter = CsvOptions::delimiter(&text(1, "the delimiter")?)?;
-                            csv.encoding = CsvOptions::encoding(&text(2, "the encoding")?)?;
-                        } else {
-                            let named = |index: usize| match params.get(index) {
-                                Some(Scalar::Str(text)) => Some(text.clone()),
-                                _ => None,
-                            };
-                            read.sheet = named(1);
-                            read.range = named(2);
+                let mut given = params.iter().skip(1);
+                if *format == Format::Sqlite {
+                    query = Some(text(1, "the query")?);
+                    given.next();
+                }
+                for (name, value) in options.iter().zip(given) {
+                    match (*name, value) {
+                        ("delimiter", Scalar::Str(text)) => {
+                            csv.delimiter = CsvOptions::delimiter(text)?;
                         }
-                        read.header = !matches!(params.get(3), Some(Scalar::Bool(false)));
-                        read.skip = match params.get(4) {
-                            Some(Scalar::Int(lines)) => usize::try_from(*lines)
-                                .map_err(|_| format!("`skip` cannot be negative, found {lines}"))?,
-                            _ => 0,
-                        };
-                        if let Some(Scalar::List(texts)) = params.get(5) {
+                        ("encoding", Scalar::Str(label)) => {
+                            csv.encoding = CsvOptions::encoding(label)?;
+                        }
+                        ("header", Scalar::Bool(header)) => read.header = *header,
+                        ("skip", Scalar::Int(lines)) => {
+                            read.skip = usize::try_from(*lines)
+                                .map_err(|_| format!("`skip` cannot be negative, found {lines}"))?;
+                        }
+                        ("nulls", Scalar::List(texts)) => {
                             for text in texts.iter() {
                                 match text {
-                                    Scalar::Str(text) if !text.is_empty() => {
-                                        read.nulls.push(text.clone());
-                                    }
                                     // An empty field is null whatever the list says.
-                                    Scalar::Str(_) => {}
+                                    Scalar::Str(text) if text.is_empty() => {}
+                                    Scalar::Str(text) => read.nulls.push(text.clone()),
                                     _ => return Err("`nulls` must be a list of strings".into()),
                                 }
                             }
                         }
+                        ("sheet", Scalar::Str(name)) => read.sheet = Some(name.clone()),
+                        ("range", Scalar::Str(cells)) => read.range = Some(cells.clone()),
+                        ("zone", Scalar::Str(name)) => read.zone = Some(Zone::named(name)?),
+                        (name, _) => return Err(format!("internal error: the option `{name}`")),
                     }
-                    Format::Parquet | Format::Json | Format::Postgres | Format::Mysql => {}
                 }
                 // `read_sql` reads a file, or a server when its source is the address of one.
                 // The address is shown without its password.
                 let server = match format {
-                    Format::Sqlite => crate::source::server(&path),
-                    _ => None,
+                    Format::Sqlite => source::server(&path)?,
+                    _ => match source::not_a_file(&path) {
+                        Some(message) => return Err(message),
+                        None => None,
+                    },
                 };
                 let (format, file, shown) = match server {
-                    Some((format, shown)) => (format, PathBuf::from(&*path), shown.into()),
+                    Some(server) => (
+                        server.format,
+                        PathBuf::from(server.address),
+                        server.shown.into(),
+                    ),
                     None => (*format, base_dir.join(&*path), shown_path(&*path).into()),
                 };
                 Plan::Scan(Scan {
@@ -388,14 +427,30 @@ impl TableOp {
                     read,
                     declared: schema.clone(),
                     schema: schema.clone(),
+                    counted: false,
                     filters: Vec::new(),
                     limit: None,
                 })
             }
-            TableOp::Filter { predicate } => Plan::Filter {
-                input: input(),
-                predicate: bind(predicate),
-            },
+            TableOp::Filter { predicate } => {
+                let predicate = bind(predicate);
+                let source = input();
+                match &*source {
+                    // The rows of the groups, of which none is left empty: `pivot` asks for
+                    // it, and stops at a row that it has no column for.
+                    Plan::Group { input, keys } => Plan::Group {
+                        input: Arc::new(Plan::Filter {
+                            input: input.clone(),
+                            predicate,
+                        }),
+                        keys: keys.clone(),
+                    },
+                    _ => Plan::Filter {
+                        input: source,
+                        predicate,
+                    },
+                }
+            }
             TableOp::Project { columns, schema } => Plan::Project {
                 input: input(),
                 columns: bind_named(columns),
@@ -421,15 +476,9 @@ impl TableOp {
                 keys: bind_named(keys),
             },
             TableOp::Aggregate { aggs, schema } => {
-                let aggs = aggs.iter().map(|(name, call)| {
-                    let call = AggCall {
-                        func: call.func,
-                        arg: call.arg.as_ref().map(bind),
-                        arg2: call.arg2.as_ref().map(bind),
-                        ty: call.ty,
-                    };
-                    (name.clone(), call)
-                });
+                let aggs = aggs
+                    .iter()
+                    .map(|(name, call)| (name.clone(), call.bind(params, source)));
                 let aggs = aggs.collect();
                 let source = input();
                 let (input, keys) = match &*source {
@@ -466,15 +515,9 @@ impl TableOp {
                 funcs,
                 schema,
             } => {
-                let funcs = funcs.iter().map(|(name, call)| {
-                    let call = WindowCall {
-                        func: call.func,
-                        arg: call.arg.as_ref().map(bind),
-                        offset: call.offset,
-                        ty: call.ty,
-                    };
-                    (name.clone(), call)
-                });
+                let funcs = funcs
+                    .iter()
+                    .map(|(name, call)| (name.clone(), call.bind(params, source)));
                 Plan::Window {
                     funcs: funcs.collect(),
                     input: input(),
@@ -540,15 +583,23 @@ impl Plan {
     fn fmt_node(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Plan::Scan(scan) => {
-                write!(f, "Scan {} {:?}", scan.format.name(), scan.display_path)?;
+                write!(
+                    f,
+                    "Scan {} {}",
+                    scan.format.name(),
+                    Quoted(&scan.display_path)
+                )?;
                 write!(f, "{}{}", scan.csv, scan.read)?;
                 if let Some(query) = &scan.query {
-                    write!(f, " {query:?}")?;
+                    write!(f, " {}", Quoted(query))?;
                 }
                 f.write_str(": ")?;
-                write_list(f, &scan.schema.fields, |f, field| {
-                    write!(f, "{}", Name(&field.name))
-                })?;
+                match scan.counted {
+                    true => f.write_str("no columns")?,
+                    false => write_list(f, &scan.schema.fields, |f, field| {
+                        write!(f, "{}", Name(&field.name))
+                    })?,
+                }
                 if !scan.filters.is_empty() {
                     f.write_str(" where ")?;
                     write_list(f, &scan.filters, |f, filter| write!(f, "{filter}"))?;
@@ -637,7 +688,7 @@ impl Plan {
             }
             Plan::Explode {
                 column, separator, ..
-            } => write!(f, "Explode: {} at {separator:?}", Name(column)),
+            } => write!(f, "Explode: {} at {}", Name(column), Quoted(separator)),
         }
     }
 

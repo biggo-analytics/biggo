@@ -27,18 +27,18 @@ true false false true null null
 +------+
 1
 +-------+-------+--------+--------+-----+------+------+--------+
-| text  | whole | number | square | top | low  | kept | inside |
+| text  | whole | number | square | top |  low | kept | inside |
 +-------+-------+--------+--------+-----+------+------+--------+
-| 12    | 12    | 12.0   | 9.0    | 3   | 2.5  | 1    | true   |
-| 1,200 | null  | 1200.0 | 16.0   | 1   | null | -1   | false  |
-| abc   | null  | null   | 0.0    | 1   | -1.0 | 0    | true   |
+| 12    |    12 |   12.0 |    9.0 |   3 |  2.5 |    1 | true   |
+| 1,200 |  null | 1200.0 |   16.0 |   1 | null |   -1 | false  |
+| abc   |  null |   null |    0.0 |   1 | -1.0 |    0 | true   |
 +-------+-------+--------+--------+-----+------+------+--------+
 +----+------+------+------+--------+-------+--------+
-| x  | sign | half | mark | agreed | size  | listed |
+|  x | sign | half | mark | agreed |  size | listed |
 +----+------+------+------+--------+-------+--------+
-| 3  | 1    | 1    | null | null   | 1.386 | null   |
-| -4 | -1   | -2   | yes  | true   | 1.609 | null   |
-| 0  | 0    | 0    | null | null   | 0.0   | null   |
+|  3 |    1 |    1 | null | null   | 1.386 | null   |
+| -4 |   -1 |   -2 | yes  | true   | 1.609 | null   |
+|  0 |    0 |    0 | null | null   | 0.0   | null   |
 +----+------+------+------+--------+-------+--------+
 +-------+-------+------+
 | text  | found | wide |
@@ -54,10 +54,12 @@ plan:
 optimized plan:
   Project: code
     Filter: code in ["TH", "JP", "VN"] and not x in [0]
-      Table: 3 rows
+      Project: code, x
+        Table: 3 rows
 
 error: cannot convert 'maybe' to a bool
   --> run/math.bgo:68:7
    |
 68 | print(to_bool("maybe"))
    |       ^^^^^^^^^^^^^^^^
+   = `try_to_bool` gives null instead

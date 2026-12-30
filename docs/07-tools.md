@@ -10,18 +10,21 @@ commands:
   run <file> [<arg>...]    run a program; `args()` gives it the arguments
   run -e <code> [<arg>...] run a program given on the command line
   repl                     evaluate code interactively
-  check <file>             report the syntax and type errors of a program
-  explain <file> [<arg>...]  show the query plans of a program without running them
+  check <path>...          report the syntax and type errors of programs
+  explain <file> [<arg>...]  show the query plans of a program
   test [<path>...]         run the tests in the `*_test.bgo` files under the paths
-  fmt [--check] <file>...  format programs in place, or list those that need it
-  help <function>          describe a built-in function
-
-`-` in place of a file is standard input. `fmt -` writes the formatted program to standard
-output.
+  fmt [--check] <path>...  format programs in place, or list those that need it
+  infer <file>             print the row type of a data file, to copy into a program
+  help <name>              describe a built-in function, a keyword or an operator
+  help --list [group]      list the built-in functions by group, or describe those of one
   build <file> [-o <out>]  make a standalone executable of a program
   lsp                      serve an editor over the Language Server Protocol
   parse <file>             print the syntax tree of a program
   version                  print the version
+
+A path is a file or a folder, which stands for the programs in it and in the folders below it.
+`-` in place of a file is standard input. `fmt -` writes the formatted program to standard
+output.
 ```
 
 | Exit code | Meaning |
@@ -29,6 +32,7 @@ output.
 | 0 | success |
 | 1 | the program has an error (syntax, type, or at run time), a test fails, or `fmt --check` finds a file that is not formatted yet |
 | 2 | the command is used incorrectly |
+| 130 | the program was stopped with Ctrl-C. One that another signal ends has the code that the shell gives for it, such as 143 for `SIGTERM` |
 
 Program output goes to standard output. Errors go to standard error.
 
@@ -85,6 +89,13 @@ cat report.bgo | biggo run - 2026-01 north
 Paths in such a program are relative to the folder you run the command from. `biggo explain`
 and `biggo check` take `-` the same way, and `biggo explain` takes `-e`.
 
+Ctrl-C stops a program, and so does a signal such as `SIGTERM`. A file that it was writing is
+removed: under the name that the program gave it, a file is either whole or as it was before.
+
+On a terminal, a table is made to fit the width of the window. Long texts are cut, which `…` shows,
+and if that is not enough, columns in the middle are left out and named below the table. In a file or
+a pipe, a table is always printed whole.
+
 The number of threads the engine uses is set with `RAYON_NUM_THREADS` (the default is the total
 number of cores):
 
@@ -103,6 +114,7 @@ BIGGO_NOW=2026-01-31T18:30:00 biggo run report.bgo
 
 ```sh
 biggo check bad.bgo
+biggo check reports lib/rates.bgo  # every program in `reports` and the folders below it, and one more
 ```
 
 Checks syntax and types without running the program. It does not touch data files, so it is fast
@@ -124,7 +136,9 @@ error: the table has no column `amount`; its columns are region, qty
 2 errors in bad.bgo
 ```
 
-It fits well in CI or in a pre-commit hook, together with `biggo fmt --check`.
+It fits well in CI or in a pre-commit hook, together with `biggo fmt --check`. Both take any number
+of files and folders. In a folder they look for the files named `*.bgo`, but not in the folders
+named `target` or `node_modules` and those whose name begins with a dot.
 
 ## biggo explain
 
@@ -132,10 +146,11 @@ It fits well in CI or in a pre-commit hook, together with `biggo fmt --check`.
 biggo explain report.bgo
 ```
 
-Runs the program in a mode where **no query is actually run**: at every point where the program
-would print, write, count, or fetch the rows of a table, it prints the plan of that query instead,
-both the plan as written (`plan`) and the optimized plan (`optimized plan`).
-Code that is not about tables runs as usual. Use it to see whether:
+Runs the program in a mode where **no table is printed or written**: at every point where the
+program would do that, it prints the plan of the query instead, both the plan as written (`plan`)
+and the optimized plan (`optimized plan`). Code that is not about tables runs as usual. A query
+whose result the program goes on with, as with `count`, `to_rows` or `collect`, runs once its plan is
+printed: what the program does next depends on it. Use it to see whether:
 
 - a filter is pushed down into the step that reads the file (`Scan ... where ...`)
 - only the columns that are needed are read (the list after `Scan`)
@@ -155,9 +170,9 @@ biggo 0.2.0 (:help for commands, Ctrl-D to exit)
 +--------+-------+
 | region | units |
 +--------+-------+
-| north  | 21    |
-| south  | 17    |
-| east   | 7     |
+| north  |    21 |
+| south  |    17 |
+| east   |     7 |
 +--------+-------+
 >> sales |> where(qty > "many")
 error: cannot apply `>` to int and string
@@ -180,15 +195,22 @@ error: cannot apply `>` to int and string
 - On a terminal the line can be edited with the arrow keys, Home and End, and Up and Down bring
   back earlier entries, those of earlier sessions too (they are kept in `~/.biggo_history`).
   Ctrl-C drops the entry being typed, and Ctrl-D leaves.
+- Ctrl-C while an entry runs stops it, and the session goes on with everything declared before. If
+  the work does not stop within a second, as when a server does not answer, Ctrl-C once more leaves
+  the session.
 
 A line that starts with `:` is a command to the REPL itself:
 
 | Command | What it does |
 | --- | --- |
 | `:help` | Lists these commands |
-| `:help <name>` | What a built-in function does, as [`biggo help`](#biggo-help) prints it |
+| `:help <name>` | What a built-in function, a keyword or an operator does, as [`biggo help`](#biggo-help) prints it |
 | `:type <expr>` | The type of an expression, without running it; for a table, its columns |
+| `:reset` | Forgets every variable, function and type, as in a new session |
 | `:quit` | Leaves, as Ctrl-D does |
+
+`exit`, `quit`, `help` and `?` do the same without the colon, unless the session has declared
+something of that name.
 
 ```text
 >> :type sales |> group(region) |> agg(units = sum(qty))
@@ -204,7 +226,7 @@ string:
 
 ```sh
 biggo fmt report.bgo other.bgo     # format the files and overwrite them
-biggo fmt --check *.bgo            # change no files, only print the names of files not yet formatted (exit 1 if any)
+biggo fmt --check .                # change no files, only print the names of files not yet formatted (exit 1 if any)
 biggo fmt - < draft.bgo            # format standard input and print the result, which is what editors call
 ```
 
@@ -373,8 +395,9 @@ Builds an executable that runs the program on its own, with no need for `biggo` 
 on the target machine.
 
 - The executable is a copy of `biggo` with the source of the program **and of every file it
-  `import`s** embedded inside. So its size is the same as `biggo` itself (about 22 MB), no matter
+  `import`s** embedded inside. So its size is the same as `biggo` itself (about 28 MB), no matter
   how small the program is.
+- Without `-o`, a file that has the name of the program is replaced only if `biggo build` made it.
 - The program is type-checked first. If it has errors, nothing is built.
 - At run time, the source is compiled to bytecode again every time, which takes milliseconds.
 - Paths to data files in the executable are relative to **the folder you run it from** (there is
@@ -416,25 +439,61 @@ How a column of a text file gets its type:
 
 - `int`, `float`, `bool`, `date` or `datetime` if every value in the sample can be read as it;
   otherwise `string`. A column of whole numbers and fractions is `float`.
+- Where times have an offset from UTC, as in `2026-01-05T09:30:00+07:00`, the call names a `zone`:
+  the fixed offset if all of them have the same one, and `"UTC"` otherwise. Put in the place whose
+  clocks count for you.
 - A number that starts with a zero, such as a postal code `01000` or a telephone number, is a
-  `string`: as a number it would lose the zero.
+  `string`: as a number it would lose the zero. So is one with a plus and seven digits or more.
 - A column with an empty field in the sample is nullable (`int?`).
+- Texts such as `N/A`, `-` and `NULL` among numbers, dates and other values that can be read are
+  taken for missing values, and the call has them in `nulls`. That option goes for every column, so
+  a comment names the columns of other texts that have them too. A country `NA` among other
+  countries does not count as a missing value.
 - A name that is not a plain word is written in backticks: `` `Order ID`: int ``.
+- What is printed is always one type and one `let`, whatever the names in the file are.
 
-What cannot be worked out is said in comments above the type: a column without a name, a second
-column of the same name, a JSON field that holds a list, and a column of dates written another
-way, with the call that reads them:
+Comments above the type say what there is to know besides: that a column has no name or the name of
+another, that a JSON field holds a list, and how the values are written that no type reads as they
+are, with the call that does:
 
 ```text
 $ biggo infer orders.csv
 // `paid on` holds dates written like 05/01/2569: parse_date(`paid on`, "%d/%m/%Y", era = "buddhist") reads them
+// `share` holds numbers written like 12.5%: parse_number(share) reads that one as 0.125
+// `sent` holds dates that can be read in two ways, such as 02/01/2026: parse_date(sent, "%d/%m/%Y") reads that one as 2026-01-02, and parse_date(sent, "%m/%d/%Y") as 2026-02-01
+// `open` holds truth values written like Yes: to_bool(open) reads them
+// `boxes` is an int but for "TBD" in line 4: try_to_int(boxes) makes null of that
+// "N/A" seems to stand for a missing value, and `nulls` names it
 type Orders = {
   `Order ID`: int,
   zip: string,
-  `paid on`: string,
+  `paid on`: string?,
+  share: string,
+  sent: string,
+  open: string,
+  boxes: string,
 }
 
-let orders = read_csv<Orders>("orders.csv", delimiter = ";")
+let orders = read_csv<Orders>("orders.csv", delimiter = ";", nulls = ["N/A"])
+```
+
+A call is named only if it reads every value in the sample. Where the day or the month may come
+first, or a comma may stand before a fraction or between thousands, both calls are named: which one
+is right is for you to say.
+
+A pattern in quotes describes the files that one call reads together:
+
+```text
+$ biggo infer "sales/*.csv"
+// 12 files match, and the types are those that fit all of them
+// `discount` is not in 3 files, such as sales/2026-01.csv, and is left out
+type Sales = {
+  date: date,
+  region: string,
+  qty: int,
+}
+
+let sales = read_csv<Sales>("sales/*.csv")
 ```
 
 | Option | Meaning |
@@ -443,6 +502,7 @@ let orders = read_csv<Orders>("orders.csv", delimiter = ";")
 | `--encoding <e>` | The encoding of a CSV file that is not UTF-8, such as `tis-620`. A UTF-16 file with a byte order mark is recognized without it |
 | `--skip <n>` | The lines before the header, or the rows of a sheet |
 | `--no-header` | The first line is a row. The columns are named `column_1`, `column_2`, and so on; rename them in the type |
+| `--nulls <texts>` | The texts that stand for a missing value in this file, with commas between them, as in `--nulls "TBD,unknown"` |
 
 The options that the file needs appear in the `read_csv` call that is printed.
 
@@ -473,6 +533,18 @@ $ biggo help substr
 biggo help: there is no built-in function `substr`; close to it: substring
 ```
 
+Keywords and operators have entries too, as in `biggo help match` and `biggo help '??'`.
+
+`biggo help --list` prints the names of all built-in functions by group, and with a part of the
+name of a group what each function of the group does:
+
+```text
+$ biggo help --list conversions
+Conversions:
+  to_int(x)
+    ...
+```
+
 The entries are the tables of the reference, built into the executable, so they are the ones
 for the version of biggo that you run.
 
@@ -498,7 +570,7 @@ input/output. Any editor that supports LSP can use it. Features:
 | Feature | Details |
 | --- | --- |
 | diagnostics | syntax and type errors as you type, from the same checker as `biggo check` |
-| hover | the type of the expression under the cursor (for a table, the list of columns at that point in the pipeline) |
+| hover | the type of the expression under the cursor (for a table, the list of columns at that point in the pipeline), in a file with errors too |
 | completion | the names that can be written at the cursor: the columns of the table at that point in the pipeline, the fields of a record, the variables, functions and types in scope, the built-in functions, and the keywords |
 | formatting | formats the whole file with the same formatter as `biggo fmt` |
 

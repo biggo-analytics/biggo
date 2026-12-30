@@ -9,6 +9,8 @@ use biggo_syntax::ast::Date;
 use chrono::format::{Fixed, Item, Numeric, Pad, Parsed, StrftimeItems};
 use chrono::{Datelike, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 
+use crate::Quoted;
+
 /// Microseconds in a day.
 pub const DAY: i64 = 86_400_000_000;
 const SECOND: i64 = 1_000_000;
@@ -249,7 +251,8 @@ impl Era {
             "common" => Ok(Era::Common),
             "buddhist" => Ok(Era::Buddhist),
             _ => Err(format!(
-                "the era is \"common\" or \"buddhist\", not {name:?}"
+                "the era is \"common\" or \"buddhist\", not {}",
+                Quoted(name)
             )),
         }
     }
@@ -261,6 +264,8 @@ pub struct Pattern {
     items: Vec<Item<'static>>,
     era: Era,
     text: String,
+    /// Whether it writes the same for all the moments of a day.
+    whole_days: bool,
 }
 
 impl Pattern {
@@ -270,18 +275,24 @@ impl Pattern {
         let items = StrftimeItems::new(text)
             .parse_to_owned()
             .map_err(|_| wrong())?;
-        let pattern = Pattern {
+        let mut pattern = Pattern {
             items,
             era,
             text: text.to_string(),
+            whole_days: false,
         };
         // A part that a datetime cannot supply, such as a time zone, shows when one is
         // written, so one is written now.
         let sample = NaiveDate::from_ymd_opt(2000, 1, 1)
             .expect("a real date")
             .and_time(NaiveTime::MIN);
+        // Whatever part of a time of day a pattern shows is another one at this moment.
+        let later = sample + chrono::Duration::microseconds(47_655_678_901);
         match pattern.write(sample) {
-            Some(_) => Ok(pattern),
+            Some(written) => {
+                pattern.whole_days = pattern.write(later) == Some(written);
+                Ok(pattern)
+            }
             None => Err(format!(
                 "`{text}` asks for a part that a date does not have, such as a time zone"
             )),
@@ -290,6 +301,11 @@ impl Pattern {
 
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Whether the pattern shows no part of the time of day.
+    pub fn is_of_whole_days(&self) -> bool {
+        self.whole_days
     }
 
     fn write(&self, moment: NaiveDateTime) -> Option<String> {
@@ -326,6 +342,12 @@ impl Pattern {
     fn parsed(&self, text: &str) -> Option<Parsed> {
         let mut parsed = Parsed::new();
         chrono::format::parse(&mut parsed, text, self.items.iter()).ok()?;
+        // The library takes `25` for the year 25. `%Y` is a year of four digits.
+        let full = |item: &Item| matches!(item, Item::Numeric(Numeric::Year, _));
+        if self.items.iter().any(full) {
+            let year = format!("{:04}", parsed.year()?);
+            text.contains(&year).then_some(())?;
+        }
         Some(parsed)
     }
 
@@ -384,6 +406,27 @@ mod tests {
 
     fn at(text: &str) -> i64 {
         biggo_syntax::scalar::parse_datetime(text).unwrap()
+    }
+
+    #[test]
+    fn patterns_know_whether_they_show_the_time() {
+        let whole_days = |text: &str| Pattern::new(text, Era::Common).unwrap().is_of_whole_days();
+        for days in ["%d/%m/%Y", "%Y-%m", "%A %-d %B", "%j", "week %V", ""] {
+            assert!(whole_days(days), "{days}");
+        }
+        for times in [
+            "%H",
+            "%I",
+            "%p",
+            "%M",
+            "%S",
+            "%.3f",
+            "%s",
+            "%T",
+            "%Y-%m-%dT%H:%M",
+        ] {
+            assert!(!whole_days(times), "{times}");
+        }
     }
 
     #[test]
@@ -501,6 +544,11 @@ mod tests {
         assert_eq!(slashes.parse_date("5/1/2026"), Some(day("2026-01-05")));
         assert_eq!(slashes.parse_date("31/02/2026"), None);
         assert_eq!(slashes.parse_date("2026-01-05"), None);
+        // Which century `25` is in cannot be told.
+        assert_eq!(slashes.parse_date("31/12/25"), None);
+        assert_eq!(slashes.parse_date("31/12/0025"), Some(day("0025-12-31")));
+        let short = Pattern::new("%d/%m/%y", Era::Common).unwrap();
+        assert_eq!(short.parse_date("31/12/25"), Some(day("2025-12-31")));
         assert_eq!(
             slashes.parse_datetime("05/01/2026"),
             Some(at("2026-01-05T00:00"))

@@ -25,7 +25,7 @@ let rows = from_rows<Row>([
     id: -2,
     ratio: null,
     ok: false,
-    name: "",
+    name: " two\nlines ",
     day: @1999-12-31,
     at: @2026-01-02,
     took: null,
@@ -38,11 +38,13 @@ write_csv(rows, "out/roundtrip.csv")
 write_json(rows, "out/roundtrip.json")
 write_parquet(rows, "out/roundtrip.parquet")
 write_sql(rows, "out/roundtrip.db", "rows")
+write_excel(rows, "out/roundtrip.xlsx")
 
 assert_eq(read_csv<Row>("out/roundtrip.csv"), rows)
 assert_eq(read_json<Row>("out/roundtrip.json"), rows)
 assert_eq(read_parquet<Row>("out/roundtrip.parquet"), rows)
 assert_eq(read_sql<Row>("out/roundtrip.db", "select * from rows"), rows)
+assert_eq(read_excel<Row>("out/roundtrip.xlsx"), rows)
 
 // In a text file a duration is a number of seconds and a decimal is its digits.
 print(read_csv<{ id: int, took: float?, cost: string }>("out/roundtrip.csv"))

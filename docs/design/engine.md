@@ -2,12 +2,12 @@
 
 This document proposes the next generation of the execution engine (`crates/biggo-exec`), in four
 areas: in-memory and parallel execution, data larger than memory, memory management, and data
-sources. Nothing in it is built yet.
+sources. Its executor, its memory limit and its spilling are not built.
+[Built since](#built-since) lists what is, often in a simpler form than the one proposed here.
 
-- **Today** describes the code at commit `561a4e3` (9 October 2026), from reading it. The two
-  commits after it, up to `cfd3ef0`, add functions and aggregates and leave the structure
-  described here unchanged. "Observed" means that an existing binary was run to confirm a
-  statement.
+- **Today** describes the code at commit `561a4e3` (9 October 2026), from reading it.
+  [Architecture](../08-architecture.md#execution-engine) describes the engine as it is now.
+  "Observed" means that an existing binary was run to confirm a statement.
 - Timings are quoted from [docs/09-performance.md](../09-performance.md) (5 million rows, Apple M1
   Pro, 8 October 2026). Every other figure about speed or size is an estimate, and says so.
 - Each area has five parts: today, proposed, why this and not the alternatives, keeping results
@@ -925,11 +925,11 @@ the source, and the declared type.
 | --- | --- | --- | --- | --- |
 | `int` | Int8 to Int64, UInt8 to UInt32; UInt64 with a range check | `int2`, `int4`, `int8` | `TINYINT` to `BIGINT`; unsigned `BIGINT` with a range check | INTEGER; numeric text |
 | `float` | Float32, Float64 | `float4`, `float8`, `numeric` | `FLOAT`, `DOUBLE` | REAL, INTEGER; numeric text |
-| `decimal` | Decimal with scale up to 6 | `numeric`, each value checked for 6 decimals | `DECIMAL`, same check | INTEGER, REAL, text |
+| `decimal` | Decimal of any scale, each value checked for 6 decimals | `numeric`, same check | `DECIMAL`, same check | INTEGER, REAL, text |
 | `bool` | Boolean | `bool` | `TINYINT(1)`, `BIT(1)` | 0 and 1; `true`, `false` |
 | `string` | Utf8, LargeUtf8, Utf8View, and dictionaries of them | `text`, `varchar`, `char`, `uuid`, `json`, `jsonb`, enums | `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `JSON` | TEXT; numbers as text |
 | `date` | Date32, Date64 | `date` | `DATE` | ISO text |
-| `datetime` | Timestamp of any unit; a zone is converted to UTC and dropped | `timestamp`, `timestamptz` (to UTC) | `DATETIME`, `TIMESTAMP` | ISO text |
+| `datetime` | Timestamp of any unit; one in UTC is read by the clocks of `zone`, and is an error without it | `timestamp`; `timestamptz` as for Parquet | `DATETIME`; `TIMESTAMP` in the zone of the connection, which `zone` sets | ISO text; one with an offset as for Parquet |
 | `duration` | Duration of any unit | `interval` without months | `TIME` | A number of seconds |
 
 Parquet pruning (2.7) uses a condition only when the pair is exact and keeps order: integers,
@@ -1101,9 +1101,36 @@ to 21 serve those packages and can move ahead of the others.
 | 21 | HTTP and S3, Excel, Arrow IPC (4.2) | 2, 9, 18 | New capability | Medium: dependencies, TLS |
 | 22 | Batch-size sweep, allocator trial, TPC-H, Linux, a regression run in CI (3.5, ROADMAP section 12) | The engine steps | Sets the final constants | Low |
 
+## Built since
+
+On 30 December 2026 the engine still pulls batches through `par_map`. Within that, these parts have
+been built. The steps are those of the table above.
+
+| Section (step) | Built | Not built, or different from the proposal |
+| --- | --- | --- |
+| 1.2 | An error comes after the rows before it, and is the same one on any number of threads | Morsels, pipelines |
+| 1.4 (4) | The value of a parameter or a `let` that several places read is computed once for a batch | Register programs, masks |
+| 1.6 (5) | Keys as words, texts or packed rows. Sums of `int` and `decimal` in 128 bits, checked once at the end | Rows are still aggregated in runs of 4 batches, and all partial results are kept until the end |
+| 1.7 (11) | A left table of up to 131,072 rows is read first, and only the right rows with a partner are held, so a small table may stand on either side. The order of the result is the documented one in both cases. Semi and anti joins hold only keys. What one left batch gives is handed on a batch at a time | The table is built on one thread. No Bloom filter, no estimate from statistics |
+| 1.8 (6) | A top-n takes from each batch only its best rows | A shared bound |
+| 1.9 (12) | A filter on `row_number()` or `rank()` that keeps the first rows of each partition works as a top-n does. Every partition is totalled on its own | Partitions by hash; reuse of an order that the input has |
+| 2.3, 2.6 (12) | Sort, window and join hold their rows in the batches in which they came, and make their result a batch at a time | Spilling: they still have to fit in memory |
+| 2.7 (9) | Row groups are left out by their least and greatest values. A row group is cut into parts of about 32 MiB, and the columns of the conditions are decoded first. A `count` decodes nothing | Page indexes, Bloom filters, dictionaries |
+| 2.8 (8, 10) | Readers of our own for CSV and JSON, for JSON arrays too, which find the fields first and then read the wanted columns. Cuts are exact without a rule against loose quotes: the state in which a block starts is worked out from those before it | String views |
+| 2.10 (18) | A pattern for many files, with a column for the name of the file | Compressed files, standard input |
+| 3.6 | A mapped file that another program cuts short is an error and no longer ends the process. So is every file that another program writes to while it is read, unless it only adds lines at the end | |
+| 4.2 (20, 21) | PostgreSQL and MySQL, with certificates checked by default and a limit on the time that connecting may take; Excel, read and written row by row; a `limit` ends the reading of a SQLite result | Conditions passed on to a database, HTTP, S3 |
+| 4.4 (1) | Files are written under another name and renamed when they are whole | |
+
+The trial of allocators (3.5, step 22) is done: `mimalloc` instead of the allocator of macOS gave the
+same times within the noise, and more memory in every query but q7 (q1 109 MB instead of 47, q8 163
+instead of 47). It is not used. On Linux it has not been tried.
+
 ## Open questions
 
-Decisions that need the owner:
+Decisions that need the owner. Three have been settled by what was built: question 2 (all three
+changes were made), question 3 (a quote inside an unquoted field stays part of the text, and
+splitting is exact all the same), and question 11 (mapping stays, without the risk).
 
 | # | Question | What depends on it |
 | --- | --- | --- |
@@ -1131,7 +1158,10 @@ zero, `NaN` equals itself and is the largest, and every float column is kept in 
 moving sums and averages total each partition on its own; scans and maps hand on batches and
 errors in input order; files are written under a temporary name and renamed when whole;
 `can_fail` lists the functions that cannot fail instead of those that can; and `sum` of `int`
-is totalled in 128 bits and checked once at the end. Items 6 and 9 are open.
+is totalled in 128 bits and checked once at the end. Item 6 is gone with the new reader of CSV
+files. Of item 9, more rows than an operation can number are an error, a limit ends the reading of
+a SQLite result, and 2 GiB of text in a column are too much only for the keys of a sort and where
+a column is needed in one piece.
 
 | # | Finding | Where | Evidence |
 | --- | --- | --- | --- |

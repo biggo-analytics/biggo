@@ -3,8 +3,9 @@
 This document says what biggo can do today, lists everything it still needs, and gives the order
 in which that will be built.
 
-- The current version is **0.2.0**, the first with prebuilt executables. Until 1.0, the language
-  and the commands can change without staying compatible with earlier versions.
+- The released version is **0.2.0**, the first with prebuilt executables. What `main` has beyond it
+  is in [CHANGELOG.md](CHANGELOG.md), under "Not released yet". Until 1.0, the language and the
+  commands can change without staying compatible with earlier versions.
 - Work is listed in the order it will be done. There are **no dates**, and the order can change
   with the problems people actually run into.
 - An item that is ticked is done. Every other item is something the code does **not** do today.
@@ -37,9 +38,8 @@ in which that will be built.
 
 ## Where things stand
 
-0.2.0 is the released version. It has most of what was planned for 0.2 and 0.3 and the first
-part of 0.4: in the catalog below, a line that starts with `[x]` is done, and a row of a table
-is still to do.
+Most of what was planned for 0.2 and 0.3 is done, and the first parts of 0.4 and 0.5: in the
+catalog below, a line that starts with `[x]` is done, and a row of a table is still to do.
 
 | Area | What exists on `main` |
 | --- | --- |
@@ -51,15 +51,15 @@ is still to do.
 | Output | `print`, Markdown and HTML, and a `write_` function for CSV, Excel, Parquet, JSON Lines, SQLite, PostgreSQL and MySQL |
 | Engine | Column-at-a-time execution on Apache Arrow, a rule-based optimizer, every stage in parallel, the same result and the same errors for any number of threads |
 | Tools | `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` (errors, hover, completion, formatting), and a VS Code extension |
-| Testing | 194 automated tests. One runs all 119 example programs in the documentation and compares their output with what the documentation shows; 64 more programs are compared with recorded output; two read and write a real PostgreSQL and a real MySQL server in CI |
+| Testing | About 300 automated tests. One runs the 130 example programs in the documentation and compares their output with what the documentation shows; 80 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, and read damaged files; two read and write a real PostgreSQL and a real MySQL server in CI |
 
 The main limitations today, which the rest of the plan comes from:
 
-- The data of a `sort`, a `window`, the right side of a `join`, or a `group` with many groups has
-  to fit in RAM.
-- Some work is slower than in other engines: reading Parquet is 2.6 times slower than DuckDB and
-  Polars, grouping into 1 million groups is 2.7 times slower than Polars, and reading JSON is 2.2
-  times slower than DuckDB (the numbers and the method are in
+- What a `sort`, a `window`, a `join`, or a `group` with many groups has to hold must fit in RAM.
+- Some work is slower than in other engines: reading Parquet is 2.7 times slower than DuckDB and 2.9
+  times slower than Polars, grouping into 1 million groups is 1.9 times slower than Polars, and
+  reading JSON is 2 times slower than DuckDB. The queries of TPC-H, with their joins of large
+  tables, take twice as long as in DuckDB (the numbers and the method are in
   [docs/09-performance.md](docs/09-performance.md)).
 - A function cannot pass through columns of a table that it does not name, there are no
   generic functions, and the names of every imported file share one namespace.
@@ -88,13 +88,15 @@ No new work may break any of these. When two of them conflict, the one listed fi
 
 ## Releases at a glance
 
-| Release | Goal | What it contains |
-| --- | --- | --- |
-| 0.2 | **The standard library.** What an analyst expects a data tool to have built in | Catalog sections 1 to 7, plus CI and prebuilt binaries from section 11 |
-| 0.3 | **Data in and out.** Read data where it lives, and hand results on | Sections 8 and 9 |
-| 0.4 | **A language with more reuse.** Write logic once, use it on any table | Section 10 |
-| 0.5 | **A faster engine, and data larger than memory** | Section 12 |
-| 1.0 | **Stable.** Programs keep working from one version to the next | Section 13 |
+| Release | Goal | What it contains | State |
+| --- | --- | --- | --- |
+| 0.2 | **The standard library.** What an analyst expects a data tool to have built in | Catalog sections 1 to 7, plus CI and prebuilt binaries from section 11 | built |
+| 0.3 | **Data in and out.** Read data where it lives, and hand results on | Sections 8 and 9 | built |
+| 0.4 | **A language with more reuse.** Write logic once, use it on any table | Section 10 | begun |
+| 0.5 | **A faster engine, and data larger than memory** | Section 12 | begun |
+| 1.0 | **Stable.** Programs keep working from one version to the next | Section 13 | not begun |
+
+"Built" means that everything in it that the catalog marks Must is there.
 
 Tooling (section 11) moves along with every release.
 
@@ -125,7 +127,7 @@ type rule, gives the same answer on a column as on a single value, handles null,
 | 12 | PostgreSQL and MySQL | [8](#8-getting-data-in-and-out) | Completes 0.3 | done |
 | 13 | User-defined functions on columns, tables with extra columns | [10](#10-language) | The largest limit of the language today | done |
 | 14 | The rest of the language | [10](#10-language) | Completes 0.4 | begun: defaults for parameters, records made from records, `fail` |
-| 15 | Engine speed and spilling to disk | [12](#12-engine) | Completes 0.5 | not begun |
+| 15 | Engine speed and spilling to disk | [12](#12-engine) | Completes 0.5 | begun: everything ticked in the catalog. The new executor, the memory limit and spilling are not |
 | 16 | Stability | [13](#13-stability) | Completes 1.0 | not begun |
 
 A package marked done has everything in it that the catalog marks Must. Its section of the
@@ -171,11 +173,10 @@ Exists: date and datetime literals, `year` `month` `day` `hour` `minute` `second
 `start_of_quarter` `start_of_year` `end_of_month`, `add_days` `add_months` `add_years`,
 `days_between` `months_between` `years_between`, `make_date` `make_datetime`, `format_date`
 `parse_date` `parse_datetime` and their `try_` forms (with Buddhist-era years), `time_bucket`,
-`to_unix` `from_unix`, `fiscal_year`, `buddhist_year`.
+`to_unix` `from_unix`, `fiscal_year`, `buddhist_year`, `to_zone` `to_utc`.
 
 | Feature | Result | What it does | Priority |
 | --- | --- | --- | --- |
-| time zones: `to_zone(t, "Asia/Bangkok")`, zones kept when reading | | Today a zone in a file is converted to UTC and dropped | Later |
 | `add_business_days(d, n)`, `business_days_between(a, b)`, with a table of holidays | | Working-day arithmetic | Later |
 
 - [x] `today` and `now`, the parts of a date (`weekday`, `week`, `quarter`, `day_of_year`, names),
@@ -183,6 +184,8 @@ Exists: date and datetime literals, `year` `month` `day` `hour` `minute` `second
 - [x] Calendar arithmetic: `add_days`, `add_months`, `add_years`, and the `_between` functions
 - [x] `make_date`, `make_datetime`, `format_date`, `parse_date`, `parse_datetime` and the `try_`
       forms, with `era = "buddhist"` for Thai dates; `fiscal_year`, `to_unix`, `from_unix`
+- [x] Time zones: `zone` when reading, without which a time with an offset from UTC is an error,
+      and `to_zone` and `to_utc`
 
 ### 3. Strings and formatting
 
@@ -283,8 +286,9 @@ its first argument.
 ### 8. Getting data in and out
 
 Exists: `read_csv` and `write_csv` (with `delimiter`, `encoding`, `header`, `skip`, `nulls`),
-`read_parquet` `write_parquet`, `read_json` `write_json` (JSON Lines and arrays), `read_sql`
-`write_sql` (SQLite), patterns that match many files, `args()`, `env()`, `biggo infer`.
+`read_excel` `write_excel`, `read_parquet` `write_parquet`, `read_json` `write_json` (JSON Lines and
+arrays), `read_sql` `write_sql` (SQLite, PostgreSQL and MySQL), patterns that match many files, `zone`
+for times with an offset from UTC, `args()`, `env()`, `biggo infer`.
 
 | Feature | What it does | Priority |
 | --- | --- | --- |
@@ -292,7 +296,7 @@ Exists: `read_csv` and `write_csv` (with `delimiter`, `encoding`, `header`, `ski
 | `read_csv(..., on_error = "null")` | A value that does not fit its column becomes null, and the number of such values is reported, instead of the first one stopping the query | Should |
 | compressed files | `.csv.gz`, `.json.gz`, `.zst` | Should |
 | standard input and output | `read_csv<T>("-")` and `write_csv(t, "-")`, to use biggo between other commands | Should |
-| pushdown of `where` | biggo's `where` becomes part of the SQL, so the database does that work. The columns and `take` already are for PostgreSQL, and `take` for MySQL; for SQLite nothing is yet, and the filter runs after the rows are read out | Should |
+| pushdown of `where` | biggo's `where` becomes part of the SQL, so the database does that work. The columns and `take` already are for PostgreSQL, and `take` for MySQL. A `take` also ends the reading of a SQLite database, but its filter runs after the rows are read out | Should |
 | appending | `write_csv(t, path, append = true)`, `write_sql(t, path, name, mode = "append")` | Should |
 | files as values | `exists(path)`, `list_files(pattern)`, `read_text(path)`, `write_text(path, s)` | Should |
 | nested JSON | A field inside an object, named by its path in the row type | Should |
@@ -302,8 +306,9 @@ Exists: `read_csv` and `write_csv` (with `delimiter`, `encoding`, `header`, `ski
 | Arrow IPC (Feather) | Handing data to Python and R without converting it | Later |
 | nested columns | `list<T>` and records as columns. Today a column can only have a basic type | Later |
 
-- [x] `biggo infer data.csv` prints the row type of a CSV, JSON, Parquet or SQLite source, with
-      the call that reads it
+- [x] `biggo infer data.csv` prints the row type of a CSV, JSON, Parquet, Excel or SQLite source, or
+      of all the files that a pattern matches, with the call that reads it, the texts that stand for a
+      missing value, and the function that reads a column of dates or numbers written another way
 - [x] `read_csv` with `header = false`, `skip = n` and `nulls = [...]`
 - [x] JSON files that are one array, in addition to JSON Lines
 - [x] Many files in one call, by a pattern such as `"logs/2026-*.csv"`, with the path of each
@@ -329,6 +334,7 @@ and HTML, and the `write_` functions of the file formats.
 | a Jupyter kernel | biggo in notebooks | Later |
 
 - [x] `print(t, rows = n)` for more or fewer rows than 50
+- [x] Tables that fit the width of the terminal, with numbers to the right and the number of rows
 - [x] `to_markdown(t)`, `to_html(t)`, `write_markdown(t, path)`, `write_html(t, path)`
 
 ### 10. Language
@@ -353,35 +359,45 @@ arguments, type inference for lambdas.
       columns than those
 - [x] Default values for parameters: `fn top(t: table<Sale>, n: int = 10)`
 - [x] `fail(message)` stops the program with a message of its own, where a value is wanted
+- [x] Values that nobody uses, columns written as strings and options that there are not are errors, and
+      all files of a program are checked before any of them runs
+- [x] A mistake that comes from SQL, Python or pandas gets the biggo for it, and one in spelling the
+      name that was meant
 
 ### 11. Tooling
 
-Exists: `run` `repl` `check` `explain` `test` `fmt` `build` `lsp` `parse`, and a VS Code extension
-with a grammar.
+Exists: `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` `parse`, and a
+VS Code extension with a grammar.
 
 | Feature | What it does | Priority |
 | --- | --- | --- |
 | a Homebrew formula | `brew install` of the prebuilt executable of a release | Must |
 | the VS Code extension, verified | Tried in VS Code, fixed, and published to the Marketplace and Open VSX | Must |
 | language server: more | Go to definition, rename, the arguments of the function being typed, the outline of a file, and the type of the table between the stages of a pipeline | Should |
-| `biggo test` | Tests chosen by name, several files at once, and the time each took | Should |
+| `biggo test` | Tests chosen by name, several files at the same time, and the time each took | Should |
 | `biggo explain --timings` | Runs the query and shows the rows and the time of each operator | Should |
 | `--threads n` and a memory limit | As options, beside the `RAYON_NUM_THREADS` variable | Should |
 | Neovim and Helix | The settings in [docs/07-tools.md](docs/07-tools.md) tried and made to work | Should |
 | documentation: a cookbook | "How do I ..." recipes, and tables that put SQL and pandas beside the biggo for the same thing | Should |
-| a changelog, a contributing guide, issue templates | What changed in each release, and how to take part | Should |
+| a contributing guide, issue templates | How to take part | Should |
 | a web playground | The language compiled to WebAssembly, to try it without installing | Later |
 
-- [x] CI on GitHub Actions: the tests on Linux, macOS and Windows, the format check, clippy,
-      and a PostgreSQL and a MySQL server that are read and written
+- [x] CI on GitHub Actions: the tests on Linux, macOS and Windows, the format check, clippy, a
+      PostgreSQL and a MySQL server that are read and written, and a look for known holes in the
+      libraries
 - [x] Prebuilt executables: a tag builds biggo for macOS, Linux and Windows and publishes them
       with their checksums as a release, which `install.sh` installs
-- [x] REPL: line editing, history that lasts between sessions, `:type` and `:help`
-- [x] `biggo help <name>`, `biggo run -e '...'`, and `-` for standard input in `run`, `explain`,
-      `check` and `fmt`
+- [x] REPL: line editing, history that lasts between sessions, `:type`, `:help` and `:reset`, and
+      Ctrl-C, which stops an entry and not the session
+- [x] `biggo help <name>`, for the words and signs of the language too, and `biggo help --list`
+- [x] `biggo run -e '...'`, `-` for standard input in `run`, `explain`, `check` and `fmt`, and folders
+      for `check` and `fmt`
 - [x] Language server: autocomplete of the columns available at that point in a pipeline, the
       fields of a record, the names in scope, the built-in functions and the keywords, also on
-      a line that is still being typed
+      a line that is still being typed; types on hover, in a file with errors too
+- [x] An error in a query points at the expression that failed, with the values of the row and the
+      function that gives null instead
+- [x] [CHANGELOG.md](CHANGELOG.md): what is new in each version, and what older programs may need
 
 ### 12. Engine
 
@@ -392,15 +408,23 @@ one connector interface for every data source.
 
 | Work | Today (5 million rows, M1 Pro) | Target |
 | --- | --- | --- |
-| Parquet: skip row groups using their min/max statistics, and decode only the rows that pass the filter | 2.6 times slower than DuckDB and Polars | Within 1.5 times |
-| `group` with many groups: a fast path when the key is a single `int` or `string`, instead of encoding the key as bytes every time | 2.7 times slower than Polars | Within 1.5 times |
-| JSON: biggo's own reader in place of Arrow's general one | 2.2 times slower than DuckDB | Within 1.5 times |
-| VM: make function and lambda calls cheaper | 1.0 to 1.5 times slower than CPython | Not slower than CPython on any of the three benchmark programs |
+| Parquet: keep the dictionary of a text column, and filter and group by its numbers instead of by the text of every row | 2.7 times slower than DuckDB, 2.9 times slower than Polars | Within 1.5 times |
+| `group` with many groups: split the rows by the hash of their key first, so that a key is looked up once, instead of merging the partial results of all runs at the end | 1.9 times slower than Polars | Within 1.5 times |
+| `join` of large tables: build the hash table on all cores, and leave out rows without a partner while the other side is read | 2 to 3 times slower than DuckDB in TPC-H | Within 1.5 times |
+| JSON: find the structure of a block with SIMD, and check a value once: the library does it twice | 2 times slower than DuckDB | Within 1.5 times |
+| VM: make function and lambda calls cheaper | 1.0 to 1.4 times slower than CPython | Not slower than CPython on any of the three benchmark programs |
 
-- [ ] `sort` followed by `take`: keep only the best rows instead of sorting the whole table
-- [ ] `join`: build the hash table in parallel, and pick the smaller side as the build side
-      automatically (today it is built on one thread, and the author has to put the small table
-      on the right)
+- [x] `sort` followed by `take` keeps only the best rows of each batch, and so does a `where` that
+      keeps the first rows of each partition of a `window`
+- [x] `group` and `join` by a single number, date or text hold it as it is, and not as bytes that are
+      made for every row
+- [x] Readers of its own for CSV and JSON. A stray quote in an unquoted field no longer keeps a file
+      from being read on all cores
+- [x] Parquet: row groups that the filter rules out are not read, and of the others the columns of the
+      filter are decoded first
+- [x] Results of a sort, a window or a join are made a batch at a time, from rows that are held once
+- [x] A `join` with few rows on the left holds only the rows of the right that have a partner
+- [ ] `join`: choose the smaller of two large sides
 - [ ] An optimizer that uses statistics: row counts and min/max from file metadata, to choose the
       order of joins
 - [ ] Data larger than RAM: an external `sort`, a `group` and a `join` that spill to disk past a
@@ -410,12 +434,12 @@ one connector interface for every data source.
 - [ ] Files in another encoding than UTF-8 converted in pieces on all cores, instead of whole on
       one
 - [ ] SQLite: read in parallel by splitting the rowid range
-- [ ] A CSV file with a stray quote in an unquoted field is cut into pieces as fast as any other
-      (today every cut after the quote scans on to the next quote, and the file is decoded on
-      one core)
-- [ ] Tables of more than 4 billion rows, and more than 2 GiB of text in one column of a sort
-- [ ] Wider benchmarks: the TPC-H queries, data larger than RAM, measurements on Linux, and a run
-      in CI to catch speed regressions
+- [ ] Tables of more than 4 billion rows, and keys of a sort that have more than 2 GiB of text
+      (today both are errors)
+- [x] The 22 queries of TPC-H in [`bench/tpch`](bench/tpch): their answers are those of DuckDB, and
+      a test compares them on every change
+- [ ] Wider benchmarks: data larger than RAM, measurements on Linux, and a run in CI to catch speed
+      regressions
 
 Everything here has to keep principle 2. Each fast path gets a test that confirms it gives the
 same result as the plain path for every value, as the parallel sort and the VM's scalar functions
@@ -429,7 +453,8 @@ already have.
       from every program that used it for a function of its own
 - [ ] A deprecation policy: anything to be removed gets a warning at least one release ahead
 - [ ] Fuzzing of the lexer, the parser and the type checker, and comparing the results of
-      randomly generated queries with DuckDB, to find wrong results
+      randomly generated queries with DuckDB, to find wrong results (today random queries are
+      compared with themselves, one step at a time, and damaged files are read)
 - [ ] A security review of the parts that touch the outside world: database connections, file
       paths, and the executables that `biggo build` produces
 - [ ] A code for each kind of error, with a page that explains the cause and the fix

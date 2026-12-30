@@ -1,21 +1,29 @@
 //! Works out the columns of a file from what is in it, so that the row type a program needs
 //! can be written for the person instead of by them.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use arrow::datatypes::DataType as ArrowType;
-use biggo_plan::dates::make_date;
-use biggo_plan::{ColType, DataType, Field, Format};
+use biggo_plan::{ColType, DataType, Field, Format, Quoted, Zone, scalar};
+use calamine::DataRef;
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
-use memmap2::Mmap;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use rayon::prelude::*;
 
-use crate::scan::{array_items, header_names, line_end, outer_commas, row_end};
+use crate::columns::{Column, Kind, declare, kind_of};
+use crate::csv::{Place, after_blank_lines, header_names, line_end, line_of, row_end};
+use crate::fields::shortened;
+use crate::guard::guarded;
+use crate::json::{OuterCommas, after_mark, array_items};
+use crate::scan::{Text, matching};
 use crate::{Error, Result, excel};
 
 /// The rows that the types of a text file are worked out from.
 pub const SAMPLE_ROWS: usize = 10_000;
+
+type Object = serde_json::Map<String, serde_json::Value>;
 
 /// The bytes of a JSON array that are looked through for its first items.
 const SAMPLE_BYTES: usize = 16 << 20;
@@ -31,6 +39,8 @@ pub struct Known {
     pub skip: usize,
     /// For a CSV file: that its first line is a row, not the names of the columns.
     pub no_header: bool,
+    /// For a CSV file or a workbook: the texts that stand for a missing value.
+    pub nulls: Vec<String>,
     /// For a database: the table. For a workbook: the sheet, when it is not the first.
     pub table: Option<String>,
 }
@@ -46,228 +56,73 @@ pub struct Guess {
     pub encoding: Option<&'static Encoding>,
     /// For a workbook: its other sheets, for a note on what else there is to read.
     pub sheets: Vec<String>,
-    /// The rows that were looked at, if that may not be all of them.
+    /// For a database: the query that reads the table.
+    pub query: Option<String>,
+    /// The zone to read times by that come with their offset from UTC, if there are any.
+    pub zone: Option<String>,
+    /// The texts that stand for a missing value, those that were known among them.
+    pub nulls: Vec<String>,
+    /// The rows of each file that were looked at, if that may not be all of them.
     pub sampled: Option<usize>,
     /// What the reader of the result should know: columns left out, and columns whose
     /// values could be read as more than the type they were given.
     pub notes: Vec<String>,
 }
 
-/// What the values of a column seen so far can all be read as.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// No value yet.
-    Unknown,
-    Bool,
-    Int,
-    Float,
-    Date,
-    DateTime,
-    Str,
+/// What is found in one file.
+struct Look {
+    columns: Vec<Column>,
+    delimiter: u8,
+    encoding: Option<&'static Encoding>,
+    sheets: Vec<String>,
+    /// Whether all rows of the file were looked at.
+    whole: bool,
+    notes: Vec<String>,
 }
 
-impl Kind {
-    /// What values of both kinds can be read as.
-    fn with(self, other: Kind) -> Kind {
-        use Kind::*;
-        match (self, other) {
-            (Unknown, kind) | (kind, Unknown) => kind,
-            (a, b) if a == b => a,
-            (Int, Float) | (Float, Int) => Float,
-            (Date, DateTime) | (DateTime, Date) => DateTime,
-            _ => Str,
-        }
-    }
-
-    fn dtype(self) -> DataType {
-        match self {
-            Kind::Bool => DataType::Bool,
-            Kind::Int => DataType::Int,
-            Kind::Float => DataType::Float,
-            Kind::Date => DataType::Date,
-            Kind::DateTime => DataType::DateTime,
-            Kind::Unknown | Kind::Str => DataType::Str,
-        }
+impl Look {
+    /// Has the places of values name the file too, for when there are several.
+    fn name_places(&mut self, shown: &str) {
+        let columns = self.columns.iter_mut();
+        columns.for_each(|column| column.name_places(shown));
     }
 }
 
-/// The digits of `text` as a number, if it is nothing but `count` digits.
-fn digits(text: &str, count: usize) -> Option<i64> {
-    let plain = text.len() == count && text.bytes().all(|byte| byte.is_ascii_digit());
-    plain.then(|| text.parse().ok()).flatten()
-}
-
-fn is_date(text: &str) -> bool {
-    let mut parts = text.splitn(3, '-');
-    let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
+/// The zone to read the times of a file by, with a note on what it decides. When all of them
+/// have one offset, that is the clock they were written by.
+fn zone_of(columns: &[Column], notes: &mut Vec<String>) -> Option<String> {
+    let datetime = Kind::Of(DataType::DateTime);
+    let timed = |column: &&Column| column.kind == datetime && !column.zones.is_empty();
+    let timed: Vec<&Column> = columns.iter().filter(timed).collect();
+    let zones: BTreeSet<&String> = timed.iter().flat_map(|column| &column.zones).collect();
+    let zone = match (zones.len(), zones.first()) {
+        (0, _) | (_, None) => return None,
+        (1, Some(only)) => only.to_string(),
+        _ => "UTC".to_string(),
     };
-    match (digits(year, 4), digits(month, 2), digits(day, 2)) {
-        (Some(year), Some(month), Some(day)) => make_date(year, month, day).is_some(),
-        _ => false,
-    }
+    let names: Vec<String> = timed
+        .iter()
+        .map(|column| format!("`{}`", column.name))
+        .collect();
+    notes.push(format!(
+        "{} {} times with their offset from UTC: `zone` says by whose clocks they are read",
+        names.join(", "),
+        if names.len() == 1 { "holds" } else { "hold" }
+    ));
+    Some(zone)
 }
 
-/// A date, then `T` or a space, then a time with seconds and maybe a fraction of them.
-fn is_datetime(text: &str) -> bool {
-    let Some((date, time)) = text.split_once(['T', ' ']) else {
-        return false;
-    };
-    let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
-    let mut parts = time.splitn(3, ':');
-    let (Some(hour), Some(minute), Some(second)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let in_range = |part: &str, below: i64| digits(part, 2).is_some_and(|value| value < below);
-    let fraction = (1..=6).contains(&fraction.len()) && digits(fraction, fraction.len()).is_some();
-    is_date(date) && in_range(hour, 24) && in_range(minute, 60) && in_range(second, 60) && fraction
-}
-
-/// What a text of a file can be read as. A number that starts with a zero, as a postal code
-/// or a telephone number does, stays text: as a number it would lose the zero.
-fn kind_of(text: &str) -> Kind {
-    if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
-        return Kind::Bool;
+/// What `look` finds in the text of a file.
+fn of_text(
+    path: &Path,
+    shown: &str,
+    look: impl FnOnce(&[u8], &str) -> Result<Look>,
+) -> Result<Look> {
+    let text = Text::of(crate::open(path, shown)?, shown)?;
+    if text.is_empty() {
+        return Err(Error::new(format!("{shown} is empty")));
     }
-    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
-    let whole = unsigned.split(['.', 'e', 'E']).next().unwrap_or("");
-    let padded = whole.len() > 1 && whole.starts_with('0');
-    if !unsigned.is_empty() && unsigned.bytes().all(|byte| byte.is_ascii_digit()) {
-        return match text.parse::<i64>() {
-            Ok(_) if !padded => Kind::Int,
-            _ => Kind::Str,
-        };
-    }
-    let numeric =
-        |byte: u8| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.' | b'e' | b'E');
-    let number = unsigned.starts_with(|first: char| first.is_ascii_digit() || first == '.')
-        && text.bytes().all(numeric)
-        && text.parse::<f64>().is_ok();
-    if (number && !padded) || matches!(text, "NaN" | "inf" | "-inf") {
-        return Kind::Float;
-    }
-    if is_date(text) {
-        return Kind::Date;
-    }
-    if is_datetime(text) {
-        return Kind::DateTime;
-    }
-    Kind::Str
-}
-
-/// What is known of one column while its values are looked at.
-#[derive(Clone)]
-struct Column {
-    name: String,
-    kind: Kind,
-    missing: bool,
-    /// A value that made the column text, to show what is in it.
-    example: Option<String>,
-    /// Whether every value so far is a date written with slashes, dots or dashes between a
-    /// day, a month and a year of four digits; and the largest of each part.
-    day_first: Option<[i64; 3]>,
-}
-
-impl Column {
-    fn new(name: String) -> Self {
-        Column {
-            name,
-            kind: Kind::Unknown,
-            missing: false,
-            example: None,
-            day_first: Some([0; 3]),
-        }
-    }
-
-    /// Takes note of a value, which can be read as `kind`.
-    fn see(&mut self, text: &str, kind: Kind) {
-        self.kind = self.kind.with(kind);
-        if self.kind == Kind::Str && self.example.is_none() {
-            self.example = Some(text.to_string());
-        }
-        self.day_first = self.day_first.and_then(|largest| {
-            let parts: Vec<&str> = text.split(['/', '.', '-']).collect();
-            let [first, second, year] = parts[..] else {
-                return None;
-            };
-            let part = |text: &str| {
-                let short = (1..=2).contains(&text.len());
-                short.then(|| digits(text, text.len())).flatten()
-            };
-            let (first, second, year) = (part(first)?, part(second)?, digits(year, 4)?);
-            Some([
-                largest[0].max(first),
-                largest[1].max(second),
-                largest[2].max(year),
-            ])
-        });
-    }
-
-    fn missing(&mut self) {
-        self.missing = true;
-    }
-
-    /// How a column of text that holds dates written another way can be read as dates.
-    fn date_hint(&self) -> Option<String> {
-        let [first, second, year] = self.day_first.filter(|_| self.kind == Kind::Str)?;
-        let example = self.example.as_deref()?;
-        let separator = example.chars().find(|c| !c.is_ascii_digit())?;
-        // The part that goes above 12 is the day. When neither does, the day comes first,
-        // as it does in most of the world.
-        let order = match (first > 12, second > 12) {
-            (false, true) => ["%m", "%d"],
-            _ => ["%d", "%m"],
-        };
-        let pattern = format!("{}{separator}{}{separator}%Y", order[0], order[1]);
-        // A year far ahead of today is counted in the Buddhist era.
-        let era = if year > 2400 {
-            ", era = \"buddhist\""
-        } else {
-            ""
-        };
-        let name = biggo_plan::Name(&self.name);
-        Some(format!(
-            "`{}` holds dates written like {example}: \
-             parse_date({name}, \"{pattern}\"{era}) reads them",
-            self.name
-        ))
-    }
-
-    fn field(&self) -> Field {
-        let nullable = self.missing || self.kind == Kind::Unknown;
-        Field::new(&*self.name, ColType::new(self.kind.dtype(), nullable))
-    }
-}
-
-/// The fields of the columns that can be declared, and notes on those that cannot: a row
-/// type cannot have a column without a name, or two of one name.
-fn declare(columns: &[Column], notes: &mut Vec<String>) -> Vec<Field> {
-    let mut fields: Vec<Field> = Vec::new();
-    for (index, column) in columns.iter().enumerate() {
-        if column.name.is_empty() {
-            notes.push(format!("column {} has no name, and is left out", index + 1));
-        } else if fields.iter().any(|field| *field.name == *column.name) {
-            notes.push(format!(
-                "column {} is the second named `{}`, and is left out",
-                index + 1,
-                column.name
-            ));
-        } else {
-            fields.push(column.field());
-            notes.extend(column.date_hint());
-        }
-    }
-    fields
-}
-
-fn map(path: &Path, shown: &str) -> Result<Mmap> {
-    let file = crate::open(path, shown)?;
-    if file.metadata().map(|meta| meta.len() == 0).unwrap_or(false) {
-        return Err(Error(format!("{shown} is empty")));
-    }
-    // SAFETY: as when a query reads the file, the mapping is only read.
-    unsafe { Mmap::map(&file) }.map_err(|err| Error(format!("cannot read {shown}: {err}")))
+    text.read(shown, |text| look(text, shown))
 }
 
 /// The delimiter that cuts the first rows of a file into the same number of fields, and
@@ -291,10 +146,9 @@ fn find_delimiter(rows: &[&[u8]]) -> u8 {
     }
 }
 
-fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
-    let mapped = map(path, shown)?;
+fn look_at_csv(text: &[u8], shown: &str, known: &Known) -> Result<Look> {
     // A file that starts with the mark of UTF-16 says so itself.
-    let marked = match mapped.get(..2) {
+    let marked = match text.get(..2) {
         Some([0xff, 0xfe]) => Some(UTF_16LE),
         Some([0xfe, 0xff]) => Some(UTF_16BE),
         _ => None,
@@ -303,15 +157,15 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
     let decoded;
     let data: &[u8] = match encoding {
         Some(encoding) => {
-            let (text, _, malformed) = encoding.decode(&mapped);
+            let (text, _, malformed) = encoding.decode(text);
             if malformed {
                 let name = encoding.name().to_ascii_lowercase();
-                return Err(Error(format!("{shown} is not {name} text")));
+                return Err(Error::new(format!("{shown} is not {name} text")));
             }
             decoded = text.into_owned();
             decoded.as_bytes()
         }
-        None => &mapped,
+        None => text,
     };
 
     let mut start = 0;
@@ -319,31 +173,41 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         start = line_end(data, start);
     }
     let limit = SAMPLE_ROWS + usize::from(!known.no_header);
-    let mut rows: Vec<Range<usize>> = Vec::new();
-    while start < data.len() && rows.len() < limit {
-        let end = row_end(data, start, false);
-        rows.push(start..end);
-        start = end;
-    }
-    let whole = start == data.len();
-    if std::str::from_utf8(&data[..start]).is_err() {
-        return Err(Error(format!(
-            "{shown} is not UTF-8 text; if it is in another encoding, name it, \
-             as in `--encoding tis-620`"
-        )));
-    }
-    let Some(first) = rows.first() else {
-        return Err(Error(format!(
-            "{shown} has nothing after the {} lines that `--skip` passes over",
-            known.skip
-        )));
+    let table = after_blank_lines(data, start);
+    let rows_with = |delimiter: u8| {
+        let (mut start, mut rows): (usize, Vec<Range<usize>>) = (table, Vec::new());
+        while start < data.len() && rows.len() < limit {
+            let end = row_end(data, start, Place::Outside, delimiter);
+            rows.push(start..end);
+            start = end;
+        }
+        rows
     };
+    let mut rows = rows_with(known.delimiter.unwrap_or(b','));
     let delimiter = match known.delimiter {
         Some(delimiter) => delimiter,
         None => {
             let first: Vec<&[u8]> = rows.iter().take(20).map(|row| &data[row.clone()]).collect();
             find_delimiter(&first)
         }
+    };
+    // Which quotes open a field, and so where rows end, depends on the delimiter.
+    if known.delimiter.is_none() && delimiter != b',' {
+        rows = rows_with(delimiter);
+    }
+    start = rows.last().map_or(table, |row| row.end);
+    let whole = start == data.len();
+    if std::str::from_utf8(&data[..start]).is_err() {
+        return Err(Error::new(format!(
+            "{shown} is not UTF-8 text; if it is in another encoding, name it, \
+             as in `--encoding tis-620`"
+        )));
+    }
+    let Some(first) = rows.first() else {
+        return Err(Error::new(format!(
+            "{shown} has nothing after the {} lines that `--skip` passes over",
+            known.skip
+        )));
     };
     let first = header_names(&data[first.clone()], delimiter);
     let (names, body) = match known.no_header {
@@ -353,7 +217,8 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         }
         false => (first, &rows[1..]),
     };
-    let mut columns: Vec<Column> = names.into_iter().map(Column::new).collect();
+    let names = names.into_iter();
+    let mut columns: Vec<Column> = names.map(|name| Column::new(name, true)).collect();
     for row in body {
         let values = header_names(&data[row.clone()], delimiter);
         // A line with nothing on it, as at the end of a file, is not a row.
@@ -361,82 +226,100 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
             continue;
         }
         if values.len() != columns.len() {
-            let line = data[..row.start].iter().filter(|&&byte| byte == b'\n');
-            return Err(Error(format!(
+            return Err(Error::new(format!(
                 "{shown}, line {}: the row has {} fields, but the first row has {}; \
                  if the delimiter is not {:?}, name it with `--delimiter`",
-                line.count() + 1,
+                line_of(data, row.start),
                 values.len(),
                 columns.len(),
                 char::from(delimiter)
             )));
         }
         for (column, value) in columns.iter_mut().zip(&values) {
-            match value.is_empty() {
-                true => column.missing(),
-                false => column.see(value, kind_of(value)),
+            match value.trim().is_empty() || known.nulls.contains(value) {
+                true => column.missing = true,
+                false => column.see(value, kind_of(value), || {
+                    format!("line {}", line_of(data, row.start))
+                }),
             }
         }
     }
-    let mut notes = Vec::new();
-    let fields = declare(&columns, &mut notes);
-    Ok(Guess {
-        format: Format::Csv,
-        fields,
+    Ok(Look {
+        columns,
         delimiter,
         encoding: marked.filter(|_| known.encoding.is_none()),
         sheets: Vec::new(),
-        sampled: (!whole).then_some(SAMPLE_ROWS),
-        notes,
+        whole,
+        notes: Vec::new(),
     })
 }
 
-fn infer_json(path: &Path, shown: &str) -> Result<Guess> {
-    let data = map(path, shown)?;
-    let (items, whole): (Vec<&[u8]>, bool) = match array_items(&data, shown)? {
-        Some(items) => {
-            let looked = items.start..items.end.min(items.start + SAMPLE_BYTES);
-            let text = &data[looked.clone()];
-            let mut cuts = vec![0];
-            outer_commas(text, |comma| cuts.push(comma + 1));
-            // What follows the last comma is a whole item only if the array was looked
-            // through to its end.
-            let whole = looked.end == items.end;
-            if whole {
-                cuts.push(text.len() + 1);
+/// The first objects of a JSON file, and whether they are all of it.
+fn sample_objects(text: &[u8], shown: &str) -> Result<(Vec<Object>, bool)> {
+    let bad = |place: String, item: &[u8]| {
+        let start = String::from_utf8_lossy(&item[..item.len().min(400)]);
+        let start = start.trim_start().lines().next().unwrap_or("").to_string();
+        Error::new(format!(
+            "{shown}, {place}: every row must be one JSON object, but this one is {}",
+            shortened(start.trim_end())
+        ))
+    };
+    let mut objects = Vec::new();
+    let Some(items) = array_items(text, shown)? else {
+        // Objects one after the other, as a rule with a line for each.
+        let text = &text[after_mark(text)..];
+        let mut reader = serde_json::Deserializer::from_slice(text).into_iter::<Object>();
+        loop {
+            let start = reader.byte_offset();
+            match reader.next() {
+                None => return Ok((objects, true)),
+                Some(_) if objects.len() == SAMPLE_ROWS => return Ok((objects, false)),
+                Some(Ok(object)) => objects.push(object),
+                Some(Err(_)) => {
+                    let blank = text[start..]
+                        .iter()
+                        .take_while(|byte| byte.is_ascii_whitespace());
+                    let start = start + blank.count();
+                    return Err(bad(
+                        format!("line {}", line_of(text, start)),
+                        &text[start..],
+                    ));
+                }
             }
-            let items = cuts.windows(2).map(|pair| &text[pair[0]..pair[1] - 1]);
-            let items: Vec<&[u8]> = items.take(SAMPLE_ROWS + 1).collect();
-            let whole = whole && items.len() <= SAMPLE_ROWS;
-            (items, whole)
-        }
-        None => {
-            let lines = data.split(|&byte| byte == b'\n');
-            let lines: Vec<&[u8]> = lines.take(SAMPLE_ROWS + 1).collect();
-            let whole = lines.len() <= SAMPLE_ROWS;
-            (lines, whole)
         }
     };
+    let looked = &text[items.start..items.end.min(items.start + SAMPLE_BYTES)];
+    // What follows the last comma is a whole item only if the array was looked through to its
+    // end.
+    let whole = items.end - items.start == looked.len();
+    let last = whole.then_some(looked.len());
+    let mut start = 0;
+    for end in OuterCommas::of(looked).chain(last) {
+        let item = &looked[start..end];
+        start = end + 1;
+        if item.iter().all(u8::is_ascii_whitespace) && end == looked.len() {
+            break;
+        }
+        if objects.len() == SAMPLE_ROWS {
+            return Ok((objects, false));
+        }
+        let object = serde_json::from_slice(item);
+        let place = || format!("item {}", objects.len() + 1);
+        objects.push(object.map_err(|_| bad(place(), item))?);
+    }
+    Ok((objects, whole))
+}
+
+fn look_at_json(text: &[u8], shown: &str) -> Result<Look> {
+    let (objects, whole) = sample_objects(text, shown)?;
     let mut columns: Vec<Column> = Vec::new();
     let mut nested: Vec<String> = Vec::new();
-    let mut rows = 0;
-    for item in items.iter().take(SAMPLE_ROWS) {
-        if item.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let object: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(item)
-            .map_err(|_| {
-                let start: String = String::from_utf8_lossy(item).chars().take(60).collect();
-                Error(format!(
-                    "{shown}: every row must be one JSON object, but one is {}",
-                    start.trim()
-                ))
-            })?;
-        for (name, value) in &object {
+    for (rows, object) in objects.iter().enumerate() {
+        for (name, value) in object {
             let at = match columns.iter().position(|column| column.name == *name) {
                 Some(at) => at,
                 None => {
-                    let mut column = Column::new(name.clone());
+                    let mut column = Column::new(name.clone(), false);
                     // The objects before this one do not have the field.
                     column.missing = rows > 0;
                     columns.push(column);
@@ -446,17 +329,13 @@ fn infer_json(path: &Path, shown: &str) -> Result<Guess> {
             let column = &mut columns[at];
             use serde_json::Value;
             match value {
-                Value::Null => column.missing(),
-                Value::Bool(_) => column.kind = column.kind.with(Kind::Bool),
-                Value::Number(number) if number.is_i64() => {
-                    column.kind = column.kind.with(Kind::Int);
+                Value::Null => column.missing = true,
+                Value::Bool(_) => column.see_kind(DataType::Bool),
+                Value::Number(number) if number.is_i64() => column.see_kind(DataType::Int),
+                Value::Number(_) => column.see_kind(DataType::Float),
+                Value::String(text) => {
+                    column.see(text, kind_of_text(text), || format!("object {}", rows + 1))
                 }
-                Value::Number(_) => column.kind = column.kind.with(Kind::Float),
-                // In JSON a number in quotes was written as text, and stays text.
-                Value::String(text) => match kind_of(text) {
-                    kind @ (Kind::Date | Kind::DateTime) => column.see(text, kind),
-                    _ => column.see(text, Kind::Str),
-                },
                 Value::Array(_) | Value::Object(_) => {
                     if !nested.contains(name) {
                         nested.push(name.clone());
@@ -466,10 +345,9 @@ fn infer_json(path: &Path, shown: &str) -> Result<Guess> {
         }
         for column in &mut columns {
             if !object.contains_key(&column.name) {
-                column.missing();
+                column.missing = true;
             }
         }
-        rows += 1;
     }
     let mut notes = Vec::new();
     columns.retain(|column| !nested.contains(&column.name));
@@ -478,54 +356,82 @@ fn infer_json(path: &Path, shown: &str) -> Result<Guess> {
             "`{name}` holds lists or objects, which a column cannot, and is left out"
         ));
     }
-    let fields = declare(&columns, &mut notes);
-    Ok(Guess {
-        format: Format::Json,
-        fields,
+    Ok(Look {
+        columns,
         delimiter: b',',
         encoding: None,
         sheets: Vec::new(),
-        sampled: (!whole).then_some(SAMPLE_ROWS),
+        whole,
         notes,
     })
 }
 
-fn infer_parquet(path: &Path, shown: &str) -> Result<Guess> {
+/// What a text can be read as in a format that tells text from numbers. A number that was
+/// written as text there stays text.
+fn kind_of_text(text: &str) -> DataType {
+    match kind_of(text) {
+        kind @ (DataType::Date | DataType::DateTime) => kind,
+        _ => DataType::Str,
+    }
+}
+
+fn look_at_parquet(path: &Path, shown: &str) -> Result<Look> {
     let file = crate::open(path, shown)?;
     let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
-        .map_err(|err| Error(format!("{shown} is not a Parquet file: {err}")))?;
+        .map_err(|err| Error::new(format!("{shown} is not a Parquet file: {err}")))?;
     let mut notes = Vec::new();
-    let mut fields = Vec::new();
+    let mut columns = Vec::new();
     for field in metadata.schema().fields() {
         use ArrowType::*;
+        let name = field.name();
+        let mut column = Column::new(name.clone(), false);
         let dtype = match field.data_type() {
             Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => DataType::Int,
             Float16 | Float32 | Float64 => DataType::Float,
             Boolean => DataType::Bool,
             Utf8 | LargeUtf8 | Utf8View => DataType::Str,
             Date32 | Date64 => DataType::Date,
-            Timestamp(..) => DataType::DateTime,
+            Timestamp(_, zone) => {
+                // Moments in UTC, with the zone of the clocks that they were read from.
+                if let Some(zone) = zone {
+                    let known = Zone::named(zone).map(|zone| zone.to_string());
+                    let known = known.unwrap_or_else(|_| "UTC".to_string());
+                    column.zones.insert(known);
+                }
+                DataType::DateTime
+            }
             Duration(_) => DataType::Duration,
-            Decimal128(..) | Decimal256(..) => DataType::Decimal,
+            Decimal32(_, scale)
+            | Decimal64(_, scale)
+            | Decimal128(_, scale)
+            | Decimal256(_, scale)
+                if *scale > scalar::DECIMAL_SCALE as i8 =>
+            {
+                notes.push(format!(
+                    "`{name}` has {scale} digits after the point, more than a decimal holds, \
+                     and is read as a float"
+                ));
+                DataType::Float
+            }
+            Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..) => DataType::Decimal,
             other => {
                 notes.push(format!(
-                    "`{}` is of the Parquet type {other}, which a column cannot hold, \
-                     and is left out",
-                    field.name()
+                    "`{name}` is of the Parquet type {other}, which a column cannot hold, \
+                     and is left out"
                 ));
                 continue;
             }
         };
-        let ty = ColType::new(dtype, field.is_nullable());
-        fields.push(Field::new(field.name().as_str(), ty));
+        column.kind = Kind::Of(dtype);
+        column.missing = field.is_nullable();
+        columns.push(column);
     }
-    Ok(Guess {
-        format: Format::Parquet,
-        fields,
+    Ok(Look {
+        columns,
         delimiter: b',',
         encoding: None,
         sheets: Vec::new(),
-        sampled: None,
+        whole: true,
         notes,
     })
 }
@@ -555,9 +461,9 @@ fn declared_type(declared: &str) -> Option<DataType> {
 }
 
 fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
-    let fail = |err: rusqlite::Error| Error(format!("{shown}: {err}"));
+    let fail = |err: rusqlite::Error| Error::new(format!("{shown}: {err}"));
     if !path.exists() {
-        return Err(Error(format!("cannot open {shown}: there is no such file")));
+        return Err(crate::no_such_file(path, shown));
     }
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let connection = rusqlite::Connection::open_with_flags(path, flags).map_err(fail)?;
@@ -573,16 +479,18 @@ fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         false => format!("its tables are {}", tables.join(", ")),
     };
     let Some(table) = &known.table else {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "a database needs the name of a table after it; in {shown}, {listed}"
         )));
     };
     if !tables.contains(table) {
-        return Err(Error(format!("{shown} has no table `{table}`; {listed}")));
+        return Err(Error::new(format!(
+            "{shown} has no table `{table}`; {listed}"
+        )));
     }
-    let quoted = table.replace('"', "\"\"");
+    let quoted = format!("\"{}\"", table.replace('"', "\"\""));
     let mut columns: Vec<(String, Option<DataType>, bool)> = {
-        let query = format!("pragma table_info(\"{quoted}\")");
+        let query = format!("pragma table_info({quoted})");
         let mut statement = connection.prepare(&query).map_err(fail)?;
         let rows = statement
             .query_map([], |row| {
@@ -594,103 +502,132 @@ fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         rows.collect::<rusqlite::Result<_>>().map_err(fail)?
     };
     // A column declared with no type, or one that is not known, goes by what it holds.
-    let query = format!("select * from \"{quoted}\" limit {SAMPLE_ROWS}");
-    let mut statement = connection.prepare(&query).map_err(fail)?;
-    let mut held: Vec<Kind> = vec![Kind::Unknown; columns.len()];
+    let sample = format!("select * from {quoted} limit {SAMPLE_ROWS}");
+    let mut statement = connection.prepare(&sample).map_err(fail)?;
+    let named = columns.iter();
+    let mut held: Vec<Column> = named
+        .map(|(name, ..)| Column::new(name.clone(), false))
+        .collect();
     let mut rows = statement.query([]).map_err(fail)?;
+    let mut seen = 0;
     while let Some(row) = rows.next().map_err(fail)? {
-        for (index, kind) in held.iter_mut().enumerate() {
+        for (index, column) in held.iter_mut().enumerate() {
             use rusqlite::types::ValueRef;
-            let found = match row.get_ref(index).map_err(fail)? {
-                ValueRef::Null => Kind::Unknown,
-                ValueRef::Integer(_) => Kind::Int,
-                ValueRef::Real(_) => Kind::Float,
-                ValueRef::Text(text) => match std::str::from_utf8(text).map(kind_of) {
-                    Ok(kind @ (Kind::Date | Kind::DateTime)) => kind,
-                    _ => Kind::Str,
-                },
-                ValueRef::Blob(_) => Kind::Str,
-            };
-            *kind = kind.with(found);
+            match row.get_ref(index).map_err(fail)? {
+                ValueRef::Null => {}
+                ValueRef::Integer(_) => column.see_kind(DataType::Int),
+                ValueRef::Real(_) => column.see_kind(DataType::Float),
+                ValueRef::Text(text) => {
+                    let text = String::from_utf8_lossy(text);
+                    column.see(&text, kind_of_text(&text), || format!("row {}", seen + 1));
+                }
+                ValueRef::Blob(_) => column.see_kind(DataType::Str),
+            }
         }
+        seen += 1;
     }
+    let mut notes = Vec::new();
+    let found = declare(&held, false, &[], &mut notes).fields;
     let fields = columns
         .drain(..)
-        .zip(held)
-        .map(|((name, declared, nullable), held)| {
-            let dtype = match (declared, held) {
+        .zip(&found)
+        .map(|((name, declared, nullable), found)| {
+            use DataType::{Date, DateTime, Str};
+            let dtype = match (declared, found.ty.dtype) {
                 // A database has no type for dates: they are kept as text.
-                (Some(DataType::Str), Kind::Date | Kind::DateTime) => held.dtype(),
+                (Some(Str), found @ (Date | DateTime)) => found,
                 (Some(declared), _) => declared,
-                (None, held) => held.dtype(),
+                (None, found) => found,
             };
             Field::new(&*name, ColType::new(dtype, nullable))
         });
+    let fields: Vec<Field> = fields.collect();
+    let timed = |column: &Column| {
+        let field = fields.iter().find(|field| *field.name == *column.name);
+        field.is_some_and(|field| matches!(field.ty.dtype, DataType::DateTime | DataType::Date))
+    };
+    held.retain(timed);
+    // The name of the table needs its quotes when it is a word of SQL, or no word at all.
+    let plain = table
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && connection
+            .prepare(&format!("select * from {table}"))
+            .is_ok();
+    let query = format!("select * from {}", if plain { table } else { &quoted });
     Ok(Guess {
         format: Format::Sqlite,
-        fields: fields.collect(),
-        delimiter: b',',
-        encoding: None,
-        sheets: Vec::new(),
-        sampled: None,
-        notes: Vec::new(),
-    })
-}
-
-fn infer_excel(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
-    use calamine::{Data, Reader, open_workbook_auto};
-    let sheets = open_workbook_auto(path)
-        .map_err(|err| Error(format!("cannot open {shown}: {err}")))?
-        .sheet_names();
-    let (sheet, cells) = excel::open(path, shown, known.table.as_deref(), None)?;
-    let mut rows = excel::rows(&cells, known.skip);
-    let Some(first) = rows.next() else {
-        return Err(Error(format!(
-            "sheet {sheet:?} of {shown} has no rows to read"
-        )));
-    };
-    let mut columns: Vec<Column> = match known.no_header {
-        true => (1..=first.len())
-            .map(|number| Column::new(format!("column_{number}")))
-            .collect(),
-        false => excel::header(first).into_iter().map(Column::new).collect(),
-    };
-    let body = (known.no_header.then_some(first)).into_iter().chain(rows);
-    let mut seen = 0;
-    for row in body.take(SAMPLE_ROWS + 1) {
-        seen += 1;
-        if seen > SAMPLE_ROWS {
-            break;
-        }
-        for (column, cell) in columns.iter_mut().zip(row) {
-            let Some(text) = excel::text(cell) else {
-                column.missing();
-                continue;
-            };
-            // A cell knows what it holds, so text that looks like a number stays text.
-            let kind = match cell {
-                Data::String(_) => match kind_of(&text) {
-                    kind @ (Kind::Date | Kind::DateTime) => kind,
-                    _ => Kind::Str,
-                },
-                _ => kind_of(&text),
-            };
-            match text.is_empty() {
-                true => column.missing(),
-                false => column.see(&text, kind),
-            }
-        }
-    }
-    let mut notes = Vec::new();
-    let fields = declare(&columns, &mut notes);
-    Ok(Guess {
-        format: Format::Excel,
+        zone: zone_of(&held, &mut notes),
         fields,
         delimiter: b',',
         encoding: None,
-        sheets: sheets.into_iter().filter(|other| *other != sheet).collect(),
-        sampled: (seen > SAMPLE_ROWS).then_some(SAMPLE_ROWS),
+        sheets: Vec::new(),
+        query: Some(query),
+        nulls: Vec::new(),
+        sampled: None,
         notes,
+    })
+}
+
+fn look_at_excel(path: &Path, shown: &str, known: &Known) -> Result<Look> {
+    let mut sheet = excel::Sheet::open(path, shown, known.table.as_deref(), None)?;
+    let (nothing, sheets) = (sheet.nothing(), sheet.others());
+    let first = sheet.first_row(known.skip);
+    let spanned = match known.no_header {
+        true => sheet.columns(first)?,
+        false => None,
+    };
+    let mut rows = sheet.rows()?;
+    let mut cells = Vec::new();
+    let mut next = rows.next(&mut cells)?;
+    while next.is_some_and(|row| row < first) {
+        next = rows.next(&mut cells)?;
+    }
+    if next.is_none() {
+        return Err(nothing);
+    }
+    // Each column with its number in the sheet.
+    let mut columns: Vec<(u32, Column)> = match spanned {
+        Some((left, right)) => (left..=right)
+            .zip(1..)
+            .map(|(place, number)| (place, Column::new(format!("column_{number}"), true)))
+            .collect(),
+        None => {
+            let names = excel::header(&cells);
+            next = rows.next(&mut cells)?;
+            let named = names.into_iter();
+            named
+                .map(|(place, name)| (place, Column::new(name, true)))
+                .collect()
+        }
+    };
+    let mut seen = 0;
+    while next.is_some() && seen < SAMPLE_ROWS {
+        seen += 1;
+        for (place, column) in &mut columns {
+            let cell = excel::cell_in(&cells, *place);
+            let present = |text: &String| !text.trim().is_empty() && !known.nulls.contains(text);
+            let Some(text) = excel::text(cell).filter(present) else {
+                column.missing = true;
+                continue;
+            };
+            let kind = match cell {
+                DataRef::String(_) | DataRef::SharedString(_) => kind_of_text(&text),
+                _ => kind_of(&text),
+            };
+            column.see(&text, kind, || {
+                format!("row {}", next.map_or(0, |row| row + 1))
+            });
+        }
+        next = rows.next(&mut cells)?;
+    }
+    Ok(Look {
+        columns: columns.into_iter().map(|(_, column)| column).collect(),
+        delimiter: b',',
+        encoding: None,
+        sheets,
+        whole: next.is_none(),
+        notes: Vec::new(),
     })
 }
 
@@ -707,27 +644,164 @@ pub fn format_of(path: &Path) -> Option<Format> {
     })
 }
 
-/// Works out the columns of the file at `path`, which messages call `shown`.
+fn look(path: &Path, shown: &str, format: Format, known: &Known) -> Result<Look> {
+    guarded(shown, || match format {
+        Format::Csv => of_text(path, shown, |text, shown| look_at_csv(text, shown, known)),
+        Format::Json => of_text(path, shown, look_at_json),
+        Format::Parquet => look_at_parquet(path, shown),
+        Format::Excel => look_at_excel(path, shown, known),
+        Format::Sqlite | Format::Postgres | Format::Mysql => {
+            unreachable!("a database is not looked at as a file")
+        }
+    })
+}
+
+/// Puts together what is found in the files that one call reads. The columns are those that it
+/// can read from all of them.
+fn together(files: &[(PathBuf, String)], looks: Vec<Look>, format: Format) -> Result<Look> {
+    let count = files.len();
+    let mut looks = looks.into_iter().zip(files.iter().map(|(_, shown)| shown));
+    let (mut all, first) = looks.next().expect("a pattern matches a file");
+    // Of each column, the files that lack it, and those in which it is no more than text.
+    let mut lacking: Vec<(String, Vec<&String>)> = Vec::new();
+    let mut texts: Vec<(String, Vec<&String>)> = Vec::new();
+    let mut lacks = |name: &str, shown| match lacking.iter_mut().find(|(other, _)| other == name) {
+        Some((_, files)) => files.push(shown),
+        None => lacking.push((name.to_string(), vec![shown])),
+    };
+    let mut note_text = |column: &Column, shown| {
+        if column.is_text() {
+            match texts.iter_mut().find(|(other, _)| *other == column.name) {
+                Some((_, files)) => files.push(shown),
+                None => texts.push((column.name.clone(), vec![shown])),
+            }
+        }
+    };
+    all.name_places(first);
+    all.columns
+        .iter()
+        .for_each(|column| note_text(column, first));
+    let mut earlier = vec![first];
+    for (mut look, shown) in looks {
+        if look.delimiter != all.delimiter {
+            let shown_as = |delimiter: u8| Quoted(&char::from(delimiter).to_string()).to_string();
+            return Err(Error::new(format!(
+                "one call cannot read all of the files: {first} has {} between its columns, and \
+                 {shown} has {}",
+                shown_as(all.delimiter),
+                shown_as(look.delimiter)
+            )));
+        }
+        if look.encoding != all.encoding {
+            return Err(Error::new(format!(
+                "one call cannot read all of the files: {first} and {shown} are not in the same \
+                 encoding"
+            )));
+        }
+        look.name_places(shown);
+        for column in &mut all.columns {
+            match look.columns.iter().find(|other| other.name == column.name) {
+                Some(other) => {
+                    note_text(other, shown);
+                    column.join(other);
+                }
+                None => {
+                    lacks(&column.name, shown);
+                    column.missing = true;
+                }
+            }
+        }
+        for mut column in look.columns {
+            if !all.columns.iter().any(|other| other.name == column.name) {
+                earlier.iter().for_each(|shown| lacks(&column.name, shown));
+                note_text(&column, shown);
+                column.missing = true;
+                all.columns.push(column);
+            }
+        }
+        let new = look.notes.into_iter();
+        let new: Vec<String> = new.filter(|note| !all.notes.contains(note)).collect();
+        all.notes.extend(new);
+        all.whole &= look.whole;
+        earlier.push(shown);
+    }
+    let named = |files: &[&String]| match files {
+        [only] => only.to_string(),
+        [first, ..] => format!("{} files, such as {first}", files.len()),
+        [] => String::new(),
+    };
+    let mut notes = vec![format!(
+        "{count} files match, and the types are those that fit all of them"
+    )];
+    // An object without a field has a null there. Any other file has to have the column.
+    if format != Format::Json {
+        all.columns
+            .retain(|column| !lacking.iter().any(|(name, _)| *name == column.name));
+        notes.extend(
+            lacking.iter().map(|(name, files)| {
+                format!("`{name}` is not in {}, and is left out", named(files))
+            }),
+        );
+    }
+    for column in all.columns.iter().filter(|column| column.is_text()) {
+        let text = texts.iter().find(|(name, _)| *name == column.name);
+        if let Some((name, files)) = text.filter(|(_, files)| files.len() < count) {
+            notes.push(format!(
+                "`{name}` holds text in {}, and something else in the others",
+                named(files)
+            ));
+        }
+    }
+    notes.append(&mut all.notes);
+    Ok(Look { notes, ..all })
+}
+
+/// Works out the columns of the file at `path`, which messages call `shown`, or of the files
+/// that match it as a pattern.
 pub fn infer(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
     let Some(format) = format_of(path) else {
-        return Err(Error(format!(
+        return Err(Error::new(format!(
             "cannot tell what kind of file {shown} is from its name; the kinds are known by \
              .csv, .tsv, .txt, .json, .jsonl, .ndjson, .parquet, .xlsx, .xls, .ods, .db, \
              .sqlite and .sqlite3"
         )));
     };
-    let guess = match format {
-        Format::Csv => infer_csv(path, shown, known)?,
-        Format::Json => infer_json(path, shown)?,
-        Format::Parquet => infer_parquet(path, shown)?,
-        Format::Sqlite => infer_sqlite(path, shown, known)?,
-        Format::Excel => infer_excel(path, shown, known)?,
-        Format::Postgres | Format::Mysql => {
-            unreachable!("no name of a file says it is a server")
+    let guess = if format == Format::Sqlite {
+        guarded(shown, || infer_sqlite(path, shown, known))?
+    } else {
+        let files = match matching(path, shown)? {
+            Some(files) => files,
+            None => vec![(path.to_path_buf(), shown.to_string())],
+        };
+        let looks = files.par_iter();
+        let looks: Vec<Result<Look>> = looks
+            .map(|(path, shown)| look(path, shown, format, known))
+            .collect();
+        let mut looks = looks.into_iter().collect::<Result<Vec<Look>>>()?;
+        let mut look = match files.len() {
+            1 => looks.remove(0),
+            _ => together(&files, looks, format)?,
+        };
+        // Where a semicolon stands between the columns, a comma does in the numbers.
+        let comma = look.delimiter == b';';
+        let declared = declare(&look.columns, comma, &known.nulls, &mut look.notes);
+        Guess {
+            format,
+            fields: declared.fields,
+            zone: zone_of(&look.columns, &mut look.notes),
+            delimiter: look.delimiter,
+            encoding: look.encoding,
+            sheets: look.sheets,
+            query: None,
+            nulls: declared.nulls,
+            sampled: (!look.whole).then_some(SAMPLE_ROWS),
+            notes: look.notes,
         }
     };
     if guess.fields.is_empty() {
-        return Err(Error(format!("{shown} has no column that can be declared")));
+        return Err(Error::new(format!(
+            "{shown} has no column that can be declared"
+        )));
     }
     Ok(guess)
 }
@@ -737,49 +811,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_text_is_read_as_the_narrowest_type_that_holds_it() {
-        let kinds = [
-            ("12", Kind::Int),
-            ("-7", Kind::Int),
-            ("0", Kind::Int),
-            ("1.5", Kind::Float),
-            ("-0.25", Kind::Float),
-            ("1e6", Kind::Float),
-            (".5", Kind::Float),
-            ("NaN", Kind::Float),
-            ("true", Kind::Bool),
-            ("FALSE", Kind::Bool),
-            ("2026-01-31", Kind::Date),
-            ("2026-01-31T08:30:00", Kind::DateTime),
-            ("2026-01-31 08:30:00.25", Kind::DateTime),
-            // Numbers that would lose a zero, or do not fit, and dates that do not exist.
-            ("007", Kind::Str),
-            ("0812345678", Kind::Str),
-            ("00.5", Kind::Str),
-            ("123456789012345678901", Kind::Str),
-            ("2026-02-30", Kind::Str),
-            ("2026-01-31T25:00:00", Kind::Str),
-            ("31/01/2026", Kind::Str),
-            ("1,000", Kind::Str),
-            ("-", Kind::Str),
-            ("e5", Kind::Str),
-            ("north", Kind::Str),
-        ];
-        for (text, kind) in kinds {
-            assert_eq!(kind_of(text), kind, "{text}");
-        }
-    }
-
-    #[test]
-    fn kinds_widen_as_values_are_seen() {
-        assert_eq!(Kind::Unknown.with(Kind::Int), Kind::Int);
-        assert_eq!(Kind::Int.with(Kind::Float), Kind::Float);
-        assert_eq!(Kind::Date.with(Kind::DateTime), Kind::DateTime);
-        assert_eq!(Kind::Int.with(Kind::Date), Kind::Str);
-        assert_eq!(Kind::Bool.with(Kind::Int), Kind::Str);
-    }
-
-    #[test]
     fn the_delimiter_is_the_one_that_gives_even_rows() {
         let rows = |text: &'static str| text.split('\n').map(str::as_bytes).collect::<Vec<_>>();
         assert_eq!(find_delimiter(&rows("a,b,c\n1,2,3")), b',');
@@ -787,28 +818,5 @@ mod tests {
         assert_eq!(find_delimiter(&rows("a\tb\n1\t2")), b'\t');
         assert_eq!(find_delimiter(&rows("a|b\n\"x,y\"|2")), b'|');
         assert_eq!(find_delimiter(&rows("only\none")), b',');
-    }
-
-    #[test]
-    fn dates_written_another_way_get_a_hint() {
-        let mut column = Column::new("paid on".to_string());
-        ["05/01/2569", "31/12/2568"]
-            .iter()
-            .for_each(|text| column.see(text, kind_of(text)));
-        let hint = column.date_hint().unwrap();
-        let reads = "parse_date(`paid on`, \"%d/%m/%Y\", era = \"buddhist\") reads them";
-        assert!(hint.ends_with(reads), "{hint}");
-
-        let mut column = Column::new("day".to_string());
-        ["1.25.2026", "12.31.2025"]
-            .iter()
-            .for_each(|text| column.see(text, kind_of(text)));
-        assert!(column.date_hint().unwrap().contains("\"%m.%d.%Y\")"));
-
-        let mut column = Column::new("code".to_string());
-        ["05/01/2569", "n/a"]
-            .iter()
-            .for_each(|text| column.see(text, kind_of(text)));
-        assert_eq!(column.date_hint(), None);
     }
 }

@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use encoding_rs::{Encoding, UTF_8};
 
-use crate::schema::Name;
+use crate::zone::Zone;
+use crate::{Name, Quoted};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CsvOptions {
@@ -33,7 +34,8 @@ impl CsvOptions {
             [byte] if byte.is_ascii() && !matches!(byte, b'"' | b'\n' | b'\r') => Ok(*byte),
             _ => Err(format!(
                 "the delimiter must be one ASCII character other than a quote or a line break, \
-                 such as \",\", \";\" or \"\\t\"; found {text:?}"
+                 such as \",\", \";\" or \"\\t\"; found {}",
+                Quoted(text)
             )),
         }
     }
@@ -44,8 +46,9 @@ impl CsvOptions {
             Some(encoding) if encoding == UTF_8 => Ok(None),
             Some(encoding) => Ok(Some(encoding)),
             None => Err(format!(
-                "unknown encoding {label:?}; some that are known are \"utf-8\", \"tis-620\", \
-                 \"windows-874\", \"windows-1252\" and \"utf-16le\""
+                "unknown encoding {}; some that are known are \"utf-8\", \"tis-620\", \
+                 \"windows-874\", \"windows-1252\" and \"utf-16le\"",
+                Quoted(label)
             )),
         }
     }
@@ -63,8 +66,8 @@ impl CsvOptions {
     }
 }
 
-/// What a call that reads a file says about it, beyond the delimiter and the encoding. All
-/// but `file_column` are for CSV files.
+/// What a call that reads a file or a database says about it, beyond the delimiter and the
+/// encoding of a CSV file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadOptions {
     /// Whether the first line names the columns. If not, the columns of the file are the
@@ -82,6 +85,8 @@ pub struct ReadOptions {
     /// For a workbook: the block of cells that holds the table, as in `B3:F200`, when it is
     /// not all of the sheet.
     pub range: Option<Arc<str>>,
+    /// The zone whose clocks a time that comes with its offset from UTC is read by.
+    pub zone: Option<Zone>,
 }
 
 impl Default for ReadOptions {
@@ -93,6 +98,7 @@ impl Default for ReadOptions {
             file_column: None,
             sheet: None,
             range: None,
+            zone: None,
         }
     }
 }
@@ -101,7 +107,7 @@ impl Default for ReadOptions {
 impl fmt::Display for ReadOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(sheet) = &self.sheet {
-            write!(f, " sheet {sheet:?}")?;
+            write!(f, " sheet {}", Quoted(sheet))?;
         }
         if let Some(range) = &self.range {
             write!(f, " range {range}")?;
@@ -113,7 +119,11 @@ impl fmt::Display for ReadOptions {
             write!(f, " skip {}", self.skip)?;
         }
         if !self.nulls.is_empty() {
-            write!(f, " nulls {:?}", self.nulls)?;
+            let texts: Vec<String> = self.nulls.iter().map(|t| Quoted(t).to_string()).collect();
+            write!(f, " nulls [{}]", texts.join(", "))?;
+        }
+        if let Some(zone) = &self.zone {
+            write!(f, " zone {zone}")?;
         }
         if let Some(column) = &self.file_column {
             write!(f, " file name in {}", Name(column))?;
@@ -179,9 +189,10 @@ mod tests {
             file_column: Some("from file".into()),
             sheet: Some("2026".into()),
             range: Some("B3:F9".into()),
+            zone: Zone::named("Asia/Bangkok").ok(),
         };
         let shown = " sheet \"2026\" range B3:F9 no header skip 2 nulls [\"NA\", \"-\"] \
-                     file name in `from file`";
+                     zone Asia/Bangkok file name in `from file`";
         assert_eq!(options.to_string(), shown);
     }
 }

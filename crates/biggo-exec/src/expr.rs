@@ -4,21 +4,24 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Datum, Decimal128Array, DurationMicrosecondArray,
-    Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
+    Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array, new_empty_array,
 };
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::concat_elements::concat_elements_utf8;
 use arrow::compute::kernels::{boolean, cmp, comparison, numeric, temporal, zip};
 use arrow::compute::{CastOptions, cast_with_options, filter_record_batch, take};
 use arrow::datatypes::{
-    DataType as ArrowType, Decimal128Type, DurationMicrosecondType, Float64Type, Int64Type,
-    TimestampMicrosecondType,
+    DataType as ArrowType, Decimal128Type, DurationMicrosecondType, Field as ArrowField,
+    Float64Type, Int64Type, Schema as ArrowSchema, TimestampMicrosecondType,
 };
 use arrow::error::ArrowError;
-use biggo_plan::{BinaryOp, DataType, Expr, ExprKind, ScalarFn, scalar};
+use biggo_plan::read::Unread;
+use biggo_plan::{
+    BinaryOp, DataType, Expr, ExprKind, Name, Quoted, Scalar, ScalarFn, Zone, scalar, variable_name,
+};
 
-use crate::convert::{arrow_type, decimals, scalar_array};
-use crate::{Error, Result};
+use crate::convert::{arrow_type, decimals, scalar_array, scalar_at};
+use crate::{Error, Result, fields};
 
 /// The value of an expression for a batch: one value per row, or a single value that holds
 /// for every row.
@@ -71,15 +74,104 @@ impl Col {
 
 /// Evaluates `expr` for the rows of `batch`.
 pub fn eval(expr: &Expr, batch: &RecordBatch) -> Result<Col> {
+    evaluate(expr, batch).map_err(|err| traced(err, expr, batch))
+}
+
+/// Adds to an error of `expr` where the program asks for it, the first row that it fails for,
+/// and what could be written instead.
+#[cold]
+fn traced(err: Error, expr: &Expr, batch: &RecordBatch) -> Error {
+    // An operand has the more exact place.
+    if err.origin.span.is_some() || expr.origin.span.is_none() {
+        return err;
+    }
+    let mut err = err.at(expr.origin);
+    let names = shown_columns(expr);
+    if names.is_empty() || err.of_many {
+        return err;
+    }
+    // Between `fine` rows, for which it has a value, and `failing` rows, for which it has not.
+    let (mut fine, mut failing) = (0, batch.num_rows());
+    while failing > fine + 1 {
+        let middle = (fine + failing) / 2;
+        match evaluate(expr, &batch.slice(0, middle)) {
+            Ok(_) => fine = middle,
+            Err(_) => failing = middle,
+        }
+    }
+    let row = batch.slice(fine, 1);
+    err.notes.extend(shown_row(&names, &row));
+    if let ExprKind::Call(func, args) = &expr.kind
+        && let Some(Ok(argument)) = args.first().map(|arg| eval_array(arg, &row))
+        && let Ok(argument) = scalar_at(&argument, 0)
+    {
+        err.notes.extend(func.alternative(&argument));
+    }
+    err
+}
+
+/// The columns whose values explain an error of `expr`, in the order in which it reads them.
+fn shown_columns(expr: &Expr) -> Vec<Arc<str>> {
+    const MOST: usize = 4;
+    fn read_by(expr: &Expr) -> Vec<Arc<str>> {
+        let mut names: Vec<Arc<str>> = Vec::new();
+        expr.for_each_column(&mut |name| {
+            // One that holds the aggregate of a larger expression has no name in the program,
+            // nor have some variables.
+            let number = name.strip_prefix('_');
+            let own = number.is_some_and(|number| number.bytes().all(|b| b.is_ascii_digit()))
+                || variable_name(name) == Some("");
+            if !own && !names.contains(name) {
+                names.push(name.clone());
+            }
+        });
+        names
+    }
+    let mut names = read_by(expr);
+    if names.len() > MOST {
+        // Those of the second operand come first: it is what a division by zero is about.
+        let second = match &expr.kind {
+            ExprKind::Binary(_, _, second) => read_by(second),
+            ExprKind::Call(_, args) => args.get(1).map(read_by).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let rest = names.iter().filter(|name| !second.contains(name));
+        let shown: Vec<_> = second.iter().chain(rest).take(MOST).cloned().collect();
+        names.retain(|name| shown.contains(name));
+    }
+    names
+}
+
+/// The values that the only row of `row` has in the columns `names`.
+fn shown_row(names: &[Arc<str>], row: &RecordBatch) -> Option<String> {
+    const LETTERS: usize = 60;
+    let mut values = Vec::new();
+    for name in names {
+        let value = match scalar_at(row.column_by_name(name)?, 0).ok()? {
+            Scalar::Str(text) if text.chars().count() > LETTERS => {
+                let start: String = text.chars().take(LETTERS).collect();
+                Quoted(&format!("{start}...")).to_string()
+            }
+            value => value.to_string(),
+        };
+        let name = variable_name(name).unwrap_or(name);
+        values.push(format!("{} = {value}", Name(name)));
+    }
+    Some(format!("in the row with {}", values.join(", ")))
+}
+
+fn evaluate(expr: &Expr, batch: &RecordBatch) -> Result<Col> {
     match &expr.kind {
         ExprKind::Column(name) => match batch.column_by_name(name) {
             Some(column) => Ok(Col::Array(column.clone())),
-            None => Err(Error(format!(
+            None => Err(Error::new(format!(
                 "internal error: no column `{name}` in the batch"
             ))),
         },
         ExprKind::Literal(value) => Ok(Col::Scalar(scalar_array(value, expr.ty.dtype)?)),
-        ExprKind::Param(index) => Err(Error(format!("internal error: unbound parameter {index}"))),
+        ExprKind::Param(index) => Err(Error::new(format!(
+            "internal error: unbound parameter {index}"
+        ))),
         ExprKind::Neg(operand) => eval(operand, batch)?.map(|array| Ok(numeric::neg(array)?)),
         ExprKind::Not(operand) => {
             eval(operand, batch)?.map(|array| Ok(Arc::new(boolean::not(array.as_boolean())?)))
@@ -95,7 +187,7 @@ pub fn eval(expr: &Expr, batch: &RecordBatch) -> Result<Col> {
             ExprKind::Literal(biggo_plan::Scalar::List(items)) => {
                 membership(comparable(value, batch)?, items, list.ty.dtype)
             }
-            _ => Err(Error("internal error: `in` without its list".into())),
+            _ => Err(Error::new("internal error: `in` without its list")),
         },
         ExprKind::Binary(op, left, right) if op.is_comparison() => {
             let left = comparable(left, batch)?;
@@ -115,11 +207,43 @@ pub fn eval(expr: &Expr, batch: &RecordBatch) -> Result<Col> {
             }
             call(*func, values, expr.ty.dtype, batch.num_rows())
         }
+        ExprKind::Let(name, value, body) => {
+            let value = eval(value, batch)?.into_array(batch.num_rows())?;
+            eval(body, &with_variable(batch, name, value)?)
+        }
     }
+}
+
+/// The rows of `batch` with a column more, which holds the values of a variable.
+fn with_variable(batch: &RecordBatch, name: &str, values: ArrayRef) -> Result<RecordBatch> {
+    let schema = batch.schema();
+    let mut fields = schema.fields().to_vec();
+    let mut columns = batch.columns().to_vec();
+    let field = Arc::new(ArrowField::new(name, values.data_type().clone(), true));
+    // Within the value of a variable that has the same name, the inner one counts.
+    match schema.index_of(name) {
+        Ok(index) => {
+            fields[index] = field;
+            columns[index] = values;
+        }
+        Err(_) => {
+            fields.push(field);
+            columns.push(values);
+        }
+    }
+    Ok(RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(fields)),
+        columns,
+    )?)
 }
 
 /// Evaluates `expr` to one value per row.
 pub fn eval_array(expr: &Expr, batch: &RecordBatch) -> Result<ArrayRef> {
+    // A part that reads no column, such as `12 % 0`, can fail even where there is no row that
+    // needs its value.
+    if batch.num_rows() == 0 {
+        return Ok(new_empty_array(&arrow_type(expr.ty.dtype)));
+    }
     let array = eval(expr, batch)?.into_array(batch.num_rows())?;
     Ok(match settled(expr) {
         true => array,
@@ -170,13 +294,43 @@ fn cast(array: &ArrayRef, to: &ArrowType) -> Result<ArrayRef> {
     Ok(cast_with_options(array, to, &options)?)
 }
 
-/// Converts values as a program asks with `to_int` and its like, and says which value does
-/// not convert in the words of the language.
-fn convert(array: &ArrayRef, to: DataType) -> Result<ArrayRef> {
-    cast(array, &arrow_type(to)).map_err(|err| match crate::scan::quoted_value(&err.0) {
-        Some(value) => Error(format!("cannot convert '{value}' to {}", to.with_article())),
-        None => err,
-    })
+/// Converts values as a program asks with `to_int` and its like. A value that does not
+/// convert is an error, or null if the program asked for that. `zone` says by whose clocks
+/// to read a text that has an offset from UTC.
+pub(crate) fn convert(
+    array: &ArrayRef,
+    to: DataType,
+    zone: Option<Zone>,
+    or_null: bool,
+) -> Result<ArrayRef> {
+    if let Some(texts) = array.as_string_opt::<i32>() {
+        return fields::convert(texts, to, zone, or_null);
+    }
+    let converted = arrow::compute::cast(array, &arrow_type(to))?;
+    if !or_null && converted.null_count() > array.null_count() {
+        let lost = |&row: &usize| array.is_valid(row) && converted.is_null(row);
+        let row = (0..array.len()).find(lost).unwrap_or(0);
+        let value = to_strings(&array.slice(row, 1))?;
+        return Err(Error::new(format!(
+            "cannot convert {} to {}{}",
+            value.as_string::<i32>().value(0),
+            to.with_article(),
+            Unread::Range.advice(to)
+        )));
+    }
+    Ok(converted)
+}
+
+/// The zone that an argument names, which is the same for every row.
+pub(crate) fn zone(name: Option<&Col>) -> Result<Option<Zone>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let names = name.values().as_string::<i32>();
+    match names.is_empty() || names.is_null(0) {
+        true => Ok(None),
+        false => Zone::named(names.value(0)).map(Some).map_err(Error::new),
+    }
 }
 
 /// Wraps the result of a kernel: single if both operands were.
@@ -306,32 +460,55 @@ fn decimal_overflow() -> ArrowError {
 
 /// Multiplies or divides decimals, rounding the result to the digits a decimal holds.
 fn decimal_binary(op: BinaryOp, left: &Col, right: &Col, rows: usize) -> Result<Col> {
-    let rows = if left.is_scalar() && right.is_scalar() {
-        1
-    } else {
-        rows
-    };
-    let (l, r) = (
-        left.clone().into_array(rows)?,
-        right.clone().into_array(rows)?,
-    );
-    let (l, r) = (
-        l.as_primitive::<Decimal128Type>(),
-        r.as_primitive::<Decimal128Type>(),
-    );
-    let result: Decimal128Array = arrow::compute::try_binary(l, r, |a, b| match op {
+    let compute = |a: i128, b: i128| match op {
         BinaryOp::Mul => scalar::decimal_mul(a, b).ok_or_else(decimal_overflow),
         _ if b == 0 => Err(ArrowError::DivideByZero),
         BinaryOp::Div => scalar::decimal_div(a, b).ok_or_else(decimal_overflow),
         _ => Ok(a % b),
-    })?;
+    };
+    let (l, r) = (
+        left.values().as_primitive::<Decimal128Type>(),
+        right.values().as_primitive::<Decimal128Type>(),
+    );
+    let single = |value: &Col, numbers: &Decimal128Array| {
+        (value.is_scalar() && numbers.is_valid(0)).then(|| numbers.value(0))
+    };
+    let result: Decimal128Array = match (single(left, l), single(right, r)) {
+        (_, Some(b)) => l.try_unary(|a| compute(a, b))?,
+        (Some(a), _) => r.try_unary(|b| compute(a, b))?,
+        _ => {
+            let rows = if left.is_scalar() && right.is_scalar() {
+                1
+            } else {
+                rows
+            };
+            let (l, r) = (
+                left.clone().into_array(rows)?,
+                right.clone().into_array(rows)?,
+            );
+            let (l, r) = (
+                l.as_primitive::<Decimal128Type>(),
+                r.as_primitive::<Decimal128Type>(),
+            );
+            arrow::compute::try_binary(l, r, compute)?
+        }
+    };
     Ok(result_of(left, right, decimals(result)?))
 }
 
 /// Evaluates `expr` only for the rows where `needed` is true; the other rows get null. This
 /// is how an operand that can fail is kept away from rows that must not evaluate it.
 fn eval_where(expr: &Expr, batch: &RecordBatch, needed: &BooleanArray) -> Result<ArrayRef> {
-    let subset = filter_record_batch(batch, needed)?;
+    // The columns that the expression does not read need not be filtered. One is left to tell
+    // the number of rows.
+    let mut read = Vec::new();
+    expr.for_each_column(&mut |name| read.extend(batch.schema().index_of(name).ok()));
+    read.sort_unstable();
+    read.dedup();
+    if read.is_empty() && batch.num_columns() > 0 {
+        read.push(0);
+    }
+    let subset = filter_record_batch(&batch.project(&read)?, needed)?;
     let values = eval_array(expr, &subset)?;
     // Row i of the batch is row `position` of the subset if it is needed at all.
     let mut position = 0u32;
@@ -493,6 +670,46 @@ pub fn to_strings(array: &ArrayRef) -> Result<ArrayRef> {
     Ok(Arc::new(strings))
 }
 
+/// Stops the program if `pivot` has no column for some of the `values` of `column`, and names
+/// the first few of them.
+fn check_listed(listed: &BooleanArray, values: &ArrayRef, column: &str) -> Result<()> {
+    /// How many values the message names at most.
+    const NAMED: usize = 5;
+    if listed.true_count() == listed.len() {
+        return Ok(());
+    }
+    let texts = to_strings(values)?;
+    let texts = texts.as_string::<i32>();
+    let mut missing: Vec<String> = Vec::new();
+    for row in (0..listed.len()).filter(|&row| !listed.value(row)) {
+        let text = match (texts.is_valid(row), values.data_type()) {
+            (false, _) => "null".to_string(),
+            (true, ArrowType::Utf8) => Quoted(texts.value(row)).to_string(),
+            (true, _) => texts.value(row).to_string(),
+        };
+        if missing.contains(&text) {
+            continue;
+        }
+        if missing.len() == NAMED {
+            missing.push("others".into());
+            break;
+        }
+        missing.push(text);
+    }
+    let last = missing.pop().unwrap_or_default();
+    let found = match missing.is_empty() {
+        true => format!("no column for the value {last}"),
+        false => format!(
+            "no columns for the values {} and {last}",
+            missing.join(", ")
+        ),
+    };
+    Err(Error::new(format!(
+        "`pivot` has {found} of `{column}`; add to its list what is missing, or give all other \
+         rows one column with `others = \"other\"`, or leave them out with `others = null`"
+    )))
+}
+
 fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Result<Col> {
     let first = args.remove(0);
     let part = |part| {
@@ -501,6 +718,16 @@ fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Res
             .map(|array| cast(&temporal::date_part(array, part)?, &ArrowType::Int64))
     };
     match func {
+        ScalarFn::Listed => {
+            let listed = first.into_array(rows)?;
+            let values = args.remove(0).into_array(rows)?;
+            let column = match args.first() {
+                Some(Col::Scalar(name)) => name.as_string::<i32>().value(0),
+                _ => "",
+            };
+            check_listed(listed.as_boolean(), &values, column)?;
+            Ok(Col::Array(listed))
+        }
         ScalarFn::IsNull => first.map(|array| Ok(Arc::new(boolean::is_null(array)?))),
         ScalarFn::Abs => first.map(|array| match array.data_type() {
             ArrowType::Int64 => {
@@ -606,10 +833,11 @@ fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Res
                 })?;
                 Ok(Arc::new(result) as ArrayRef)
             }
-            _ => convert(array, dtype),
+            _ => convert(array, dtype, None, false),
         }),
         ScalarFn::ToFloat | ScalarFn::ToDecimal | ScalarFn::ToDate | ScalarFn::ToDateTime => {
-            first.map(|array| convert(array, dtype))
+            let zone = zone(args.first())?;
+            first.map(|array| convert(array, dtype, zone, false))
         }
         ScalarFn::Substring
         | ScalarFn::Replace
@@ -642,6 +870,8 @@ fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Res
         | ScalarFn::Week
         | ScalarFn::Quarter
         | ScalarFn::DayOfYear
+        | ScalarFn::ToZone
+        | ScalarFn::ToUtc
         | ScalarFn::StartOfWeek
         | ScalarFn::StartOfMonth
         | ScalarFn::StartOfQuarter

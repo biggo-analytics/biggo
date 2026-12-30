@@ -8,10 +8,12 @@ use biggo_types::Type;
 use biggo_types::hir::{Arg, Builtin, Callee, Expr, ExprKind, Function, Stmt};
 
 use crate::bytecode::{Loop, Op, Proto, ScalarSite, TableSite};
+use crate::last_use::LastUses;
 use crate::value::{Decimal, Value};
 use crate::vm::Module;
 
-pub fn compile(function: &Function, module: &Rc<Module>) -> Proto {
+/// `source` is the number of `module` among those of the virtual machine.
+pub fn compile(function: &Function, module: &Rc<Module>, source: u32) -> Proto {
     let proto = Proto {
         name: function.name.clone(),
         params: function.params,
@@ -24,12 +26,14 @@ pub fn compile(function: &Function, module: &Rc<Module>) -> Proto {
         records: Vec::new(),
         schemas: Vec::new(),
         module: module.clone(),
+        source,
     };
     let mut compiler = Compiler {
         proto,
         // The arguments are already on the stack when the function starts.
         depth: function.params,
         slots: (0..function.locals).collect(),
+        last_uses: LastUses::of(&function.body),
     };
     compiler.expr(&function.body);
     compiler.emit(Op::Return, function.body.span);
@@ -42,6 +46,7 @@ struct Compiler {
     depth: u32,
     /// The stack slot of each local variable that has been declared so far.
     slots: Vec<u32>,
+    last_uses: LastUses,
 }
 
 impl Compiler {
@@ -135,7 +140,14 @@ impl Compiler {
                 let constant = self.constant(Value::Decimal(Decimal::new(*value)));
                 self.push(Op::Const(constant), span);
             }
-            ExprKind::Local(local) => self.push(Op::Local(self.slots[*local as usize]), span),
+            ExprKind::Local(local) => {
+                let slot = self.slots[*local as usize];
+                let op = match self.last_uses.contains(expr) {
+                    true => Op::Take(slot),
+                    false => Op::Local(slot),
+                };
+                self.push(op, span);
+            }
             ExprKind::Capture(index) => self.push(Op::Capture(*index), span),
             ExprKind::SelfFn => self.push(Op::This, span),
             ExprKind::Global(id, name) => {
@@ -324,7 +336,11 @@ impl Compiler {
                 self.depth -= inputs + params;
                 self.push(Op::Table(self.proto.tables.len() as u32 - 1), span);
             }
-            ExprKind::Column(_) | ExprKind::Agg(..) | ExprKind::Window(..) | ExprKind::Error => {
+            ExprKind::Column(_)
+            | ExprKind::With(..)
+            | ExprKind::Agg(..)
+            | ExprKind::Window(..)
+            | ExprKind::Error => {
                 unreachable!("{:?} does not survive type checking", expr.kind)
             }
         }

@@ -1,0 +1,21 @@
+// The columns that `pivot` makes are known before the program runs.
+type Sale = { date: date, region: string, product: string, qty: int, price: float? }
+let sales = read_csv<Sale>("sales.csv")
+let regions = ["north", "south"]
+let more = regions + ["east"]
+let none: list<string> = []
+
+print(sales |> pivot(region, regions, sum(qty)))
+print(sales |> pivot(region, more, sum(qty)))
+print(sales |> pivot(region, none, sum(qty)))
+print(sales |> pivot(region, [], sum(qty)))
+print(sales |> pivot(region, args(), sum(qty)))
+print(sales |> pivot(region, missing, sum(qty)))
+print(sales |> pivot(qty, regions, sum(qty)))
+print(sales |> pivot("region", regions, sum(qty)))
+print(sales |> pivot(region, regions, sum(qty), others = "north"))
+print(sales |> pivot(region, regions, sum(qty), others = rest))
+print(sales |> pivot(region, regions, others = null))
+fn wide(t: table<Sale>, values: list<string>) { t |> pivot(region, values, sum(qty)) }
+fn known(t: table<Sale>) { t |> pivot(region, regions, total = sum(qty), others = "other") }
+print(known(sales) |> select(north_total, other_total, others))

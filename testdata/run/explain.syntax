@@ -14,3 +14,9 @@
   (call where (and (!= region "east") (> units 10)))
   (call explain))
 (|> sales (call select product qty) (call take 5) (call explain))
+(|>
+  (call union sales (|> sales (call sort qty)))
+  (call skip 1)
+  (call take 2)
+  (call select region)
+  (call explain))

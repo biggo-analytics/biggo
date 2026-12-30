@@ -1,6 +1,7 @@
 # Working with tables
 
-The table is the main data type in biggo. This page covers every table operation.
+The table is the main data type in biggo. This page covers every table operation, and
+[Built-in functions](06-builtins.md) lists them with all of their arguments.
 All examples on this page use this `sales` table (the file [`data/sales.csv`](data/sales.csv)):
 
 ```biggo prelude
@@ -16,16 +17,16 @@ print(sales)
 +------------+--------+---------+-----+-------+
 | date       | region | product | qty | price |
 +------------+--------+---------+-----+-------+
-| 2026-01-05 | north  | widget  | 10  | 2.5   |
-| 2026-01-17 | north  | gadget  | 3   | 10.0  |
-| 2026-01-20 | south  | widget  | 0   | 2.5   |
-| 2026-02-02 | south  | gadget  | 5   | null  |
-| 2026-02-14 | north  | widget  | 7   | 2.5   |
-| 2026-02-20 | east   | gizmo   | 2   | 99.9  |
-| 2025-12-30 | east   | widget  | 4   | 2.5   |
-| 2026-03-01 | south  | widget  | 12  | 2.5   |
-| 2026-03-09 | east   | gadget  | 1   | 10.0  |
-| 2026-03-15 | north  | gizmo   | 1   | 100.0 |
+| 2026-01-05 | north  | widget  |  10 |   2.5 |
+| 2026-01-17 | north  | gadget  |   3 |  10.0 |
+| 2026-01-20 | south  | widget  |   0 |   2.5 |
+| 2026-02-02 | south  | gadget  |   5 |  null |
+| 2026-02-14 | north  | widget  |   7 |   2.5 |
+| 2026-02-20 | east   | gizmo   |   2 |  99.9 |
+| 2025-12-30 | east   | widget  |   4 |   2.5 |
+| 2026-03-01 | south  | widget  |  12 |   2.5 |
+| 2026-03-09 | east   | gadget  |   1 |  10.0 |
+| 2026-03-15 | north  | gizmo   |   1 | 100.0 |
 +------------+--------+---------+-----+-------+
 ```
 
@@ -38,7 +39,8 @@ runs when the program needs an actual result, that is, when you call:
 | Function | What it does |
 | --- | --- |
 | `print(t)` | Runs the plan and prints the first 50 rows |
-| `write_csv` `write_parquet` `write_json` `write_sql` | Runs the plan and writes the whole result |
+| `write_csv` `write_parquet` `write_json` `write_excel` `write_sql` | Runs the plan and writes the whole result |
+| `write_markdown` `write_html` `to_markdown` `to_html` | Run the plan and give the whole result as a table for a document or a page |
 | `count(t)` | Runs the plan and gives the number of rows (`int`) |
 | `collect(t)` | Runs the plan and keeps the result in memory, giving a new table |
 | `to_rows(t)` | Runs the plan and gives a `list` of records |
@@ -84,9 +86,12 @@ print(count(large), large |> agg(units = sum(qty)))
 +-------+
 | units |
 +-------+
-| 29    |
+|    29 |
 +-------+
 ```
+
+`collect` keeps every column that its table has, whether or not something later reads it: of a wide
+table, `select` the columns that you need before you collect it.
 
 ## Column expressions
 
@@ -120,10 +125,10 @@ sales
 +------------+--------------+-------+---------+-------+
 | date       | label        | size  | revenue | taxed |
 +------------+--------------+-------+---------+-------+
-| 2026-01-05 | NORTH-widget | large | 25.0    | 26.75 |
-| 2026-02-02 | SOUTH-gadget | small | 0.0     | 0.0   |
-| 2026-02-14 | NORTH-widget | large | 17.5    | 18.73 |
-| 2026-03-01 | SOUTH-widget | large | 30.0    | 32.1  |
+| 2026-01-05 | NORTH-widget | large |    25.0 | 26.75 |
+| 2026-02-02 | SOUTH-gadget | small |     0.0 |  0.0  |
+| 2026-02-14 | NORTH-widget | large |    17.5 | 18.73 |
+| 2026-03-01 | SOUTH-widget | large |    30.0 | 32.1  |
 +------------+--------------+-------+---------+-------+
 ```
 
@@ -157,16 +162,17 @@ print(revenue(3, 2.5), size(3))
 +--------+--------+---------+
 | order  | orders | revenue |
 +--------+--------+---------+
-| small  | 6      | 349.8   |
-| large  | 2      | 55.0    |
-| medium | 2      | 17.5    |
+| small  |      6 |   349.8 |
+| large  |      2 |    55.0 |
+| medium |      2 |    17.5 |
 +--------+--------+---------+
 7.5 small
 ```
 
 Such a call costs nothing at run time. The engine does not call the function once per row:
 before the query runs, the call is replaced by the body of the function, with the columns in
-place of its parameters, and the result is computed a whole column at a time. `biggo explain`
+place of its parameters, and the result is computed a whole column at a time. A variable of the
+function is worked out once for each row, in however many places the body reads it. `biggo explain`
 shows the query with the body written out. The same function still works on single values,
 as in the last line.
 
@@ -201,7 +207,10 @@ Other rules worth knowing:
 - null works the same way as it does outside tables: `price > 50` gives null for a row where `price` is null
 - A column whose name contains a space or matches a keyword is wrapped in backticks: `` `order date` ``
 - An expression that can fail at run time (such as `%` by zero) is computed only for the rows that
-  actually need it: `if n != 0 { 10 % n } else { 0 }` is always safe
+  actually need it: `if n != 0 { 10 % n } else { 0 }` is always safe, and so is
+  `where(n != 0) |> derive(rest = 10 % n)`, as no step sees a row that an earlier one has dropped.
+  What nobody sees may not be computed at all: a column that is never used, or the rows after the
+  first ten of a `take(10)`, do not stop a program
 
 ## Selecting rows
 
@@ -216,25 +225,30 @@ print(sales |> sort(desc(qty)) |> skip(1) |> take(2) |> select(product, qty))
 // distinct: removes duplicate rows, by the whole row or only by the given columns
 print(sales |> distinct(region))
 print(sales |> select(region, product) |> distinct() |> count())
+
+// tail: the last n rows; sample: some rows picked at random, the same ones every time
+print(sales |> tail(2) |> select(date, product), sales |> sample(4) |> count())
+// drop_nulls: without the rows that have no value in the given columns
+print(sales |> drop_nulls(price) |> count())
 ```
 
 ```text output
 +---------+-------+
 | product | price |
 +---------+-------+
-| gizmo   | 99.9  |
+| gizmo   |  99.9 |
 | gizmo   | 100.0 |
 +---------+-------+
 +------------+--------+---------+-----+-------+
 | date       | region | product | qty | price |
 +------------+--------+---------+-----+-------+
-| 2026-02-02 | south  | gadget  | 5   | null  |
+| 2026-02-02 | south  | gadget  |   5 |  null |
 +------------+--------+---------+-----+-------+
 +---------+-----+
 | product | qty |
 +---------+-----+
-| widget  | 10  |
-| widget  | 7   |
+| widget  |  10 |
+| widget  |   7 |
 +---------+-----+
 +--------+
 | region |
@@ -244,6 +258,14 @@ print(sales |> select(region, product) |> distinct() |> count())
 | east   |
 +--------+
 8
++------------+---------+
+| date       | product |
++------------+---------+
+| 2026-03-09 | gadget  |
+| 2026-03-15 | gizmo   |
++------------+---------+
+4
+9
 ```
 
 | Operation | Result |
@@ -251,10 +273,14 @@ print(sales |> select(region, product) |> distinct() |> count())
 | `where(cond)` | Rows where `cond` is `true`; `cond` is `bool` or `bool?` |
 | `take(n)` | The first `n` rows |
 | `skip(n)` | Every row except the first `n` |
+| `tail(n)` | The last `n` rows |
+| `sample(n)`, `sample(fraction = 0.1)` | `n` rows, or about a share of them, picked at random; `seed = 7` picks others |
 | `distinct()` | The unique rows, in order of first appearance |
 | `distinct(a, b)` | The unique values of columns `a`, `b` (the result has only the given columns) |
+| `drop_nulls()`, `drop_nulls(a, b)` | Without the rows that have a null in any column, or in columns `a`, `b`, which are no longer nullable after it |
 
-The `n` of `take`/`skip` can be a program expression (`take(limit * 2)`), but it must not be negative.
+The `n` of `take`, `skip`, `tail` and `sample` can be a program expression (`take(limit * 2)`), but it
+must not be negative.
 
 ## Selecting and creating columns
 
@@ -271,26 +297,26 @@ print(sales |> derive(qty = qty * 10, big = qty >= 5) |> take(2))
 +---------+-----+
 | product | qty |
 +---------+-----+
-| widget  | 10  |
-| gadget  | 3   |
+| widget  |  10 |
+| gadget  |   3 |
 +---------+-----+
 +---------+------+-------+
 | product | year | total |
 +---------+------+-------+
-| widget  | 2026 | 25.0  |
-| gadget  | 2026 | 30.0  |
+| widget  | 2026 |  25.0 |
+| gadget  | 2026 |  30.0 |
 +---------+------+-------+
 +-------+---------+----------+
 | area  | product | quantity |
 +-------+---------+----------+
-| north | widget  | 10       |
-| north | gadget  | 3        |
+| north | widget  |       10 |
+| north | gadget  |        3 |
 +-------+---------+----------+
 +------------+--------+---------+-----+-------+------+
 | date       | region | product | qty | price | big  |
 +------------+--------+---------+-----+-------+------+
-| 2026-01-05 | north  | widget  | 100 | 2.5   | true |
-| 2026-01-17 | north  | gadget  | 30  | 10.0  | true |
+| 2026-01-05 | north  | widget  | 100 |   2.5 | true |
+| 2026-01-17 | north  | gadget  |  30 |  10.0 | true |
 +------------+--------+---------+-----+-------+------+
 ```
 
@@ -300,6 +326,9 @@ print(sales |> derive(qty = qty * 10, big = qty >= 5) |> take(2))
 | `drop(a, b)` | Every column except the given ones |
 | `rename(new = old)` | Renames the column; its position stays the same |
 | `derive(c = expr)` | Every existing column, plus the new columns at the end; a name that matches an existing column replaces it |
+| `fill_nulls(c = value)` | Every column, with `value` in place of the nulls of `c`, which is no longer nullable |
+
+`columns(t)` gives the names of the columns as a list, without running the query.
 
 Within a single `derive`, a later column can use a column declared before it. In the example above,
 `big = qty >= 5` sees the `qty` that has already been multiplied by 10.
@@ -315,25 +344,26 @@ print(sales |> sort(desc(price), product) |> select(product, price) |> skip(7))
 +--------+---------+-----+
 | region | product | qty |
 +--------+---------+-----+
-| east   | widget  | 4   |
-| east   | gizmo   | 2   |
-| east   | gadget  | 1   |
-| north  | widget  | 10  |
-| north  | widget  | 7   |
+| east   | widget  |   4 |
+| east   | gizmo   |   2 |
+| east   | gadget  |   1 |
+| north  | widget  |  10 |
+| north  | widget  |   7 |
 +--------+---------+-----+
 +---------+-------+
 | product | price |
 +---------+-------+
-| widget  | 2.5   |
-| widget  | 2.5   |
-| gadget  | null  |
+| widget  |   2.5 |
+| widget  |   2.5 |
+| gadget  |  null |
 +---------+-------+
 ```
 
 - `sort(a, b)` sorts by `a` first, then looks at `b` when the values are equal. The default is ascending.
 - `desc(x)` reverses the order to descending, and `asc(x)` lets you state ascending explicitly
 - A key can be an expression: `sort(desc(qty * price))`
-- **null always comes last**, with both `asc` and `desc`
+- **null comes last**, with both `asc` and `desc`, unless `nulls = "first"` puts it first:
+  `sort(price, nulls = "first")`
 - Rows with equal keys keep their original order (stable sort)
 - `sort` followed by `take(n)` is combined into a top-n: the whole table does not have to be sorted
 
@@ -358,11 +388,11 @@ sales
 
 ```text output
 +--------+--------+--------+-------+--------------------+-------+----------+
-| region | orders | priced | units | avg_qty            | high  | products |
+| region | orders | priced | units |            avg_qty |  high | products |
 +--------+--------+--------+-------+--------------------+-------+----------+
-| east   | 3      | 3      | 7     | 2.3333333333333335 | 99.9  | 3        |
-| north  | 4      | 4      | 21    | 5.25               | 100.0 | 3        |
-| south  | 3      | 2      | 17    | 5.666666666666667  | 2.5   | 2        |
+| east   |      3 |      3 |     7 | 2.3333333333333335 |  99.9 |        3 |
+| north  |      4 |      4 |    21 | 5.25               | 100.0 |        3 |
+| south  |      3 |      2 |    17 | 5.666666666666667  |   2.5 |        2 |
 +--------+--------+--------+-------+--------------------+-------+----------+
 ```
 
@@ -376,15 +406,28 @@ The available aggregates:
 | `sum(x)` | Sum | Numbers, `duration` |
 | `mean(x)` | Mean (`float`) | Numbers |
 | `median(x)` | Median (`float`) | Numbers |
-| `stddev(x)` | Sample standard deviation (divides by n−1) | Numbers |
+| `quantile(x, 0.9)` | The value 90% of the way from the smallest to the largest (`float`) | Numbers |
+| `stddev(x)` `variance(x)` | Standard deviation and variance of a sample (divide by n−1) | Numbers |
+| `stddev_pop(x)` `variance_pop(x)` | The same of a whole population (divide by n) | Numbers |
+| `product(x)` | All the values multiplied (`float`) | Numbers |
+| `weighted_mean(x, weight)` | Mean in which each value counts as much as its weight (`float`) | Numbers |
 | `min(x)` `max(x)` | Smallest/largest value | Any type except `bool` |
+| `arg_min(x, by)` `arg_max(x, by)` | Value of `x` in the row where `by` is smallest/largest | Any type, by any type except `bool` |
 | `first(x)` `last(x)` | Value of the first/last row of the group | Any type |
+| `count_if(cond)` | Number of rows where the condition is true | `bool` |
+| `any(cond)` `all(cond)` | Whether the condition is true in some row, or in every row | `bool` |
+| `count_null(x)` | Number of nulls | Any type |
+| `string_agg(x, ", ")` | The values joined, in the order of the rows, with the separator between them | `string` |
 | `corr(y, x)` `cov(y, x)` | Correlation, covariance | Numbers |
 | `slope(y, x)` `intercept(y, x)` | Linear regression line | Numbers |
 
-Every aggregate skips null (except `count()`, which counts rows). When there are no values to
-aggregate at all, `count` gives `0` and the others give null, except for `sum` of a non-nullable
-column on an empty table, which gives `0`.
+Every aggregate skips null (except `count()`, which counts rows, and `count_null(x)`). When there are
+no values to aggregate at all, `count` gives `0` and the others give null, except for `sum` of a
+non-nullable column on an empty table, which gives `0`.
+
+`count_by(a)` is short for the most frequent question, how many rows there are of each value:
+`sales |> count_by(product)` has the products with their numbers of rows in a column `count`, the most
+frequent first.
 
 The argument of an aggregate can be an expression, and the result of an aggregate can be used in further computation:
 
@@ -403,13 +446,13 @@ sales
 +-------+-------+-----------+---------+
 | month | large | per_order | revenue |
 +-------+-------+-----------+---------+
-| 1     | false | 1.5       | 30.0    |
-| 1     | true  | 10.0      | 25.0    |
-| 2     | false | 2.0       | 199.8   |
-| 2     | true  | 6.0       | 17.5    |
-| 3     | false | 1.0       | 110.0   |
-| 3     | true  | 12.0      | 30.0    |
-| 12    | false | 4.0       | 10.0    |
+|     1 | false |       1.5 |    30.0 |
+|     1 | true  |      10.0 |    25.0 |
+|     2 | false |       2.0 |   199.8 |
+|     2 | true  |       6.0 |    17.5 |
+|     3 | false |       1.0 |   110.0 |
+|     3 | true  |      12.0 |    30.0 |
+|    12 | false |       4.0 |    10.0 |
 +-------+-------+-----------+---------+
 ```
 
@@ -422,14 +465,14 @@ print(sales |> where(qty > 1000) |> agg(rows = count(), total = sum(qty), best =
 
 ```text output
 +------+-------+-------+
-| rows | total | best  |
+| rows | total |  best |
 +------+-------+-------+
-| 10   | 45    | 100.0 |
+|   10 |    45 | 100.0 |
 +------+-------+-------+
 +------+-------+------+
 | rows | total | best |
 +------+-------+------+
-| 0    | 0     | null |
+|    0 |     0 | null |
 +------+-------+------+
 ```
 
@@ -468,39 +511,39 @@ print(customers |> join(orders, on = customer_id, how = "anti"))
 +----------+-------------+--------+
 | order_id | customer_id | amount |
 +----------+-------------+--------+
-| 1        | 10          | 25.0   |
-| 2        | 11          | 10.5   |
-| 3        | 10          | 4.0    |
-| 4        | 13          | 99.0   |
-| 5        | null        | 1.0    |
+|        1 |          10 |   25.0 |
+|        2 |          11 |   10.5 |
+|        3 |          10 |    4.0 |
+|        4 |          13 |   99.0 |
+|        5 |        null |    1.0 |
 +----------+-------------+--------+
 +-------------+------+------------+
 | customer_id | name | city       |
 +-------------+------+------------+
-| 10          | Ann  | Bangkok    |
-| 11          | Bob  | Chiang Mai |
-| 12          | Cho  | Phuket     |
+|          10 | Ann  | Bangkok    |
+|          11 | Bob  | Chiang Mai |
+|          12 | Cho  | Phuket     |
 +-------------+------+------------+
 +----------+-------------+--------+------+------------+
 | order_id | customer_id | amount | name | city       |
 +----------+-------------+--------+------+------------+
-| 1        | 10          | 25.0   | Ann  | Bangkok    |
-| 2        | 11          | 10.5   | Bob  | Chiang Mai |
-| 3        | 10          | 4.0    | Ann  | Bangkok    |
+|        1 |          10 |   25.0 | Ann  | Bangkok    |
+|        2 |          11 |   10.5 | Bob  | Chiang Mai |
+|        3 |          10 |    4.0 | Ann  | Bangkok    |
 +----------+-------------+--------+------+------------+
 +----------+-------------+--------+------+------------+
 | order_id | customer_id | amount | name | city       |
 +----------+-------------+--------+------+------------+
-| 1        | 10          | 25.0   | Ann  | Bangkok    |
-| 2        | 11          | 10.5   | Bob  | Chiang Mai |
-| 3        | 10          | 4.0    | Ann  | Bangkok    |
-| 4        | 13          | 99.0   | null | null       |
-| 5        | null        | 1.0    | null | null       |
+|        1 |          10 |   25.0 | Ann  | Bangkok    |
+|        2 |          11 |   10.5 | Bob  | Chiang Mai |
+|        3 |          10 |    4.0 | Ann  | Bangkok    |
+|        4 |          13 |   99.0 | null | null       |
+|        5 |        null |    1.0 | null | null       |
 +----------+-------------+--------+------+------------+
 +-------------+------+--------+
 | customer_id | name | city   |
 +-------------+------+--------+
-| 12          | Cho  | Phuket |
+|          12 | Cho  | Phuket |
 +-------------+------+--------+
 ```
 
@@ -512,6 +555,7 @@ print(customers |> join(orders, on = customer_id, how = "anti"))
 | `"full"` | Every row of both tables |
 | `"semi"` | Rows of the left table that have a match (only the left table's columns, no repeated rows) |
 | `"anti"` | Rows of the left table that have no match |
+| `"cross"` | Every row of the left table with every row of the right one; it takes no key, and is for small tables |
 
 Specifying the key:
 
@@ -544,16 +588,16 @@ people
 +----------+----+------+--------+
 | order_id | id | name | amount |
 +----------+----+------+--------+
-| 1        | 10 | Ann  | 25.0   |
-| 2        | 11 | Bob  | 10.5   |
-| 3        | 10 | Ann  | 4.0    |
+|        1 | 10 | Ann  |   25.0 |
+|        2 | 11 | Bob  |   10.5 |
+|        3 | 10 | Ann  |    4.0 |
 +----------+----+------+--------+
 +------------+--------+-------+
 | city       | orders | total |
 +------------+--------+-------+
-| Bangkok    | 2      | 29.0  |
-| Chiang Mai | 1      | 10.5  |
-| Phuket     | 0      | null  |
+| Bangkok    |      2 |  29.0 |
+| Chiang Mai |      1 |  10.5 |
+| Phuket     |      0 |  null |
 +------------+--------+-------+
 ```
 
@@ -563,8 +607,9 @@ Rules of `join`:
 - The keys on both sides must have the same type (for `int` and `float`, convert one side first)
 - A non-key column with the same name in both tables is a compile error: `rename` or `drop` it on one side first
 - The type of the result reflects `how`: in a left join, every right-side column becomes `T?`
-- The engine builds a hash table from the right table and then scans the left table: when you can,
-  **put the smaller table on the right**
+- The right table is held in memory, and the left one is read past it, so a table that is much larger
+  than the other is best on the left. When the left one has few rows, the engine reads the right one
+  past it instead, whatever its size
 
 ## window
 
@@ -593,24 +638,29 @@ log
 +------------+------+--------+---+------+---------+------+------------+-------+
 | day        | site | visits | n | prev | running | avg2 | site_total | share |
 +------------+------+--------+---+------+---------+------+------------+-------+
-| 2026-01-01 | a    | 10     | 1 | null | 10      | 10.0 | 45         | 0.22  |
-| 2026-01-02 | a    | 15     | 2 | 10   | 25      | 12.5 | 45         | 0.33  |
-| 2026-01-03 | a    | null   | 3 | 15   | 25      | 15.0 | 45         | null  |
-| 2026-01-04 | a    | 20     | 4 | null | 45      | 20.0 | 45         | 0.44  |
-| 2026-01-01 | b    | 7      | 1 | null | 7       | 7.0  | 17         | 0.41  |
-| 2026-01-02 | b    | 7      | 2 | 7    | 14      | 7.0  | 17         | 0.41  |
-| 2026-01-03 | b    | 3      | 3 | 7    | 17      | 5.0  | 17         | 0.18  |
+| 2026-01-01 | a    |     10 | 1 | null |      10 | 10.0 |         45 |  0.22 |
+| 2026-01-02 | a    |     15 | 2 |   10 |      25 | 12.5 |         45 |  0.33 |
+| 2026-01-03 | a    |   null | 3 |   15 |      25 | 15.0 |         45 |  null |
+| 2026-01-04 | a    |     20 | 4 | null |      45 | 20.0 |         45 |  0.44 |
+| 2026-01-01 | b    |      7 | 1 | null |       7 |  7.0 |         17 |  0.41 |
+| 2026-01-02 | b    |      7 | 2 |    7 |      14 |  7.0 |         17 |  0.41 |
+| 2026-01-03 | b    |      3 | 3 |    7 |      17 |  5.0 |         17 |  0.18 |
 +------------+------+--------+---+------+---------+------+------------+-------+
 ```
 
 | Function | Value for each row |
 | --- | --- |
 | `row_number()` | Position of the row in its partition, starting from 1 |
-| `rank()` | Rank by `order`; equal rows get the same rank, then the next number is skipped |
+| `rank()` `dense_rank()` | Rank by `order`; equal rows get the same rank, and after them `rank` skips numbers where `dense_rank` does not |
+| `percent_rank()` `ntile(n)` | The rank as a share from 0 to 1; which of `n` parts of nearly equal size the row is in |
 | `lag(x)`, `lag(x, n)` | Value of `x` in the row `n` rows before (default 1); null if there is none |
 | `lead(x)`, `lead(x, n)` | Value of `x` in the row `n` rows after |
+| `diff(x)` `pct_change(x)` | The change from the row before, and the change as a share: 0.25 is 25% up |
+| `fill_forward(x)` `fill_backward(x)` | `x`, or where it is null the last value before it, or the next one after it |
 | `cumsum(x)` | Running total from the start of the partition up to this row |
+| `cum_count(x)` `cum_mean(x)` `cum_min(x)` `cum_max(x)` | Number, mean, smallest and largest of the values so far |
 | `moving_avg(x, n)` | Mean of this row and the `n − 1` rows before it |
+| `moving_sum(x, n)` `moving_min(x, n)` `moving_max(x, n)` | Sum, smallest and largest of the same rows |
 | `sum` `mean` `min` `max` `count` etc. | The aggregate of the whole partition, repeated on every row |
 
 - `by` and `order` take a single column or a list: `by = [site, region]`, `order = [desc(visits), day]`
@@ -635,18 +685,60 @@ sales
 +--------+-------+---------+-----+
 | region | place | product | qty |
 +--------+-------+---------+-----+
-| east   | 1     | widget  | 4   |
-| east   | 2     | gizmo   | 2   |
-| north  | 1     | widget  | 10  |
-| north  | 2     | widget  | 7   |
-| south  | 1     | widget  | 12  |
-| south  | 2     | gadget  | 5   |
+| east   |     1 | widget  |   4 |
+| east   |     2 | gizmo   |   2 |
+| north  |     1 | widget  |  10 |
+| north  |     2 | widget  |   7 |
+| south  |     1 | widget  |  12 |
+| south  |     2 | gadget  |   5 |
 +--------+-------+---------+-----+
 ```
 
-## union
+The price that was in force on a day, where a price holds until the next one: put the prices and the
+sales in one table, in the order of the days, and carry the last price forward.
 
-`union(a, b, ...)` appends the rows of tables that have the same columns (names, types, order). It does not remove duplicate rows.
+```biggo
+let prices = from_rows([
+  { day: @2026-01-01, product: "widget", list_price: 2.5 },
+  { day: @2026-02-10, product: "widget", list_price: 2.8 },
+  { day: @2026-01-15, product: "gadget", list_price: 10.0 },
+])
+let no_qty: int? = null
+let no_price: float? = null
+
+union(
+  prices |> select(day, product, sold = no_qty, list_price, is_sale = false),
+  sales |> select(day = date, product, sold = qty, list_price = no_price, is_sale = true),
+)
+  |> window(by = product, order = [day, is_sale], in_force = fill_forward(list_price))
+  |> where(is_sale and product != "gizmo")
+  |> select(day, product, sold, in_force)
+  |> sort(product, day)
+  |> print()
+```
+
+```text output
++------------+---------+------+----------+
+| day        | product | sold | in_force |
++------------+---------+------+----------+
+| 2026-01-17 | gadget  |    3 |     10.0 |
+| 2026-02-02 | gadget  |    5 |     10.0 |
+| 2026-03-09 | gadget  |    1 |     10.0 |
+| 2025-12-30 | widget  |    4 |     null |
+| 2026-01-05 | widget  |   10 |      2.5 |
+| 2026-01-20 | widget  |    0 |      2.5 |
+| 2026-02-14 | widget  |    7 |      2.8 |
+| 2026-03-01 | widget  |   12 |      2.8 |
++------------+---------+------+----------+
+```
+
+A sale from before the first price has none. `is_sale` comes second in `order`, so that a price holds
+from the day on that it is dated.
+
+## union, intersect and except
+
+`union(a, b, ...)` appends the rows of tables that have the same columns: the same names, whatever
+their order, with the same types. It does not remove duplicate rows.
 
 ```biggo
 let north = sales |> where(region == "north") |> select(product, qty)
@@ -659,13 +751,13 @@ print(union(north, east) |> distinct(product))
 +---------+-----+
 | product | qty |
 +---------+-----+
-| widget  | 10  |
-| gadget  | 3   |
-| widget  | 7   |
-| gizmo   | 1   |
-| gizmo   | 2   |
-| widget  | 4   |
-| gadget  | 1   |
+| widget  |  10 |
+| gadget  |   3 |
+| widget  |   7 |
+| gizmo   |   1 |
+| gizmo   |   2 |
+| widget  |   4 |
+| gadget  |   1 |
 +---------+-----+
 +---------+
 | product |
@@ -674,6 +766,19 @@ print(union(north, east) |> distinct(product))
 | gadget  |
 | gizmo   |
 +---------+
+```
+
+`intersect(a, b)` gives the distinct rows of `a` that are also rows of `b`, and `except(a, b)` those
+that are not. They compare whole rows, and take two nulls for equal:
+
+```biggo
+let north = sales |> where(region == "north") |> select(product)
+let east = sales |> where(region == "east") |> select(product)
+print(intersect(north, east) |> count(), except(sales |> select(product), east) |> count())
+```
+
+```text output
+3 0
 ```
 
 ## Reshaping: pivot, unpivot, explode
@@ -694,7 +799,7 @@ print(wide)
 // several aggregates must be named; the column name is value_name
 sales
   |> group(month = month(date))
-  |> pivot(product, ["widget", "gadget"], orders = count(), best = max(price))
+  |> pivot(product, ["widget", "gadget"], orders = count(), best = max(price), others = null)
   |> sort(month)
   |> print()
 ```
@@ -703,24 +808,59 @@ sales
 +---------+-------+-------+------+
 | product | north | south | east |
 +---------+-------+-------+------+
-| gadget  | 3     | 5     | 1    |
-| gizmo   | 1     | null  | 2    |
-| widget  | 17    | 12    | 4    |
+| gadget  |     3 |     5 |    1 |
+| gizmo   |     1 |  null |    2 |
+| widget  |    17 |    12 |    4 |
 +---------+-------+-------+------+
 +-------+---------------+---------------+-------------+-------------+
 | month | widget_orders | gadget_orders | widget_best | gadget_best |
 +-------+---------------+---------------+-------------+-------------+
-| 1     | 2             | 1             | 2.5         | 10.0        |
-| 2     | 1             | 1             | 2.5         | null        |
-| 3     | 1             | 1             | 2.5         | 10.0        |
-| 12    | 1             | 0             | 2.5         | null        |
+|     1 |             2 |             1 |         2.5 |        10.0 |
+|     2 |             1 |             1 |         2.5 |        null |
+|     3 |             1 |             1 |         2.5 |        10.0 |
+|    12 |             1 |             0 |         2.5 |        null |
 +-------+---------------+---------------+-------------+-------------+
 ```
 
 You have to list the values that become columns yourself, because the type of the table (its list of
-columns) must be known at compile time. A value that is not in the list is skipped. A value that is
-in the list but has no data gives null (or `0` for `count`). You can find the list of values with
-`distinct(region)`. `first` and `last` cannot be used in `pivot`.
+columns) must be known at compile time. The list is written in the call, or in a `let` at the top of
+the file. You can find the values with `distinct(region)`. A value that is in the list but has no
+data gives null (or `0` for `count`). `first` and `last` cannot be used in `pivot`.
+
+A value that is **not** in the list stops the program with a message that names it, because its rows
+would be missing from every total. The argument `others` says what to do with such rows instead:
+
+- `others = "other"` puts all of them in one more column, called `other`. A null counts as a value
+  that is not in the list
+- `others = null` leaves them out
+
+```biggo
+let main = ["widget", "gadget"]
+print(sales |> group(region) |> pivot(product, main, sum(qty), others = "other") |> sort(region))
+```
+
+```text output
++--------+--------+--------+-------+
+| region | widget | gadget | other |
++--------+--------+--------+-------+
+| east   |      4 |      1 |     2 |
+| north  |     17 |      3 |     1 |
+| south  |     12 |      5 |  null |
++--------+--------+--------+-------+
+```
+
+```biggo error
+print(sales |> pivot(region, ["north", "south"], sum(qty)))
+```
+
+```text output
+error: `pivot` has no column for the value "east" of `region`; add to its list what is missing, or give all other rows one column with `others = "other"`, or leave them out with `others = null`
+ --> example.bgo:1:22
+  |
+1 | print(sales |> pivot(region, ["north", "south"], sum(qty)))
+  |                      ^^^^^^
+  = in the row with region = "east"
+```
 
 ### unpivot: columns → rows
 
@@ -728,20 +868,20 @@ in the list but has no data gives null (or `0` for `count`). You can find the li
 You get two new columns: the name of the original column, and its value.
 
 ```biggo
-let wide = sales |> group(product) |> pivot(region, ["north", "south"], sum(qty))
+let wide = sales |> group(product) |> pivot(region, ["north", "south"], sum(qty), others = null)
 print(wide |> unpivot(north, south, names = "region", values = "qty") |> sort(product, region))
 ```
 
 ```text output
 +---------+--------+------+
-| product | region | qty  |
+| product | region |  qty |
 +---------+--------+------+
-| gadget  | north  | 3    |
-| gadget  | south  | 5    |
-| gizmo   | north  | 1    |
+| gadget  | north  |    3 |
+| gadget  | south  |    5 |
+| gizmo   | north  |    1 |
 | gizmo   | south  | null |
-| widget  | north  | 17   |
-| widget  | south  | 12   |
+| widget  | north  |   17 |
+| widget  | south  |   12 |
 +---------+--------+------+
 ```
 
@@ -778,10 +918,10 @@ print(from_rows([{ path: "usr/local/bin" }]) |> explode(path, "/"))
 +-------+----------+
 | langs | speakers |
 +-------+----------+
-| en    | 1        |
-| ja    | 1        |
-| th    | 2        |
-| null  | 1        |
+| en    |        1 |
+| ja    |        1 |
+| th    |        2 |
+| null  |        1 |
 +-------+----------+
 +-------+
 | path  |
@@ -816,7 +956,7 @@ print((line.slope ?? 0.0) * 6 + (line.intercept ?? 0.0))      // predict y at x 
 
 ```text output
 +--------------------+--------------------+---------------------+
-| r                  | slope              | intercept           |
+|                  r |              slope |           intercept |
 +--------------------+--------------------+---------------------+
 | 0.9986517555689657 | 1.9899999999999998 | 0.05000000000000071 |
 +--------------------+--------------------+---------------------+
@@ -838,22 +978,22 @@ print(histogram(sales, qty, bins = 4))
 ```
 
 ```text output
-+---------+--------+-------+-------+--------------------+-------------------+------+--------+-------+
-| column  | type   | count | nulls | mean               | stddev            | min  | median | max   |
-+---------+--------+-------+-------+--------------------+-------------------+------+--------+-------+
-| date    | date   | 10    | 0     | null               | null              | null | null   | null  |
-| region  | string | 10    | 0     | null               | null              | null | null   | null  |
-| product | string | 10    | 0     | null               | null              | null | null   | null  |
-| qty     | int    | 10    | 0     | 4.5                | 4.034572812303401 | 0.0  | 3.5    | 12.0  |
-| price   | float? | 9     | 1     | 25.822222222222223 | 42.14584136595739 | 2.5  | 2.5    | 100.0 |
-+---------+--------+-------+-------+--------------------+-------------------+------+--------+-------+
++---------+--------+-------+-------+--------------------+--------------------+------+--------+-------+
+| column  | type   | count | nulls |               mean |             stddev |  min | median |   max |
++---------+--------+-------+-------+--------------------+--------------------+------+--------+-------+
+| date    | date   |    10 |     0 |               null |               null | null |   null |  null |
+| region  | string |    10 |     0 |               null |               null | null |   null |  null |
+| product | string |    10 |     0 |               null |               null | null |   null |  null |
+| qty     | int    |    10 |     0 |  4.5               |  4.034572812303401 |  0.0 |    3.5 |  12.0 |
+| price   | float? |     9 |     1 | 25.822222222222223 | 42.14584136595739  |  2.5 |    2.5 | 100.0 |
++---------+--------+-------+-------+--------------------+--------------------+------+--------+-------+
 +-----------+---------+-------+
 | bin_start | bin_end | count |
 +-----------+---------+-------+
-| 0.0       | 3.0     | 4     |
-| 3.0       | 6.0     | 3     |
-| 6.0       | 9.0     | 1     |
-| 9.0       | 12.0    | 2     |
+|       0.0 |     3.0 |     4 |
+|       3.0 |     6.0 |     3 |
+|       6.0 |     9.0 |     1 |
+|       9.0 |    12.0 |     2 |
 +-----------+---------+-------+
 ```
 
@@ -861,7 +1001,8 @@ print(histogram(sales, qty, bins = 4))
   and for numeric columns the mean, standard deviation, minimum, median, and maximum
 - `histogram(t, column)` divides the range between the minimum and the maximum into 10 bins of equal
   width (`bins = n` changes the number), then counts the values in each bin. The maximum falls in
-  the last bin. null is not counted.
+  the last bin. null is not counted. "Not a number" and infinity have no place in any bin: they stop
+  the program, and `where(is_finite(x))` leaves them out before.
 - Both return an ordinary table, which you can pass on to `where` or `sort`, or write to a file
 
 ## Tables and lists of records
@@ -896,11 +1037,10 @@ widget sold 10
 +---------+--------+
 | city    | people |
 +---------+--------+
-| Bangkok | 10.5   |
+| Bangkok |   10.5 |
 +---------+--------+
 +----+------+
 | id | note |
-+----+------+
 +----+------+
 ```
 
@@ -919,10 +1059,10 @@ print(sales |> where(qty > average) |> select(product, qty))
 +---------+-----+
 | product | qty |
 +---------+-----+
-| widget  | 10  |
-| gadget  | 5   |
-| widget  | 7   |
-| widget  | 12  |
+| widget  |  10 |
+| gadget  |   5 |
+| widget  |   7 |
+| widget  |  12 |
 +---------+-----+
 ```
 
@@ -952,9 +1092,9 @@ sales
 +---------+---------+
 | product | revenue |
 +---------+---------+
-| gizmo   | 199.8   |
-| widget  | 82.5    |
-| gadget  | 30.0    |
+| gizmo   |   199.8 |
+| widget  |    82.5 |
+| gadget  |    30.0 |
 +---------+---------+
 ```
 

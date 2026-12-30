@@ -1,0 +1,317 @@
+error: "qty" is a string, the same for every row; for the column write `qty`, without quotes
+ --> check/names.bgo:6:21
+  |
+6 | print(sales |> sort("qty"))
+  |                     ^^^^^
+
+error: "unit price" is a string, the same for every row; for the column write `unit price`, in backticks instead of quotes
+ --> check/names.bgo:7:26
+  |
+7 | print(sales |> sort(desc("unit price")))
+  |                          ^^^^^^^^^^^^
+
+error: this is a string, the same for every row; a column is written by its name, as in `date`, which cannot come from a variable
+ --> check/names.bgo:8:21
+  |
+8 | print(sales |> sort(key))
+  |                     ^^^
+
+error: 2 is a number, the same for every row; a column is written by its name, as in `region`
+ --> check/names.bgo:9:21
+  |
+9 | print(sales |> sort(2))
+  |                     ^
+
+error: this is the same for every row; what is wanted is a column, as in `date`
+  --> check/names.bgo:10:27
+   |
+10 | print(sales |> sort(-qty, 1 + 1))
+   |                           ^^^^^
+
+error: `sort` has no argument `by`; its keys come without a name, as in `sort(region, qty)`
+  --> check/names.bgo:11:21
+   |
+11 | print(sales |> sort(by = qty))
+   |                     ^^
+
+error: `sort` has no argument `ascending`; `desc(...)` around a key puts the largest first, as in `sort(desc(qty))`
+  --> check/names.bgo:12:26
+   |
+12 | print(sales |> sort(qty, ascending = false))
+   |                          ^^^^^^^^^
+
+error: "region" is a string, the same for every row; for the column write `region`, without quotes
+  --> check/names.bgo:13:28
+   |
+13 | print(sales |> window(by = "region", n = row_number()))
+   |                            ^^^^^^^^
+
+error: "date" is a string, the same for every row; for the column write `date`, without quotes
+  --> check/names.bgo:14:44
+   |
+14 | print(sales |> window(by = region, order = "date", n = row_number()))
+   |                                            ^^^^^^
+
+error: `window` has no argument `partition_by`; `by` splits the rows up
+  --> check/names.bgo:15:23
+   |
+15 | print(sales |> window(partition_by = region, order_by = date, n = row_number()))
+   |                       ^^^^^^^^^^^^
+
+error: `twice` has no window function, such as `row_number()` or `cumsum(x)`; compute it with `derive`
+  --> check/names.bgo:16:36
+   |
+16 | print(sales |> window(by = region, twice = qty * 2))
+   |                                    ^^^^^
+
+error: `row_number` cannot be used inside another aggregate or window function; give it a column of its own first, with a `window` before this step
+  --> check/names.bgo:17:47
+   |
+17 | print(sales |> window(by = region, n = cumsum(row_number())))
+   |                                               ^^^^^^^^^^^^
+
+error: "region" is a string, the same for every row; for the column write `region`, without quotes
+  --> check/names.bgo:18:45
+   |
+18 | print(sales |> agg(regions = count_distinct("region")))
+   |                                             ^^^^^^^^
+
+error: `sum` works on a column, and this string is the same for every row
+  --> check/names.bgo:19:32
+   |
+19 | print(sales |> agg(total = sum("a" + "b")))
+   |                                ^^^^^^^^^
+
+error: `agg` has no argument `totals`; each one is a column of the result, and this one would be the same in every row
+  --> check/names.bgo:21:55
+   |
+21 | print(sales |> group(region) |> agg(total = sum(qty), totals = true))
+   |                                                       ^^^^^^
+
+error: `sum` cannot be used inside another aggregate or window function; give it a column of its own first, with a `window` before this step
+  --> check/names.bgo:22:31
+   |
+22 | print(sales |> agg(best = max(sum(qty))))
+   |                               ^^^^^^^^
+
+error: `sum` works on many rows: it is used in `agg`, or in `window` for a value on each row
+  --> check/names.bgo:23:31
+   |
+23 | print(sales |> derive(total = sum(qty)))
+   |                               ^^^^^^^^
+
+error: `row_number` works on many rows, and is used in `window`
+  --> check/names.bgo:24:31
+   |
+24 | print(sales |> derive(place = row_number()))
+   |                               ^^^^^^^^^^^^
+
+error: "price" is a string, the same for every row; for the column write `price`, without quotes
+  --> check/names.bgo:25:30
+   |
+25 | print(sales |> where(is_null("price")))
+   |                              ^^^^^^^
+
+error: "region" is a string, the same for every row; for the column write `region`, without quotes
+  --> check/names.bgo:26:22
+   |
+26 | print(sales |> where("region" == "north"))
+   |                      ^^^^^^^^^^^^^^^^^^^
+
+error: "qty" is a string, the same for every row; for the column write `qty`, without quotes
+  --> check/names.bgo:27:29
+   |
+27 | print(sales |> where(key == "qty"))
+   |                             ^^^^^
+
+error: `where` takes a condition, and `==` compares, as in `where(region == ...)`
+  --> check/names.bgo:28:22
+   |
+28 | print(sales |> where(region = "north"))
+   |                      ^^^^^^
+
+error: `where` takes one condition; `and` joins several, as in `where(a > 1 and b > 2)`
+  --> check/names.bgo:29:7
+   |
+29 | print(sales |> where(qty > 1, region == "north"))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: cannot apply `>` to date and string; a date is written without quotes, as in `@2026-01-31`
+  --> check/names.bgo:30:22
+   |
+30 | print(sales |> where(date > "2026-01-31"))
+   |                      ^^^^^^^^^^^^^^^^^^^
+
+error: cannot apply `==` to int and string; a number is written without quotes: `5`
+  --> check/names.bgo:31:22
+   |
+31 | print(sales |> where(qty == "5"))
+   |                      ^^^^^^^^^^
+
+error: cannot apply `*` to int and string; "price" is a string, the same for every row; for the column write `price`, without quotes
+  --> check/names.bgo:32:22
+   |
+32 | print(sales |> where(qty * "price" > 5))
+   |                      ^^^^^^^^^^^^^
+
+error: "region" is a string, the same for every row; for the column write `region`, without quotes
+  --> check/names.bgo:33:36
+   |
+33 | print(sales |> derive(name = upper("region"), kind = "region"))
+   |                                    ^^^^^^^^
+
+error: "region" is a string, the same for every row; for the column write `region`, without quotes
+  --> check/names.bgo:34:22
+   |
+34 | print(sales |> group("region") |> agg(n = count()))
+   |                      ^^^^^^^^
+
+error: "region" is a string, the same for every row; for the column write `region`, without quotes
+  --> check/names.bgo:35:26
+   |
+35 | print(sales |> group(r = "region") |> agg(n = count()))
+   |                          ^^^^^^^^
+
+error: "region" is a string, the same for every row; for the column write `region`, without quotes
+  --> check/names.bgo:36:23
+   |
+36 | print(sales |> select("region", qty))
+   |                       ^^^^^^^^
+
+error: `drop` takes column names without quotes, and the table has no column `regoin`; did you mean `region`?
+  --> check/names.bgo:37:21
+   |
+37 | print(sales |> drop("regoin"))
+   |                     ^^^^^^^^
+
+error: `distinct` takes column names without quotes, and the table has no column `regions`; did you mean `region`?
+  --> check/names.bgo:38:25
+   |
+38 | print(sales |> distinct("regions"))
+   |                         ^^^^^^^^^
+
+error: there is no column or variable `regoin`; did you mean `region`?
+  --> check/names.bgo:39:22
+   |
+39 | print(sales |> where(regoin == "north"))
+   |                      ^^^^^^
+
+error: there is no column or variable `quarter`; the table has date, region, product, qty, price, unit price; the function of that name is called, as in `quarter(...)`
+  --> check/names.bgo:40:52
+   |
+40 | print(sales |> where(product == "widget") |> where(quarter == 1))
+   |                                                    ^^^^^^^
+
+error: there is no column or variable `month`; the table has date, region, product, qty, price, unit price; the function of that name is called, as in `month(...)`
+  --> check/names.bgo:41:22
+   |
+41 | print(sales |> where(month == 1))
+   |                      ^^^^^
+
+error: undefined function `group_by`; `group(x)` groups the rows
+  --> check/names.bgo:42:16
+   |
+42 | print(sales |> group_by(region))
+   |                ^^^^^^^^
+
+error: undefined function `cout`; did you mean `count`?
+  --> check/names.bgo:43:16
+   |
+43 | print(sales |> cout())
+   |                ^^^^
+
+error: undefined function `rond`; did you mean `round`?
+  --> check/names.bgo:44:27
+   |
+44 | print(sales |> derive(x = rond(price, 2)))
+   |                           ^^^^
+
+error: undefined function `coalesce`; `a ?? b` is `b` where `a` is null
+  --> check/names.bgo:45:27
+   |
+45 | print(sales |> derive(x = coalesce(price, 0.0)))
+   |                           ^^^^^^^^
+
+error: undefined name `salse`; did you mean `sales`?
+  --> check/names.bgo:46:7
+   |
+46 | print(salse |> count())
+   |       ^^^^^
+
+error: a table has no fields; a column is named inside an operation on the table, as in `table |> select(region)`
+  --> check/names.bgo:47:13
+   |
+47 | print(sales.region)
+   |             ^^^^^^
+
+error: a table has no field `count`; a function is called as in `count(x)` or `x |> count()`
+  --> check/names.bgo:48:13
+   |
+48 | print(sales.count())
+   |             ^^^^^
+
+error: undefined name `None`; the missing value is `null`
+  --> check/names.bgo:49:7
+   |
+49 | print(None)
+   |       ^^^^
+
+error: this record has no field `nmae`; did you mean `name`?
+  --> check/names.bgo:50:31
+   |
+50 | print({ name: "Ann", age: 5 }.nmae, "text".upper())
+   |                               ^^^^
+
+error: a value of type string has no field `upper`; a function is called as in `upper(x)` or `x |> upper()`
+  --> check/names.bgo:50:44
+   |
+50 | print({ name: "Ann", age: 5 }.nmae, "text".upper())
+   |                                            ^^^^^
+
+error: `read_csv` has no argument `delimeter`; did you mean `delimiter`?
+  --> check/names.bgo:51:35
+   |
+51 | print(read_csv<Sale>("sales.csv", delimeter = ";"))
+   |                                   ^^^^^^^^^
+
+error: undefined name `nonesuch`
+  --> check/names.bgo:52:7
+   |
+52 | print(nonesuch, nonesuch(5))
+   |       ^^^^^^^^
+
+error: undefined function `nonesuch`
+  --> check/names.bgo:52:17
+   |
+52 | print(nonesuch, nonesuch(5))
+   |                 ^^^^^^^^
+
+error: `qty` is both a column of this table and a variable; rename the variable
+  --> check/names.bgo:58:30
+   |
+58 | print(sales |> where(price > qty))
+   |                              ^^^
+
+error: there is no column or variable `regoin`; did you mean `region`?
+  --> check/names.bgo:63:12
+   |
+63 |   |> where(regoin == "north")
+   |            ^^^^^^
+
+error: there is no column or variable `qyt`; did you mean `qty`?
+  --> check/names.bgo:64:11
+   |
+64 |   |> sort(qyt)
+   |           ^^^
+
+error: the number of rows must be int, found string
+  --> check/names.bgo:65:11
+   |
+65 |   |> take("5")
+   |           ^^^
+
+error: the table has no column `prodct`; did you mean `product`?
+  --> check/names.bgo:66:13
+   |
+66 |   |> select(prodct)
+   |             ^^^^^^

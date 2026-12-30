@@ -154,13 +154,13 @@ error: `weighted_mean` needs numbers, found string and int
 30 | sales |> agg(a = weighted_mean(region, qty))
    |                  ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `count_if` can only be used inside `agg` or `window`
+error: `count_if` works on many rows: it is used in `agg`, or in `window` for a value on each row
   --> check/aggregates.bgo:31:21
    |
 31 | sales |> derive(a = count_if(sold))
    |                     ^^^^^^^^^^^^^^
 
-error: `any` can only be used inside `agg` or `window`
+error: `any` works on many rows: it is used in `agg`, or in `window` for a value on each row
   --> check/aggregates.bgo:32:16
    |
 32 | sales |> where(any(sold))

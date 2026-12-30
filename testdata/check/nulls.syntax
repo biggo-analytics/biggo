@@ -1,0 +1,7 @@
+(call print (> null 1))
+(call print (== null null))
+(call print (list "one" null))
+(call print (list @2026-10-08 "ว\u{e31}นน\u{e35}\u{e49}"))
+(let left: int? 5)
+(call print (if (> left 1) (block "many") (block "one")))
+(call print (if (?? (> left 1) false) (block "many") (block "one")))

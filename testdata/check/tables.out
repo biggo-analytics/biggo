@@ -1,4 +1,4 @@
-error: undefined name `quantity`; the table has columns date, region, qty, price
+error: there is no column or variable `quantity`; the table has date, region, qty, price
  --> check/tables.bgo:7:16
   |
 7 | sales |> where(quantity > 1)
@@ -16,7 +16,7 @@ error: the table has no column `nope`; its columns are date, region, qty, price
 9 | sales |> select(region, nope)
   |                         ^^^^
 
-error: cannot apply `+` to string and int
+error: cannot apply `+` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
   --> check/tables.bgo:10:21
    |
 10 | sales |> derive(x = region + 1)
@@ -52,7 +52,7 @@ error: `sort` needs at least one key
 15 | sales |> sort()
    | ^^^^^^^^^^^^^^^
 
-error: `read_csv` needs the row type of the data, as in `read_csv<{id: int}>("file")`
+error: `read_csv` needs the row type of the data, as in `read_csv<{id: int}>("file")`; the command `biggo infer file` writes it
   --> check/tables.bgo:16:1
    |
 16 | read_csv("x.csv")
@@ -75,6 +75,12 @@ error: the table already has a column `date`
    |
 19 | sales |> window(order = date, n = row_number(), date = rank())
    |                                                 ^^^^
+
+error: this table is not used; to show it, add `|> print()`
+  --> check/tables.bgo:22:1
+   |
+22 | sales |> derive(d = double(qty))
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: expected int, found string
   --> check/tables.bgo:23:14

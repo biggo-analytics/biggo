@@ -22,6 +22,8 @@ pub enum Op {
     Int(i32),
     /// Pushes a copy of the local variable in the given slot.
     Local(u32),
+    /// Moves the local variable out of the given slot: nothing reads it after this.
+    Take(u32),
     Capture(u32),
     /// Pushes the closure that is running.
     This,
@@ -129,6 +131,8 @@ pub struct Proto {
     /// The columns of the tables the function makes from records.
     pub schemas: Vec<Arc<Schema>>,
     pub module: Rc<Module>,
+    /// The number of the module among those of the virtual machine.
+    pub source: u32,
 }
 
 /// A call of a scalar function: its argument types say which type's null a null is.

@@ -1,0 +1,15 @@
+// The supplier who sold the most in one quarter.
+import "tables.bgo"
+
+let sold = lineitem
+  |> where(l_shipdate >= @1996-01-01 and l_shipdate < @1996-04-01)
+  |> group(l_suppkey)
+  |> agg(total_revenue = sum(net(l_extendedprice, l_discount)))
+  |> collect()
+let most = to_rows(sold |> agg(most = max(total_revenue)))[0].most
+
+supplier
+  |> join(sold |> where(total_revenue == most), left_on = s_suppkey, right_on = l_suppkey)
+  |> select(s_suppkey, s_name, s_address, s_phone, total_revenue)
+  |> sort(s_suppkey)
+  |> print()

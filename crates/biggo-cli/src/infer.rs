@@ -3,17 +3,21 @@
 
 use std::path::Path;
 
-use biggo_exec::infer::{Guess, Known, infer};
-use biggo_plan::{CsvOptions, Format, Name, shown_path};
+use biggo_exec::infer::{Guess, Known, format_of, infer};
+use biggo_plan::{CsvOptions, Format, Name, Quoted, shown_path, visible};
+use biggo_syntax::Interner;
+use biggo_syntax::ast::StmtKind;
 
 const USAGE: &str = "\
-usage: biggo infer <file> [<table>] [--delimiter <d>] [--encoding <e>] [--skip <n>] [--no-header]
+usage: biggo infer <file> [<table>] [options]
 
+  <file>            a file, or a pattern in quotes, such as \"data/*.csv\", for all that match it
   <table>           for a SQLite database, the table to describe; for a workbook, the sheet
   --delimiter <d>   the delimiter of a CSV file, when it is not to be found out
   --encoding <e>    the encoding of a CSV file that is not UTF-8, such as tis-620
   --skip <n>        the lines before the header of a CSV file or a sheet
   --no-header       the first line is a row, not the names of the columns
+  --nulls <texts>   the texts that stand for a missing value, with commas between them
 ";
 
 /// What the command line asks for: the file, and what is known of it.
@@ -39,28 +43,58 @@ fn request<'a>(args: &[&'a str]) -> Result<(&'a str, Known), String> {
                 known.skip = lines.map_err(|_| "`--skip` needs a number of lines after it")?;
             }
             "--no-header" => known.no_header = true,
+            "--nulls" => {
+                let texts = value("the texts that stand for a missing value")?;
+                let texts = texts.split(',').map(str::trim);
+                let texts = texts.filter(|text| !text.is_empty()).map(str::to_string);
+                known.nulls.extend(texts);
+            }
             option if option.starts_with("--") => return Err(format!("unknown option `{option}`")),
             name => names.push(name),
         }
     }
     match names[..] {
         [file] => Ok((file, known)),
-        [file, table] => {
+        [file, table]
+            if matches!(
+                format_of(Path::new(file)),
+                Some(Format::Sqlite | Format::Excel)
+            ) =>
+        {
             known.table = Some(table.to_string());
             Ok((file, known))
         }
-        _ => Err("expected one file".to_string()),
+        [] => Err("expected a file".to_string()),
+        // A shell puts the names of the files in the place of a pattern.
+        _ => Err(
+            "expected one file; several are looked at together by a pattern in quotes, \
+             such as \"data/*.csv\""
+                .to_string(),
+        ),
     }
 }
 
-/// The words of a file name: `2026 sales-north.csv` has `2026`, `sales` and `north`.
+/// The words of a file name: `2026 sales-north.csv` has `2026`, `sales` and `north`. A pattern
+/// that has none, such as `sales/*.csv`, has those of its folder.
 fn words(path: &str) -> Vec<String> {
-    let stem = Path::new(path).file_stem().and_then(|stem| stem.to_str());
-    let words = stem.unwrap_or("").split(|c: char| !c.is_alphanumeric());
-    words
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    // The marks above and below the letters of a script such as Thai are part of its words.
+    let part = |c: char| {
+        let name = format!("x{c}");
+        c != '_' && Name(&name).to_string() == name
+    };
+    let words = |name: Option<&std::ffi::OsStr>| -> Vec<String> {
+        let name = name.and_then(|name| name.to_str()).unwrap_or("");
+        let words = name.split(|c: char| !part(c));
+        words
+            .filter(|word| !word.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let path = Path::new(path);
+    match words(path.file_stem()) {
+        none if none.is_empty() => words(path.parent().and_then(Path::file_name)),
+        words => words,
+    }
 }
 
 /// A name for the row type and one for the table, from the name of the file or of the
@@ -98,17 +132,18 @@ fn render(file: &str, known: &Known, guess: &Guess) -> String {
     let mut text = String::new();
     if let Some(rows) = guess.sampled {
         text.push_str(&format!(
-            "// The types are those of the first {rows} rows; later rows may not fit them.\n"
+            "// The types are those of the first {rows} rows of a file; later rows may not fit \
+             them.\n"
         ));
     }
     for note in &guess.notes {
-        text.push_str(&format!("// {note}\n"));
+        text.push_str(&format!("// {}\n", visible(note)));
     }
     if !guess.sheets.is_empty() {
         let sheets: Vec<String> = guess
             .sheets
             .iter()
-            .map(|sheet| format!("{sheet:?}"))
+            .map(|sheet| Quoted(sheet).to_string())
             .collect();
         text.push_str(&format!(
             "// The other sheets of the workbook: {}\n",
@@ -121,39 +156,44 @@ fn render(file: &str, known: &Known, guess: &Guess) -> String {
     }
     text.push_str("}\n\n");
 
-    let mut call = format!("{file:?}");
-    match guess.format {
-        Format::Csv => {
-            if guess.delimiter != b',' {
-                call.push_str(&format!(
-                    ", delimiter = {:?}",
-                    char::from(guess.delimiter).to_string()
-                ));
-            }
-            if let Some(encoding) = known.encoding.or(guess.encoding) {
-                let name = encoding.name().to_ascii_lowercase();
-                call.push_str(&format!(", encoding = {name:?}"));
-            }
-            if known.no_header {
-                call.push_str(", header = false");
-            }
-            if known.skip > 0 {
-                call.push_str(&format!(", skip = {}", known.skip));
-            }
+    let mut call = Quoted(file).to_string();
+    if let Some(query) = &guess.query {
+        call.push_str(&format!(", {}", Quoted(query)));
+    }
+    let mut option = |name: &str, value: &dyn std::fmt::Display| {
+        call.push_str(&format!(", {name} = {value}"));
+    };
+    if guess.format == Format::Excel
+        && let Some(sheet) = &known.table
+    {
+        option("sheet", &Quoted(sheet));
+    }
+    if guess.format == Format::Csv {
+        if guess.delimiter != b',' {
+            option(
+                "delimiter",
+                &Quoted(&char::from(guess.delimiter).to_string()),
+            );
         }
-        Format::Sqlite => call.push_str(&format!(", {:?}", format!("select * from {source}"))),
-        Format::Excel => {
-            if let Some(sheet) = &known.table {
-                call.push_str(&format!(", sheet = {sheet:?}"));
-            }
-            if known.no_header {
-                call.push_str(", header = false");
-            }
-            if known.skip > 0 {
-                call.push_str(&format!(", skip = {}", known.skip));
-            }
+        if let Some(encoding) = known.encoding.or(guess.encoding) {
+            option("encoding", &Quoted(&encoding.name().to_ascii_lowercase()));
         }
-        Format::Json | Format::Parquet | Format::Postgres | Format::Mysql => {}
+    }
+    if matches!(guess.format, Format::Csv | Format::Excel) {
+        if known.no_header {
+            option("header", &false);
+        }
+        if known.skip > 0 {
+            option("skip", &known.skip);
+        }
+        if !guess.nulls.is_empty() {
+            let nulls = guess.nulls.iter().map(|null| Quoted(null).to_string());
+            let nulls: Vec<String> = nulls.collect();
+            option("nulls", &format!("[{}]", nulls.join(", ")));
+        }
+    }
+    if let Some(zone) = &guess.zone {
+        option("zone", &Quoted(zone));
     }
     let read = match guess.format {
         Format::Excel => "read_excel",
@@ -164,6 +204,19 @@ fn render(file: &str, known: &Known, guess: &Guess) -> String {
     };
     text.push_str(&format!("let {table} = {read}<{ty}>({call})\n"));
     text
+}
+
+/// Whether a text is a program of one type and one variable. The names in it come from a file
+/// that anyone may have written, and must not become any other part of a program.
+fn is_one_table(program: &str) -> bool {
+    let parsed = biggo_syntax::parse(program, &mut Interner::new());
+    let statements = parsed.ast.stmts.iter().map(|stmt| &stmt.kind);
+    let statements: Vec<_> = statements.collect();
+    parsed.diagnostics.is_empty()
+        && matches!(
+            statements[..],
+            [StmtKind::Type { .. }, StmtKind::Let { .. }]
+        )
 }
 
 pub fn command(args: &[&str]) -> u8 {
@@ -178,11 +231,16 @@ pub fn command(args: &[&str]) -> u8 {
     let shown = shown_path(file);
     match infer(Path::new(file), &shown, &known) {
         Ok(guess) => {
-            print!("{}", render(&shown, &known, &guess));
+            let program = render(&shown, &known, &guess);
+            if !is_one_table(&program) {
+                eprintln!("biggo infer: the names in {shown} cannot be written in a program");
+                return 1;
+            }
+            print!("{program}");
             0
         }
         Err(err) => {
-            eprintln!("biggo infer: {}", err.0);
+            eprintln!("biggo infer: {}", visible(&err.message));
             1
         }
     }
@@ -205,6 +263,8 @@ mod tests {
         assert_eq!(named("type.csv"), ("Type".into(), "data".into()));
         assert_eq!(named("count.csv"), ("Count".into(), "data".into()));
         assert_eq!(named("ยอดขาย.csv"), ("ยอดขาย".into(), "ยอดขาย".into()));
+        assert_eq!(named("sales/*.csv"), ("Sales".into(), "sales".into()));
+        assert_eq!(named("*.csv"), ("Row".into(), "data".into()));
     }
 
     #[test]
@@ -217,7 +277,11 @@ mod tests {
         );
         let (file, known) = request(&["shop.db", "orders"]).unwrap();
         assert_eq!((file, known.table.as_deref()), ("shop.db", Some("orders")));
-        assert_eq!(request(&[]).err().unwrap(), "expected one file");
+        assert_eq!(request(&[]).err().unwrap(), "expected a file");
+        let several = request(&["a.csv", "b.csv"]).err().unwrap();
+        assert!(several.contains("by a pattern in quotes"), "{several}");
+        let (_, known) = request(&["a.csv", "--nulls", "n/k, TBD"]).unwrap();
+        assert_eq!(known.nulls, ["n/k", "TBD"]);
         assert_eq!(
             request(&["a.csv", "--skip"]).err().unwrap(),
             "`--skip` needs a number of lines after it"

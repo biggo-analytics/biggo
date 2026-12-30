@@ -1,5 +1,5 @@
 so far so good
-error: cannot open data/nope.csv: there is no such file
+error: cannot open data/nope.csv: there is no such file in `run`, the folder of the program
  --> run/bad_file.bgo:4:1
   |
 4 | print(nothing)

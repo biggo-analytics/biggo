@@ -1,0 +1,266 @@
+// Makes the tables of the TPC-H benchmark, a company that sells parts, with values of our own:
+//
+//     biggo run bench/tpch/gen.bgo 0.01
+//
+// The number is the size. At 1 there are 6 million lines of orders. The same size always gives the
+// same tables. The files go to `data/` beside this program.
+let scale = to_float(if len(args()) > 0 { args()[0] } else { "0.01" })
+let suppliers = to_int(10000 * scale)
+let parts = to_int(200000 * scale)
+let customers = to_int(150000 * scale)
+let order_count = to_int(1500000 * scale)
+
+// A number from 0 to n - 1 that looks like chance, but follows from the key.
+fn pick(key: int, seed: int, n: int) -> int { hash(key, seed) % n }
+fn cents(n: int) -> decimal { to_decimal(n) / 100d }
+fn numbered(name: string, key: int) -> string { name + "#" + pad_left(to_string(key), 9, "0") }
+fn numbers(n: int) -> table<{ key: int }> {
+  from_rows(map(range(1, n + 1), fn(key) { { key: key } }))
+}
+
+fn color(n: int) -> string {
+  match n {
+    0 => "forest"
+    1 => "green"
+    2 => "almond"
+    3 => "ivory"
+    4 => "navy"
+    5 => "peach"
+    6 => "plum"
+    7 => "rose"
+    8 => "sky"
+    9 => "tan"
+    10 => "wheat"
+    _ => "lace"
+  }
+}
+
+fn phone(nation: int, key: int) -> string {
+  let digits = pad_left(to_string(pick(key, 90, 1000000)), 7, "2")
+  to_string(nation + 10) + "-" + left(digits, 3) + "-" + right(digits, 4)
+}
+
+fn price(part: int) -> decimal { cents(90000 + div(part, 10) % 20001 + 100 * (part % 1000)) }
+// The four suppliers of a part.
+fn supplier_of(part: int, n: int) -> int {
+  (part + n * (div(suppliers, 4) + div(part - 1, suppliers))) % suppliers + 1
+}
+
+let regions = ["AFRICA", "AMERICA", "ASIA", "EUROPE", "MIDDLE EAST"]
+write_parquet(
+  from_rows(map(range(5), fn(i) { { r_regionkey: i, r_name: regions[i] } })),
+  "data/region.parquet",
+)
+
+let nations = [
+  "ALGERIA 0",
+  "ARGENTINA 1",
+  "BRAZIL 1",
+  "CANADA 1",
+  "EGYPT 4",
+  "ETHIOPIA 0",
+  "FRANCE 3",
+  "GERMANY 3",
+  "INDIA 2",
+  "INDONESIA 2",
+  "IRAN 4",
+  "IRAQ 4",
+  "JAPAN 2",
+  "JORDAN 4",
+  "KENYA 0",
+  "MOROCCO 0",
+  "MOZAMBIQUE 0",
+  "PERU 1",
+  "CHINA 2",
+  "ROMANIA 3",
+  "SAUDI ARABIA 4",
+  "VIETNAM 2",
+  "RUSSIA 3",
+  "UNITED KINGDOM 3",
+  "UNITED STATES 1",
+]
+write_parquet(
+  from_rows(
+    map(range(25), fn(i) {
+      let text = nations[i]
+      {
+        n_nationkey: i,
+        n_name: substring(text, 0, length(text) - 2),
+        n_regionkey: to_int(right(text, 1)),
+      }
+    }),
+  ),
+  "data/nation.parquet",
+)
+
+numbers(suppliers)
+  |> derive(nation = pick(key, 1, 25))
+  |> select(
+    s_suppkey = key,
+    s_name = numbered("Supplier", key),
+    s_address = "Road " + to_string(pick(key, 2, 900)),
+    s_nationkey = nation,
+    s_phone = phone(nation, key),
+    s_acctbal = cents(pick(key, 3, 1099998) - 99999),
+    s_comment = if pick(key, 4, 10) == 0 { "Customer had many Complaints" } else {
+      "carefully packed"
+    },
+  )
+  |> write_parquet("data/supplier.parquet")
+
+numbers(parts)
+  |> derive(maker = 1 + pick(key, 11, 5))
+  |> select(
+    p_partkey = key,
+    p_name = color(pick(key, 12, 12)) + " " + color(pick(key, 13, 12)),
+    p_mfgr = "Manufacturer#" + to_string(maker),
+    p_brand = "Brand#" + to_string(maker * 10 + 1 + pick(key, 14, 5)),
+    p_type = match pick(key, 15, 6) {
+      0 => "STANDARD"
+      1 => "SMALL"
+      2 => "MEDIUM"
+      3 => "LARGE"
+      4 => "ECONOMY"
+      _ => "PROMO"
+    } + " " + match pick(key, 16, 5) {
+      0 => "ANODIZED"
+      1 => "BURNISHED"
+      2 => "PLATED"
+      3 => "POLISHED"
+      _ => "BRUSHED"
+    } + " " + match pick(key, 17, 5) {
+      0 => "TIN"
+      1 => "NICKEL"
+      2 => "BRASS"
+      3 => "STEEL"
+      _ => "COPPER"
+    },
+    p_size = 1 + pick(key, 18, 50),
+    p_container = match pick(key, 19, 3) {
+      0 => "SM"
+      1 => "MED"
+      _ => "LG"
+    } + " " + match pick(key, 20, 4) {
+      0 => "BOX"
+      1 => "BAG"
+      2 => "PACK"
+      _ => "DRUM"
+    },
+    p_retailprice = price(key),
+  )
+  |> write_parquet("data/part.parquet")
+
+numbers(parts)
+  |> join(from_rows(map(range(4), fn(n) { { n: n } })), how = "cross")
+  |> select(
+    ps_partkey = key,
+    ps_suppkey = supplier_of(key, n),
+    ps_availqty = 1 + pick(key * 4 + n, 31, 9999),
+    ps_supplycost = cents(100 + pick(key * 4 + n, 32, 99901)),
+  )
+  |> write_parquet("data/partsupp.parquet")
+
+numbers(customers)
+  |> derive(nation = pick(key, 41, 25))
+  |> select(
+    c_custkey = key,
+    c_name = numbered("Customer", key),
+    c_address = "Street " + to_string(pick(key, 42, 900)),
+    c_nationkey = nation,
+    c_phone = phone(nation, key),
+    c_acctbal = cents(pick(key, 43, 1099998) - 99999),
+    c_mktsegment = match pick(key, 44, 5) {
+      0 => "AUTOMOBILE"
+      1 => "BUILDING"
+      2 => "FURNITURE"
+      3 => "MACHINERY"
+      _ => "HOUSEHOLD"
+    },
+    c_comment = "customer of " + color(pick(key, 45, 12)) + " parts",
+  )
+  |> write_parquet("data/customer.parquet")
+
+// Every third customer never orders anything.
+fn buyer(n: int) -> int { if n % 3 == 0 { n - 1 } else { n } }
+
+let placed = numbers(order_count)
+  |> select(
+    o_orderkey = key,
+    o_custkey = buyer(1 + pick(key, 51, customers)),
+    o_orderdate = add_days(@1992-01-01, pick(key, 52, 2406)),
+  )
+let turn = @1995-06-17
+
+let lineitem = placed
+  |> join(from_rows(map(range(1, 8), fn(n) { { l_linenumber: n } })), how = "cross")
+  |> where(l_linenumber <= 1 + pick(o_orderkey, 53, 7))
+  |> derive(line = o_orderkey * 8 + l_linenumber)
+  |> derive(
+    l_partkey = 1 + pick(line, 61, parts),
+    l_quantity = to_decimal(1 + pick(line, 62, 50)),
+    l_shipdate = add_days(o_orderdate, 1 + pick(line, 63, 121)),
+  )
+  |> derive(l_receiptdate = add_days(l_shipdate, 1 + pick(line, 64, 30)))
+  |> select(
+    l_orderkey = o_orderkey,
+    l_partkey,
+    l_suppkey = supplier_of(l_partkey, pick(line, 65, 4)),
+    l_linenumber,
+    l_quantity,
+    l_extendedprice = l_quantity * price(l_partkey),
+    l_discount = cents(pick(line, 66, 11)),
+    l_tax = cents(pick(line, 67, 9)),
+    l_returnflag = if l_receiptdate > turn { "N" } else {
+      if pick(line, 68, 2) == 0 { "R" } else { "A" }
+    },
+    l_linestatus = if l_shipdate > turn { "O" } else { "F" },
+    l_shipdate,
+    l_commitdate = add_days(o_orderdate, 30 + pick(line, 69, 61)),
+    l_receiptdate,
+    l_shipinstruct = match pick(line, 70, 4) {
+      0 => "DELIVER IN PERSON"
+      1 => "COLLECT COD"
+      2 => "NONE"
+      _ => "TAKE BACK RETURN"
+    },
+    l_shipmode = match pick(line, 71, 7) {
+      0 => "REG AIR"
+      1 => "AIR"
+      2 => "RAIL"
+      3 => "SHIP"
+      4 => "TRUCK"
+      5 => "MAIL"
+      _ => "FOB"
+    },
+  )
+write_parquet(lineitem, "data/lineitem.parquet")
+
+let totals = lineitem
+  |> group(l_orderkey)
+  |> agg(
+    total = sum(round(l_extendedprice * (1d + l_tax) * (1d - l_discount), 2)),
+    open = count_if(l_linestatus == "O"),
+    all = count(),
+  )
+placed
+  |> join(totals, left_on = o_orderkey, right_on = l_orderkey)
+  |> select(
+    o_orderkey,
+    o_custkey,
+    o_orderstatus = if open == 0 { "F" } else { if open == all { "O" } else { "P" } },
+    o_totalprice = total,
+    o_orderdate,
+    o_orderpriority = match pick(o_orderkey, 54, 5) {
+      0 => "1-URGENT"
+      1 => "2-HIGH"
+      2 => "3-MEDIUM"
+      3 => "4-NOT SPECIFIED"
+      _ => "5-LOW"
+    },
+    o_clerk = numbered("Clerk", 1 + pick(o_orderkey, 55, 1000)),
+    o_shippriority = 0,
+    o_comment = if pick(o_orderkey, 56, 50) == 0 { "with special packing requests" } else {
+      "as usual"
+    },
+  )
+  |> write_parquet("data/orders.parquet")

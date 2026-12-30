@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::ast::{
@@ -5,8 +6,10 @@ use crate::ast::{
     Pattern, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp,
 };
 use crate::diag::Diagnostic;
+use crate::foreign;
 use crate::intern::{Interner, Symbol};
 use crate::lexer::{Lexed, lex};
+use crate::quote::unescape;
 use crate::scalar;
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -74,6 +77,11 @@ enum Infix {
 /// How deeply expressions and types may nest. The parser and everything that walks the tree
 /// recurse once per level, so this bounds their stack use.
 const MAX_NESTING: u32 = 256;
+
+/// How long a chain may be: the terms of a sum, the steps of a pipeline, the arms of a `match`
+/// or of an `if`. A chain is as deep a tree as it is long. The engine leaves room for this many
+/// (`WORKER_STACK` in biggo-exec).
+const MAX_LINKS: u32 = 10_000;
 
 const NOT_POWER: u8 = 7;
 const NEG_POWER: u8 = 17;
@@ -177,10 +185,31 @@ impl<'a> Parser<'a> {
         &self.src[span.range()]
     }
 
-    /// Interns the name written by an identifier token, without the backticks of a quoted one.
+    /// Interns the name written by an identifier token: for one in backticks, what is
+    /// between them.
     fn name(&mut self, span: Span) -> Symbol {
         let text = self.text(span);
-        self.interner.intern(text.trim_matches('`'))
+        let quoted = text
+            .strip_prefix('`')
+            .and_then(|text| text.strip_suffix('`'));
+        let Some(body) = quoted else {
+            return self.interner.intern(text);
+        };
+        let name = self.unescape(body, span.start as usize + 1);
+        let name = name.unwrap_or(body.into());
+        // The compiler gives such names to what it adds to a query itself.
+        if name.contains('\0') {
+            self.error(span, "a name cannot hold the character `\\0`");
+        }
+        self.interner.intern(&name)
+    }
+
+    /// The text that `body`, which starts at `start`, stands for with its escapes.
+    fn unescape(&mut self, body: &'a str, start: usize) -> PResult<Cow<'a, str>> {
+        unescape(body).map_err(|(place, message)| {
+            let span = Span::new((start + place.start) as u32, (start + place.end) as u32);
+            self.error(span, message)
+        })
     }
 
     /// The end of the last consumed token.
@@ -202,22 +231,129 @@ impl<'a> Parser<'a> {
         match tok.kind {
             // The lexer has already reported this token.
             TokenKind::Error => ParseError,
-            // When the line or file ran out, point at where it stopped, not at whatever follows.
-            kind if kind == TokenKind::Eof || (tok.newline_before && self.pos > 0) => {
+            TokenKind::Eof => {
+                self.hit_eof = true;
+                // The end of the file is seldom the place to look at.
+                if let Some(open) = self.unclosed() {
+                    let message = format!("this `{}` is never closed", self.text(open));
+                    return self.error(open, message);
+                }
                 let end = self.prev_end();
-                let found = if kind == TokenKind::Eof {
-                    self.hit_eof = true;
-                    "file"
-                } else {
-                    "line"
-                };
-                let message = format!("expected {what}, found end of {found}");
+                let message = format!("expected {what}, found end of file");
+                self.error(Span::new(end, end), message)
+            }
+            // When the line ran out, point at where it stopped, not at whatever follows.
+            _ if tok.newline_before && self.pos > 0 => {
+                let end = self.prev_end();
+                let message = format!("expected {what}, found end of line");
                 self.error(Span::new(end, end), message)
             }
             _ => {
-                let message = format!("expected {what}, found `{}`", self.text(tok.span));
+                let mut message = format!("expected {what}, found `{}`", self.text(tok.span));
+                if let Some(advice) = self.advice(what) {
+                    message.push_str("; ");
+                    message.push_str(&advice);
+                }
                 self.error(tok.span, message)
             }
+        }
+    }
+
+    /// The bracket that is still open when the file ends.
+    fn unclosed(&self) -> Option<Span> {
+        use TokenKind::*;
+        let mut open = Vec::new();
+        for token in &self.tokens {
+            match token.kind {
+                LParen | LBracket | LBrace => open.push(token.span),
+                RParen | RBracket | RBrace => drop(open.pop()),
+                _ => {}
+            }
+        }
+        open.pop()
+    }
+
+    /// What to write in place of the current token, which stands where `what` is expected,
+    /// when another language has it there.
+    fn advice(&self, what: &str) -> Option<String> {
+        use TokenKind::*;
+        let tok = self.peek();
+        let before = self.tokens[self.pos.checked_sub(1)?];
+        let text = self.text(tok.span);
+        let after_value = matches!(
+            before.kind,
+            Ident | Int | Float | Str | Decimal | Date | True | False | Null | RParen | RBracket
+        );
+        let advice = match tok.kind {
+            // `map(xs, lambda x: x + 1)`
+            _ if before.kind == Ident && foreign::first(self.text(before.span)).is_some() => {
+                foreign::first(self.text(before.span))?
+            }
+            // `match qty { 1 or 2 => ... }`
+            Or | Comma if what == "`=>`" => {
+                "the values of one arm stand between `|`, as in `1 | 2`"
+            }
+            Ident | If if after_value => foreign::after_value(text)?,
+            // `rename("New name" = old)`
+            Eq if before.kind == Str => {
+                let name = self.text(before.span).trim_matches('"');
+                return Some(format!(
+                    "a name with a space in it is in backticks: `{name}`"
+                ));
+            }
+            Eq if after_value => "`==` compares, and `let x = 1` gives a name its value",
+            Bar if after_value => "`or` joins conditions, and `|>` goes on with a pipeline",
+            // `map(xs, |x| x + 1)`
+            Bar if what == "an expression" => "a function is written as in `fn(x) { x + 1 }`",
+            Question if after_value => "`if a { b } else { c }` chooses a value",
+            FatArrow | Arrow if after_value => "a function is written as in `fn(x) { x + 1 }`",
+            Colon if what.contains('{') => "a block is written in braces, as in `if a { b }`",
+            Colon if what.contains(')') && before.kind == Ident => {
+                let name = self.text(before.span);
+                return Some(format!(
+                    "an argument gets its name with `=`, as in `{name} = 1`"
+                ));
+            }
+            Gt if before.kind == Percent => "a pipeline is written with `|>`",
+            Str if before.kind == Ident && before.span.end == tok.span.start => {
+                "texts are put together with `+` or with `concat(a, b)`"
+            }
+            Eq if matches!(before.kind, Plus | Minus | Star | Slash) => {
+                "a variable does not change; `let x = x + 1` makes a new one of that name"
+            }
+            Star if before.kind == LParen => {
+                "`count()` counts rows, and a table has all of its columns without a `*`"
+            }
+            _ => return None,
+        };
+        Some(advice.to_string())
+    }
+
+    /// Whether the current token is a word of the language that can only have been meant as a
+    /// name, where a name can be.
+    fn at_keyword_as_name(&self) -> bool {
+        let tok = self.peek();
+        let keyword =
+            tok.kind != TokenKind::Ident && TokenKind::of_word(self.text(tok.span)) == tok.kind;
+        // At the start of a line, `let x` is a statement that something unfinished ran into.
+        let second = self.peek_second().kind;
+        let declares = tok.newline_before && matches!(second, TokenKind::Ident | TokenKind::Str);
+        keyword && !declares && !self.speculating
+    }
+
+    /// Reports a word of the language that stands where a name is wanted, and takes it for
+    /// the name, so that one slip has one message.
+    fn keyword_as_name(&mut self) -> Ident {
+        let tok = self.bump();
+        let word = self.text(tok.span);
+        let message = format!(
+            "`{word}` is a word of the language; a column, a field or a variable of that name is \
+             written in backticks: `{word}`"
+        );
+        self.error(tok.span, message);
+        Ident {
+            name: self.interner.intern(word),
+            span: tok.span,
         }
     }
 
@@ -230,6 +366,9 @@ impl<'a> Parser<'a> {
     }
 
     fn ident(&mut self, what: &str) -> PResult<Ident> {
+        if self.at_keyword_as_name() {
+            return Ok(self.keyword_as_name());
+        }
         let tok = self.expect(TokenKind::Ident, what)?;
         Ok(Ident {
             name: self.name(tok.span),
@@ -269,6 +408,18 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(items)
+    }
+
+    /// Counts one more link of a chain, which must not become too long.
+    fn link(&mut self, links: u32, what: &str) -> PResult<u32> {
+        if links < MAX_LINKS {
+            return Ok(links + 1);
+        }
+        let message = format!(
+            "this expression has more than {MAX_LINKS} {what}; values that belong together can \
+             stand in a list, or in a table to `join`"
+        );
+        Err(self.error(self.peek().span, message))
     }
 
     /// Runs one level of a recursive rule, rejecting input that nests too deeply.
@@ -338,8 +489,8 @@ impl<'a> Parser<'a> {
     }
 
     fn stmt(&mut self) -> PResult<Stmt> {
-        let start = self.peek().span.start;
-        let kind = match self.peek().kind {
+        let first = self.peek();
+        let kind = match first.kind {
             TokenKind::Let => self.let_stmt()?,
             TokenKind::Type => self.type_stmt()?,
             // `fn (` starts a lambda, which is an expression.
@@ -353,12 +504,64 @@ impl<'a> Parser<'a> {
             }
             _ => StmtKind::Expr(self.expr()?),
         };
-        let span = Span::new(start, self.prev_end());
+        let span = Span::new(first.span.start, self.prev_end());
         let next = self.peek();
         if !next.newline_before && !matches!(next.kind, TokenKind::Eof | TokenKind::RBrace) {
+            if let StmtKind::Expr(expr) = kind
+                && let Some(error) = self.foreign_statement(first, expr)
+            {
+                return Err(error);
+            }
             return Err(self.expected("end of line"));
         }
-        Ok(Stmt { kind, span })
+        Ok(Stmt {
+            kind,
+            span,
+            first: first.kind,
+        })
+    }
+
+    /// Reports a statement that is not finished where the parser stopped, if it begins as one
+    /// of another language does. `first` is its first token, and `expr` what was read of it.
+    fn foreign_statement(&mut self, first: Token, expr: ExprId) -> Option<ParseError> {
+        use TokenKind::*;
+        let word = self.text(first.span);
+        let next = self.peek();
+        let only_a_name =
+            matches!(self.ast.expr(expr), Expr::Name(_)) && self.ast.span(expr) == first.span;
+        // `select * from t` looks like a product at first.
+        let all_columns = word.eq_ignore_ascii_case("select")
+            && matches!(
+                self.ast.expr(expr),
+                Expr::Binary {
+                    op: BinaryOp::Mul,
+                    ..
+                }
+            );
+        // `def f(x)`, and `while (x) {`, whose start looks like a call.
+        if (only_a_name || all_columns || next.kind == LBrace)
+            && !matches!(next.kind, Error | Eq)
+            && let Some(advice) = foreign::first(word)
+        {
+            let message = format!("`{word}` does not begin a statement here; {advice}");
+            return Some(self.error(first.span, message));
+        }
+        let assigned = next.kind == Eq || (next.kind == Colon && self.peek_second().kind == Eq);
+        if !only_a_name || !assigned {
+            return None;
+        }
+        let begins_block = self.pos >= 2 && self.tokens[self.pos - 2].kind == LBrace;
+        let message = match begins_block {
+            true => format!(
+                "the fields of a record are written with a colon, as in `{{ {word}: 1 }}`, and a \
+                 variable gets its value as in `let {word} = 1`"
+            ),
+            false => format!(
+                "a variable gets its value as in `let {word} = 1`; it does not change, and \
+                 another `let` makes a new one of that name"
+            ),
+        };
+        Some(self.error(next.span, message))
     }
 
     fn let_stmt(&mut self) -> PResult<StmtKind> {
@@ -484,8 +687,10 @@ impl<'a> Parser<'a> {
         let mut lhs = self.prefix()?;
         // Whether `lhs` is a comparison written without parentheses.
         let mut lhs_is_comparison = false;
+        let mut links = 0;
         loop {
             let tok = self.peek();
+            links = self.link(links, "parts in a row")?;
             // Tokens that can also begin a statement (`(` and `-`) only continue this expression
             // from the same line, unless an open bracket shows the expression is unfinished.
             let same_line = !tok.newline_before || self.depth > 0;
@@ -613,7 +818,8 @@ impl<'a> Parser<'a> {
     }
 
     fn arg(&mut self) -> PResult<Arg> {
-        let name = if self.at(TokenKind::Ident) && self.peek_second().kind == TokenKind::Eq {
+        let named = self.at(TokenKind::Ident) || self.at_keyword_as_name();
+        let name = if named && self.peek_second().kind == TokenKind::Eq {
             let name = self.ident("an argument name")?;
             self.bump();
             Some(name)
@@ -661,6 +867,13 @@ impl<'a> Parser<'a> {
             TokenKind::If => return self.if_expr(),
             TokenKind::Match => return self.match_expr(),
             TokenKind::Fn => return self.lambda(),
+            // A column may be called so.
+            TokenKind::Type | TokenKind::Import | TokenKind::Let | TokenKind::In
+                if self.at_keyword_as_name() =>
+            {
+                let name = self.keyword_as_name();
+                return Ok(self.ast.alloc(Expr::Name(name.name), name.span));
+            }
             _ => return Err(self.expected("an expression")),
         };
         self.bump();
@@ -713,7 +926,10 @@ impl<'a> Parser<'a> {
             use TokenKind::*;
             matches!(kind, Str | Int | Float | Decimal | Date | True | False)
         };
-        let expr = if first == TokenKind::Ident {
+        self.pos += 1;
+        let named = first == TokenKind::Ident || (!literal(first) && self.at_keyword_as_name());
+        self.pos -= 1;
+        let expr = if named {
             self.bump();
             self.depth += 1;
             let fields = self.comma_list(TokenKind::RBrace, "`}`", |parser| {
@@ -778,7 +994,9 @@ impl<'a> Parser<'a> {
     /// Parses the arms of a `match` up to its closing brace.
     fn match_arms(&mut self) -> PResult<Vec<MatchArm>> {
         let mut arms = Vec::new();
+        let mut links = 0;
         while !self.at(TokenKind::RBrace) {
+            links = self.link(links, "arms")?;
             let mut patterns = vec![self.pattern()?];
             while self.eat(TokenKind::Bar) {
                 patterns.push(self.pattern()?);
@@ -822,23 +1040,33 @@ impl<'a> Parser<'a> {
     }
 
     fn if_expr(&mut self) -> PResult<ExprId> {
-        let start = self.bump().span.start;
-        let cond = self.expr()?;
-        let then_branch = self.block()?;
-        let else_branch = if !self.eat(TokenKind::Else) {
-            None
-        } else if self.at(TokenKind::If) {
-            Some(self.if_expr()?)
-        } else {
-            Some(self.block()?)
-        };
-        let span = Span::new(start, self.prev_end());
-        let expr = Expr::If {
-            cond,
-            then_branch,
-            else_branch,
-        };
-        Ok(self.ast.alloc(expr, span))
+        let mut arms = Vec::new();
+        let mut links = 0;
+        // What is left when none of the conditions holds.
+        let mut otherwise = None;
+        loop {
+            links = self.link(links, "conditions")?;
+            let start = self.bump().span.start;
+            let cond = self.expr()?;
+            arms.push((start, cond, self.block()?));
+            if !self.eat(TokenKind::Else) {
+                break;
+            }
+            if !self.at(TokenKind::If) {
+                otherwise = Some(self.block()?);
+                break;
+            }
+        }
+        let end = self.prev_end();
+        for (start, cond, then_branch) in arms.into_iter().rev() {
+            let expr = Expr::If {
+                cond,
+                then_branch,
+                else_branch: otherwise,
+            };
+            otherwise = Some(self.ast.alloc(expr, Span::new(start, end)));
+        }
+        Ok(otherwise.expect("an `if` has a condition"))
     }
 
     fn int_value(&mut self, span: Span) -> PResult<i64> {
@@ -860,36 +1088,10 @@ impl<'a> Parser<'a> {
         let raw = self.src.as_bytes()[span.start as usize] == b'r';
         let body_start = span.start as usize + 1 + usize::from(raw);
         let body = &self.src[body_start..span.end as usize - 1];
-        if raw || !body.contains('\\') {
-            return Ok(body.into());
+        match raw {
+            true => Ok(body.into()),
+            false => self.unescape(body, body_start).map(Arc::from),
         }
-        let mut value = String::with_capacity(body.len());
-        let mut chars = body.char_indices();
-        while let Some((offset, c)) = chars.next() {
-            if c != '\\' {
-                value.push(c);
-                continue;
-            }
-            // The lexer only ends a string at an unescaped quote, so a character always follows.
-            let Some((_, escape)) = chars.next() else {
-                break;
-            };
-            value.push(match escape {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                '0' => '\0',
-                '\\' => '\\',
-                '"' => '"',
-                _ => {
-                    let start = body_start + offset;
-                    let end = start + 1 + escape.len_utf8();
-                    let message = format!("unknown escape sequence `\\{escape}`");
-                    return Err(self.error(Span::new(start as u32, end as u32), message));
-                }
-            });
-        }
-        Ok(value.into())
     }
 
     fn decimal_value(&mut self, span: Span) -> PResult<i128> {
@@ -1051,10 +1253,15 @@ mod tests {
 
     #[test]
     fn reports_syntax_errors() {
-        assert_eq!(
-            errors("let x = (1 + 2"),
-            ["expected `)`, found end of file"]
+        assert_eq!(errors("let x = (1 + 2"), ["this `(` is never closed"]);
+        // What is reported is the bracket that has no other.
+        let parsed = parse(
+            "fn f() {\n  g({ a: 1 })\n\nlet y = [1]\n",
+            &mut Interner::new(),
         );
+        let expected = Diagnostic::new(Span::new(7, 8), "this `{` is never closed");
+        assert_eq!(parsed.diagnostics, [expected]);
+        assert!(parsed.incomplete);
         assert_eq!(errors("f(a b)"), ["expected `,` or `)`, found `b`"]);
         assert_eq!(errors("a b"), ["expected end of line, found `b`"]);
         assert_eq!(errors("let = 1"), ["expected a variable name, found `=`"]);
@@ -1247,6 +1454,26 @@ mod tests {
         assert_eq!(errors(&nested(300)), ["nesting is deeper than 256 levels"]);
         let generic = format!("let x: {}int{} = 1", "a<".repeat(300), ">".repeat(300));
         assert_eq!(errors(&generic), ["nesting is deeper than 256 levels"]);
+    }
+
+    #[test]
+    fn limits_the_length_of_a_chain() {
+        let (sum, steps) = (|terms| vec!["x"; terms].join(" + "), "\n |> f(1)");
+        assert_eq!(errors(&sum(10_000)), [] as [&str; 0]);
+        let too_long = |errors: Vec<String>, what: &str| {
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            let start = format!("this expression has more than 10000 {what}; ");
+            assert!(errors[0].starts_with(&start), "{errors:?}");
+        };
+        too_long(errors(&sum(10_002)), "parts in a row");
+        too_long(
+            errors(&format!("t{}", steps.repeat(10_001))),
+            "parts in a row",
+        );
+        let arms: String = (0..10_001).map(|n| format!("{n} => 1\n")).collect();
+        too_long(errors(&format!("match x {{\n{arms}_ => 0 }}")), "arms");
+        let ifs = "if x { 1 } else ".repeat(10_001);
+        too_long(errors(&format!("{ifs}{{ 0 }}")), "conditions");
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::intern::Symbol;
 use crate::span::Span;
+use crate::token::TokenKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ExprId(u32);
@@ -61,6 +62,8 @@ pub struct Ident {
 pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
+    /// The token it begins with.
+    pub first: TokenKind,
 }
 
 #[derive(Debug)]

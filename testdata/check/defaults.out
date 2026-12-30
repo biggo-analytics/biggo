@@ -52,7 +52,7 @@ error: `h` expects int for `times`, found string
 16 | h("a", times = "3")
    |                ^^^
 
-error: `h` has no parameter named `count`
+error: `h` has no parameter named `count`; it takes name, times
   --> check/defaults.bgo:17:8
    |
 17 | h("a", count = 3)

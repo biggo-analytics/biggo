@@ -83,4 +83,4 @@ sales
 
 // Used in a computation, and as a pivot.
 print(sales |> group(product) |> agg(range = quantile(qty, 1) - quantile(qty, 0), label = string_agg(region, "+") + "!") |> sort(product))
-print(sales |> group(product) |> pivot(region, ["north", "south"], count_if(qty > 2)) |> sort(product))
+print(sales |> group(product) |> pivot(region, ["north", "south"], count_if(qty > 2), others = null) |> sort(product))

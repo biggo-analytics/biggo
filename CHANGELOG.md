@@ -1,0 +1,86 @@
+# Changes
+
+What is new in each version, and what a program that was written for the one before may need.
+
+## Not released yet
+
+Results that were wrong without a word are right now. Where biggo cannot know what a program means, it
+stops with an error instead of choosing. So some programs that ran with 0.2.0 stop, each with a message
+that says what to write. `biggo check` finds the first kind without running anything.
+
+### Programs that may need a change
+
+Found before the program runs:
+
+| A program with | in 0.2.0 | now |
+| --- | --- | --- |
+| a value that nothing uses: a query without `print`, a line that begins with `-`, `total == 5` for `let total = 5` | dropped the value | an error |
+| a column in quotes: `sort("price")`, `window(by = "region")` | took the text, which is the same for every row | an error: write `price` |
+| an option of `window` with a slip in its name: `orderby = day` | added a column of that name | an error |
+| a date without its `@`: `2026-01-31` | subtracted, 1994 | an error: write `@2026-01-31` |
+| a backslash in a name in backticks: `` `a\b` `` | a character like any other | begins an escape such as `\n`, as in a string: write `` `a\\b` `` |
+| more than 10,000 steps or operators in one chain | ran, or ended the process | an error |
+| `import` of something that is no file, or of more than 16 MB | read it | an error |
+
+Found when the program reads data:
+
+| Data | in 0.2.0 | now |
+| --- | --- | --- |
+| a time with its offset from UTC, `2026-02-01T03:00:00+07:00` | moved to UTC: 31 January, 20:00 | an error, until [`zone = "Asia/Bangkok"`](docs/05-data-sources.md#times-with-an-offset-from-utc) says by whose clocks to read it |
+| a decimal with more than 6 digits after the point | rounded | an error: declare the column `float`, or `string` |
+| a number with a fraction in an `int` column of a JSON or Parquet file | cut off | an error: declare the column `float` or `decimal` |
+| a number other than 0 and 1 in a `bool` column of a Parquet file or a database | true | an error |
+| missing values in a `string` column | read as `""`, or as the word that stands for them | an error: declare the column `string?` |
+| values that the list of a `pivot` does not name | left out | an error, until they are named or `others` says what to do with them |
+| `NaN` or an infinite number in a `histogram` | bins without a meaning | an error |
+| `"1,23,4"` in `parse_number` | 1234 | null, since the marks do not stand between thousands |
+| `"31/12/25"` for `%d/%m/%Y` in `parse_date` | the year 25 | an error: `%y` reads two digits |
+| the rows that `skip` passes over in `read_excel` | counted from the first row that holds something | counted from the first row of the sheet, as Excel numbers them |
+
+Found elsewhere:
+
+- `write_excel` refuses a name that does not end in `.xlsx`, and to replace a workbook that has other
+  sheets, which would be lost.
+- A database server on another machine has to prove with its certificate that it is the one that is
+  meant. `sslmode=require` (`ssl-mode=REQUIRED` for MySQL) gives the encryption without the proof, as
+  before. A server that does not answer is given up after 30 seconds.
+- `biggo build` without `-o` does not replace a file that it did not make.
+- `biggo explain` runs the queries whose results the program goes on with, instead of going on with
+  an empty table.
+- Tables print with numbers to the right. `to_markdown` writes `&` and `<` as `&amp;` and `&lt;`.
+- The last digits of a sum or an average of `float` can differ from those of 0.2.0. They are still the
+  same on any number of threads.
+
+### Repaired
+
+- `sort(b) |> sort(a)` keeps the order by `b` among rows with the same `a`.
+- `where(n != 0) |> where(10 % n == 0)` does not divide by zero: a condition stays behind the one that
+  guards it.
+- A stray `"` in a CSV file of more than 2 MB does not make rows of its own.
+- `moving_sum` and `moving_avg` do not carry the rounding of a large number into the rows after it.
+- A Parquet file that another program replaces while it is read gives its old rows, and one that is
+  written over an error, instead of a mixture of both. So do the other kinds of files.
+- A file that another program cuts off does not end the process.
+- The data that a file brings along cannot put code into the program that `biggo infer` prints.
+- Known holes in the libraries for TLS, Excel, Parquet, SQLite and JSON are closed.
+
+### New
+
+- `zone` for reading, `to_zone` and `to_utc`; `parse_number(s, decimal = ",")`; `others` in `pivot`.
+- A CSV column of type `bool` takes `yes` and `no`, `1` and `0`, and the like.
+- `biggo infer` takes a pattern for many files, and says which texts stand for a missing value and how
+  to read dates and numbers that are written another way.
+- `biggo help --list`, and help for keywords and operators. `biggo check` and `biggo fmt` take folders.
+- An error of a query comes with the expression that failed, the values of its row, and the function
+  that gives null instead. `biggo check` reports several mistakes of one pipeline at once.
+- Advice for what people write who come from SQL, Python or pandas.
+- Types on hover in a file with errors.
+
+### Faster
+
+The queries of [the benchmark](docs/09-performance.md) take between 12% and 45% less time, and less
+memory. Excel files, reports and `assert_eq` of large tables no longer need all of it in memory.
+
+## 0.2.0
+
+9 October 2026. The first version with prebuilt executables.

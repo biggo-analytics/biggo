@@ -1,0 +1,15 @@
+// The most valuable parts that suppliers in Germany have in stock.
+import "tables.bgo"
+
+let stock = partsupp
+  |> join(supplier, left_on = ps_suppkey, right_on = s_suppkey)
+  |> join(nation |> where(n_name == "GERMANY"), left_on = s_nationkey, right_on = n_nationkey)
+  |> derive(worth = ps_supplycost * to_decimal(ps_availqty))
+let least = to_rows(stock |> agg(all_stock = sum(worth)))[0].all_stock / to_decimal(count(supplier))
+
+stock
+  |> group(ps_partkey)
+  |> agg(value = sum(worth))
+  |> where(value > least)
+  |> sort(desc(value), ps_partkey)
+  |> print(rows = 100000)

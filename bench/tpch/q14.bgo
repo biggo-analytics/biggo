@@ -1,0 +1,13 @@
+// The share of promotions in what was sold in one month.
+import "tables.bgo"
+
+lineitem
+  |> where(l_shipdate >= @1995-09-01 and l_shipdate < @1995-10-01)
+  |> join(part, left_on = l_partkey, right_on = p_partkey)
+  |> derive(revenue = net(l_extendedprice, l_discount))
+  |> agg(
+    promo = sum(if starts_with(p_type, "PROMO") { revenue } else { 0d }),
+    all_sales = sum(revenue),
+  )
+  |> select(promo_revenue = 100.0 * to_float(promo) / to_float(all_sales))
+  |> print()

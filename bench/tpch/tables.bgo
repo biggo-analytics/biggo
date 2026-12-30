@@ -1,0 +1,72 @@
+// The tables that `gen.bgo` made.
+type Region = { r_regionkey: int, r_name: string }
+type Nation = { n_nationkey: int, n_name: string, n_regionkey: int }
+type Supplier = {
+  s_suppkey: int,
+  s_name: string,
+  s_address: string,
+  s_nationkey: int,
+  s_phone: string,
+  s_acctbal: decimal,
+  s_comment: string,
+}
+type Part = {
+  p_partkey: int,
+  p_name: string,
+  p_mfgr: string,
+  p_brand: string,
+  p_type: string,
+  p_size: int,
+  p_container: string,
+  p_retailprice: decimal,
+}
+type PartSupp = { ps_partkey: int, ps_suppkey: int, ps_availqty: int, ps_supplycost: decimal }
+type Customer = {
+  c_custkey: int,
+  c_name: string,
+  c_address: string,
+  c_nationkey: int,
+  c_phone: string,
+  c_acctbal: decimal,
+  c_mktsegment: string,
+  c_comment: string,
+}
+type Order = {
+  o_orderkey: int,
+  o_custkey: int,
+  o_orderstatus: string,
+  o_totalprice: decimal,
+  o_orderdate: date,
+  o_orderpriority: string,
+  o_clerk: string,
+  o_shippriority: int,
+  o_comment: string,
+}
+type Lineitem = {
+  l_orderkey: int,
+  l_partkey: int,
+  l_suppkey: int,
+  l_linenumber: int,
+  l_quantity: decimal,
+  l_extendedprice: decimal,
+  l_discount: decimal,
+  l_tax: decimal,
+  l_returnflag: string,
+  l_linestatus: string,
+  l_shipdate: date,
+  l_commitdate: date,
+  l_receiptdate: date,
+  l_shipinstruct: string,
+  l_shipmode: string,
+}
+
+let region = read_parquet<Region>("data/region.parquet")
+let nation = read_parquet<Nation>("data/nation.parquet")
+let supplier = read_parquet<Supplier>("data/supplier.parquet")
+let part = read_parquet<Part>("data/part.parquet")
+let partsupp = read_parquet<PartSupp>("data/partsupp.parquet")
+let customer = read_parquet<Customer>("data/customer.parquet")
+let orders = read_parquet<Order>("data/orders.parquet")
+let lineitem = read_parquet<Lineitem>("data/lineitem.parquet")
+
+fn net(price: decimal, discount: decimal) -> decimal { price * (1d - discount) }

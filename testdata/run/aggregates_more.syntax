@@ -94,5 +94,8 @@
 (call print
   (|> sales
     (call group product)
-    (call pivot region (list "north" "south") (call count_if (> qty 2)))
+    (call pivot region
+      (list "north" "south")
+      (call count_if (> qty 2))
+      (others: null))
     (call sort product)))

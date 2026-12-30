@@ -15,7 +15,7 @@
         (id: (- 2))
         (ratio: null)
         (ok: false)
-        (name: "")
+        (name: " two\nlines ")
         (day: @1999-12-31)
         (at: @2026-01-02)
         (took: null)
@@ -25,12 +25,14 @@
 (call write_json rows "out/roundtrip.json")
 (call write_parquet rows "out/roundtrip.parquet")
 (call write_sql rows "out/roundtrip.db" "rows")
+(call write_excel rows "out/roundtrip.xlsx")
 (call assert_eq (call read_csv <Row> "out/roundtrip.csv") rows)
 (call assert_eq (call read_json <Row> "out/roundtrip.json") rows)
 (call assert_eq (call read_parquet <Row> "out/roundtrip.parquet") rows)
 (call assert_eq
   (call read_sql <Row> "out/roundtrip.db" "select * from rows")
   rows)
+(call assert_eq (call read_excel <Row> "out/roundtrip.xlsx") rows)
 (call print
   (call read_csv <{id: int, took: float?, cost: string}> "out/roundtrip.csv"))
 (call print

@@ -1,0 +1,59 @@
+error: there is no time zone "Bangkok"; did you mean "Asia/Bangkok"?
+ --> check/zones.bgo:4:35
+  |
+4 | read_csv<Payment>("p.csv", zone = "Bangkok")
+  |                                   ^^^^^^^^^
+
+error: there is no time zone "ICT"; one is named by a place, as in "Asia/Bangkok", by "UTC", or by its distance from UTC, as in "+07:00"
+ --> check/zones.bgo:5:37
+  |
+5 | read_json<Payment>("p.json", zone = "ICT")
+  |                                     ^^^^^
+
+error: the time zone must be string, found int
+ --> check/zones.bgo:6:53
+  |
+6 | read_sql<Payment>("p.db", "select * from p", zone = 7)
+  |                                                     ^
+
+error: `read_parquet` has no argument `timezone`; it takes zone, file_name
+ --> check/zones.bgo:7:36
+  |
+7 | read_parquet<Payment>("p.parquet", timezone = "UTC")
+  |                                    ^^^^^^^^
+
+error: there is no time zone "asia/tokyo"; did you mean "Asia/Tokyo"?
+ --> check/zones.bgo:9:13
+  |
+9 | to_zone(at, "asia/tokyo")
+  |             ^^^^^^^^^^^^
+
+error: `to_zone` expects a datetime, found string
+  --> check/zones.bgo:10:9
+   |
+10 | to_zone("2026-01-05", "UTC")
+   |         ^^^^^^^^^^^^
+
+error: `to_utc` takes a datetime and a time zone
+  --> check/zones.bgo:11:1
+   |
+11 | to_utc(at)
+   | ^^^^^^^^^^
+
+error: there is no time zone "+25:00"; one is named by a place, as in "Asia/Bangkok", by "UTC", or by its distance from UTC, as in "+07:00"
+  --> check/zones.bgo:12:27
+   |
+12 | to_datetime("2026-01-05", "+25:00")
+   |                           ^^^^^^^^
+
+error: `to_datetime` expects the name of a time zone, found int
+  --> check/zones.bgo:13:27
+   |
+13 | to_datetime("2026-01-05", 7)
+   |                           ^
+
+error: `to_int` takes 1 argument
+  --> check/zones.bgo:14:1
+   |
+14 | to_int("5", "UTC")
+   | ^^^^^^^^^^^^^^^^^^

@@ -191,19 +191,27 @@ impl<'a> Formatter<'a> {
                 ret,
                 body,
             } => {
-                let mut docs = Vec::with_capacity(params.len());
-                for param in params {
+                let spans = params.iter().map(|param| {
+                    let end = match param.default {
+                        Some(default) => self.extent(default).1,
+                        None => param.ty.span.end,
+                    };
+                    (param.name.span.start, end)
+                });
+                let spans: Vec<_> = spans.collect();
+                let close = self.after_params(ret.as_ref(), *body);
+                let params = self.items(&spans, close, |this, index| {
+                    let param = &params[index];
                     let mut parts = vec![
-                        text(format!("{}: ", self.text(param.name.span))),
-                        self.type_expr(&param.ty),
+                        text(format!("{}: ", this.text(param.name.span))),
+                        this.type_expr(&param.ty),
                     ];
                     if let Some(default) = param.default {
                         parts.push(text(" = "));
-                        parts.push(self.expr(default, 0));
+                        parts.push(this.expr(default, 0));
                     }
-                    docs.push(concat(parts));
-                }
-                let params = docs;
+                    concat(parts)
+                });
                 let mut parts = vec![
                     text(format!("fn {}", self.text(name.span))),
                     self.list("(", params, ")", false),
@@ -244,6 +252,11 @@ impl<'a> Formatter<'a> {
         ]))
     }
 
+    /// Where what comes after the parameters of a function starts: its type or its body.
+    fn after_params(&self, ret: Option<&TypeExpr>, body: ExprId) -> u32 {
+        ret.map_or(self.ast.span(body).start, |ret| ret.span.start)
+    }
+
     /// Formats the items of a list that closes at `close`, placing the comments written
     /// among them. A comment forces the list onto several lines.
     fn items(
@@ -258,13 +271,14 @@ impl<'a> Formatter<'a> {
             parts.push(item(self, index));
             // A comment after the comma belongs to the item before it. One after the bracket
             // that closes the list belongs to what the list is part of.
-            let line_end = self.src[end as usize..]
-                .find('\n')
-                .map_or(self.src.len(), |n| end as usize + n);
             let next_start = spans.get(index + 1).map_or(u32::MAX, |next| next.0);
+            let same_line = |comment: Span| {
+                let between = self.src.get(end as usize..comment.start as usize);
+                between.is_some_and(|between| !between.contains('\n'))
+            };
             if let Some(comment) = self.peek_comment()
-                && (comment.start as usize) < line_end
                 && comment.start < next_start.min(close)
+                && same_line(comment)
             {
                 self.next_comment += 1;
                 parts.push(Doc::LineSuffix(format!(
@@ -420,14 +434,21 @@ impl<'a> Formatter<'a> {
                 text("]"),
             ]),
             Expr::Lambda { params, ret, body } => {
-                let params = params.iter().map(|param| {
-                    let name = text(self.text(param.name.span));
+                let spans = params.iter().map(|param| {
+                    let name = param.name.span;
+                    let end = param.ty.as_ref().map_or(name.end, |ty| ty.span.end);
+                    (name.start, end)
+                });
+                let spans: Vec<_> = spans.collect();
+                let close = self.after_params(ret.as_ref(), *body);
+                let params = self.items(&spans, close, |this, index| {
+                    let param = &params[index];
+                    let name = text(this.text(param.name.span));
                     match &param.ty {
-                        Some(ty) => concat([name, text(": "), self.type_expr(ty)]),
+                        Some(ty) => concat([name, text(": "), this.type_expr(ty)]),
                         None => name,
                     }
                 });
-                let params: Vec<Doc> = params.collect();
                 let mut parts = vec![text("fn"), self.list("(", params, ")", false)];
                 if let Some(ret) = ret {
                     parts.push(text(" -> "));

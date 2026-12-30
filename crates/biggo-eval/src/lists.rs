@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use biggo_plan::scalar;
+use biggo_plan::{DataType, scalar};
 use biggo_types::hir::ListOp;
 
 use crate::value::{Decimal, Key, Map, Record, Value};
@@ -72,55 +72,69 @@ fn slice(items: &[Value], start: i64, length: i64) -> &[Value] {
     &items[start as usize..end as usize]
 }
 
-fn sum(items: &[Value]) -> Result<Value, String> {
-    let mut values = items.iter().filter(|item| !matches!(item, Value::Null));
-    // The first value says what is being added; an empty list of whole numbers sums to 0.
-    Ok(match values.next() {
-        None => match items.is_empty() {
-            true => Value::Int(0),
-            false => Value::Null,
-        },
-        Some(Value::Float(first)) => {
-            let rest = values.map(|value| match value {
-                Value::Float(value) => *value,
-                Value::Int(value) => *value as f64,
-                _ => 0.0,
-            });
-            Value::Float(rest.fold(*first, |total, value| total + value))
-        }
-        Some(Value::Decimal(first)) => {
-            let mut total = first.scaled();
-            for value in values {
-                if let Value::Decimal(value) = value {
-                    total = total
-                        .checked_add(value.scaled())
-                        .filter(|total| total.unsigned_abs() < 10u128.pow(38))
-                        .ok_or("decimal overflow")?;
-                }
-            }
-            Value::Decimal(Decimal::new(total))
-        }
-        Some(Value::Duration(first)) => {
-            let mut total = *first;
-            for value in values {
-                if let Value::Duration(value) = value {
-                    total = total.checked_add(*value).ok_or("duration overflow")?;
-                }
-            }
-            Value::Duration(total)
-        }
-        Some(first) => {
-            let mut total = int(first);
-            for value in values {
-                total = total.checked_add(int(value)).ok_or("integer overflow")?;
-            }
-            Value::Int(total)
-        }
+/// The exact sum of ints, decimals or durations, as whole numbers, and how many there are.
+/// Nulls are left out.
+fn exact_sum(items: &[Value]) -> (i128, u64) {
+    let (mut total, mut count) = (0i128, 0);
+    for item in items {
+        let number = match item {
+            Value::Int(number) | Value::Duration(number) => i128::from(*number),
+            Value::Decimal(number) => number.scaled(),
+            _ => continue,
+        };
+        // A sum that ends at the limit is refused as an overflow in the end.
+        total = total.saturating_add(number);
+        count += 1;
+    }
+    (total, count)
+}
+
+fn floats(items: &[Value]) -> impl Iterator<Item = f64> {
+    items.iter().filter_map(|item| match item {
+        Value::Float(number) => Some(*number),
+        Value::Int(number) => Some(*number as f64),
+        _ => None,
     })
 }
 
+/// The sum of values of the type `dtype`. That of no values is the zero of the type.
+fn sum(items: &[Value], dtype: DataType) -> Result<Value, String> {
+    if dtype == DataType::Float {
+        return Ok(Value::Float(floats(items).fold(0.0, |sum, x| sum + x)));
+    }
+    let (total, _) = exact_sum(items);
+    if dtype == DataType::Decimal {
+        return match total.unsigned_abs() < 10u128.pow(38) {
+            true => Ok(Value::Decimal(Decimal::new(total))),
+            false => Err("decimal overflow".into()),
+        };
+    }
+    match (i64::try_from(total), dtype) {
+        (Ok(total), DataType::Duration) => Ok(Value::Duration(total)),
+        (Ok(total), _) => Ok(Value::Int(total)),
+        (Err(_), DataType::Duration) => Err("duration overflow".into()),
+        (Err(_), _) => Err("integer overflow".into()),
+    }
+}
+
+/// The mean of numbers of one type, or null if there are none.
+fn mean(items: &[Value]) -> Value {
+    let decimal = items.iter().any(|item| matches!(item, Value::Decimal(_)));
+    let (total, count) = exact_sum(items);
+    let float = items.iter().any(|item| matches!(item, Value::Float(_)));
+    if count > 0 && !float {
+        return Value::Float(scalar::exact_mean(total, count, decimal));
+    }
+    let count = floats(items).count();
+    let total = floats(items).fold(0.0, |sum, x| sum + x);
+    match count {
+        0 => Value::Null,
+        count => Value::Float(total / count as f64),
+    }
+}
+
 /// Applies a function to its arguments, which the checker has typed.
-pub fn list_op(op: ListOp, args: &[Value]) -> Result<Value, String> {
+pub fn list_op(op: ListOp, mut args: Vec<Value>) -> Result<Value, String> {
     let collected = |items: Vec<Value>| Value::List(items.into());
     Ok(match op {
         ListOp::Sort => {
@@ -138,31 +152,8 @@ pub fn list_op(op: ListOp, args: &[Value]) -> Result<Value, String> {
             positions.sort_by(|a, b| order(&keys[*a], &keys[*b]));
             collected(positions.into_iter().map(|at| items[at].clone()).collect())
         }
-        ListOp::Sum => {
-            let items = list(&args[0]);
-            match sum(items)? {
-                // A list with nothing but nulls adds up to nothing of its own type.
-                Value::Null => Value::Int(0),
-                total => total,
-            }
-        }
-        ListOp::Mean => {
-            let numbers = list(&args[0]).iter().filter_map(|item| match item {
-                Value::Int(value) => Some(*value as f64),
-                Value::Float(value) => Some(*value),
-                Value::Decimal(value) => Some(scalar::decimal_to_float(value.scaled())),
-                _ => None,
-            });
-            let (mut total, mut count) = (0.0, 0u64);
-            for number in numbers {
-                total += number;
-                count += 1;
-            }
-            match count {
-                0 => Value::Null,
-                count => Value::Float(total / count as f64),
-            }
-        }
+        ListOp::Sum(dtype) => sum(list(&args[0]), dtype)?,
+        ListOp::Mean => mean(list(&args[0])),
         ListOp::Min | ListOp::Max => {
             let values = list(&args[0])
                 .iter()
@@ -243,11 +234,18 @@ pub fn list_op(op: ListOp, args: &[Value]) -> Result<Value, String> {
         }
         ListOp::Merge => {
             // The entries of the second map replace those of the first with the same key.
-            let mut merged = map(&args[0]).clone();
-            for (key, value) in map(&args[1]).entries() {
-                merged.insert(key.clone(), value.clone());
+            let (second, first) = (args.pop(), args.pop());
+            let (Some(Value::Map(mut merged)), Some(Value::Map(second))) = (first, second) else {
+                unreachable!("the checker passes two maps here");
+            };
+            if !second.is_empty() {
+                // This copies the first map only if somebody else still holds it.
+                let merged = Rc::make_mut(&mut merged);
+                for (key, value) in second.entries() {
+                    merged.insert(key.clone(), value.clone());
+                }
             }
-            Value::Map(Rc::new(merged))
+            Value::Map(merged)
         }
         ListOp::Entries => {
             let names: Arc<[Arc<str>]> = Arc::new(["key".into(), "value".into()]);

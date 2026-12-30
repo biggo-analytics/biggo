@@ -1,7 +1,6 @@
 //! Hash aggregation. Batches are aggregated on all cores into partial results, which are then
 //! merged; groups come out in the order their first row appears in the input.
 
-use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -11,55 +10,18 @@ use arrow::array::{
 use arrow::compute::cast;
 use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
 use arrow::row::{RowConverter, SortField};
-use biggo_plan::{AggCall, AggFn, ColType, DataType, Expr, ExprKind, Extra, Scalar, Schema};
-use hashbrown::{DefaultHashBuilder, HashSet, HashTable};
+use biggo_plan::{
+    AggCall, AggFn, ColType, DataType, Expr, ExprKind, Extra, Origin, Scalar, Schema, scalar,
+};
+use hashbrown::{DefaultHashBuilder, HashSet};
 use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch, decimals, scalar_at, scalars_to_array};
 use crate::expr::{canonical, eval_array};
-use crate::{BatchIter, Error, Result};
-
-/// The distinct keys seen so far, each with a dense id in order of first appearance.
-#[derive(Default)]
-struct Groups {
-    table: HashTable<u32>,
-    hasher: DefaultHashBuilder,
-    /// The keys, end to end, in the row format of `arrow::row`.
-    data: Vec<u8>,
-    ends: Vec<usize>,
-}
-
-fn key_of<'a>(data: &'a [u8], ends: &[usize], id: u32) -> &'a [u8] {
-    let id = id as usize;
-    let start = if id == 0 { 0 } else { ends[id - 1] };
-    &data[start..ends[id]]
-}
-
-impl Groups {
-    fn len(&self) -> usize {
-        self.ends.len()
-    }
-
-    fn key(&self, id: u32) -> &[u8] {
-        key_of(&self.data, &self.ends, id)
-    }
-
-    /// The id of `key`, which is added if it is new.
-    fn intern(&mut self, key: &[u8]) -> u32 {
-        let hash = self.hasher.hash_one(key);
-        let (data, ends) = (&self.data, &self.ends);
-        if let Some(&id) = self.table.find(hash, |&id| key_of(data, ends, id) == key) {
-            return id;
-        }
-        let id = self.ends.len() as u32;
-        self.data.extend_from_slice(key);
-        self.ends.push(self.data.len());
-        let (data, ends, hasher) = (&self.data, &self.ends, &self.hasher);
-        self.table
-            .insert_unique(hash, id, |&id| hasher.hash_one(key_of(data, ends, id)));
-        id
-    }
-}
+use crate::held::Held;
+use crate::keys::{Format, Groups};
+use crate::ops::slices;
+use crate::{BatchIter, Error, Result, in_order};
 
 /// The running state of one aggregate function, one slot per group.
 pub enum Acc {
@@ -77,6 +39,12 @@ pub enum Acc {
     Mean {
         sums: Vec<f64>,
         counts: Vec<u64>,
+    },
+    /// The mean of ints or decimals, whose sums are exact.
+    ExactMean {
+        sums: Vec<i128>,
+        counts: Vec<u64>,
+        decimal: bool,
     },
     /// Count, mean, and sum of squared distances from the mean, kept up to date per value.
     /// The standard deviation and the variance, of a sample or of a population, follow
@@ -193,7 +161,11 @@ fn distinct_keys(values: &ArrayRef) -> Result<ArrayRef> {
 }
 
 fn overflow() -> Error {
-    Error("integer overflow".into())
+    Error::new("integer overflow")
+}
+
+fn decimal_overflow() -> Error {
+    Error::new("decimal overflow")
 }
 
 /// Calls `f` with the group and value of every non-null element.
@@ -246,6 +218,11 @@ impl Acc {
                 sums: Vec::new(),
                 seen: Vec::new(),
             },
+            (AggFn::Mean, Some(dtype @ (DataType::Int | DataType::Decimal))) => Acc::ExactMean {
+                sums: Vec::new(),
+                counts: Vec::new(),
+                decimal: dtype == DataType::Decimal,
+            },
             (AggFn::Mean, _) => Acc::Mean {
                 sums: Vec::new(),
                 counts: Vec::new(),
@@ -262,10 +239,10 @@ impl Acc {
                 let share = match call.arg2.as_ref().map(|share| &share.kind) {
                     Some(ExprKind::Literal(Scalar::Float(share))) => *share,
                     Some(ExprKind::Literal(Scalar::Int(share))) => *share as f64,
-                    _ => return Err(Error("internal error: `quantile` without a share".into())),
+                    _ => return Err(Error::new("internal error: `quantile` without a share")),
                 };
                 if !(0.0..=1.0).contains(&share) {
-                    return Err(Error(format!(
+                    return Err(Error::new(format!(
                         "the share of `quantile` is from 0 to 1, not {share}"
                     )));
                 }
@@ -282,8 +259,8 @@ impl Acc {
                 let separator = match call.arg2.as_ref().map(|separator| &separator.kind) {
                     Some(ExprKind::Literal(Scalar::Str(separator))) => separator.clone(),
                     _ => {
-                        return Err(Error(
-                            "internal error: `string_agg` without a separator".into(),
+                        return Err(Error::new(
+                            "internal error: `string_agg` without a separator",
                         ));
                     }
                 };
@@ -295,7 +272,7 @@ impl Acc {
             }
             (AggFn::ArgMax | AggFn::ArgMin, _) => {
                 let Some(by) = &call.arg2 else {
-                    return Err(Error(format!(
+                    return Err(Error::new(format!(
                         "internal error: `{}` without a column to go by",
                         call.func.name()
                     )));
@@ -350,7 +327,7 @@ impl Acc {
                 }
             }
             (func, None) => {
-                return Err(Error(format!(
+                return Err(Error::new(format!(
                     "internal error: `{}` without an argument",
                     func.name()
                 )));
@@ -371,6 +348,10 @@ impl Acc {
             }
             Acc::Mean { sums, counts } => {
                 sums.resize(groups, 0.0);
+                counts.resize(groups, 0);
+            }
+            Acc::ExactMean { sums, counts, .. } => {
+                sums.resize(groups, 0);
                 counts.resize(groups, 0);
             }
             Acc::Stddev {
@@ -450,7 +431,7 @@ impl Acc {
         self.resize(count);
         let Some(values) = values else {
             let Acc::Count(counts) = self else {
-                return Err(Error("internal error: aggregate without values".into()));
+                return Err(Error::new("internal error: aggregate without values"));
             };
             groups.iter().for_each(|&group| counts[group as usize] += 1);
             return Ok(());
@@ -594,7 +575,30 @@ impl Acc {
                     },
                 );
                 if overflowed {
-                    return Err(Error("decimal overflow".into()));
+                    return Err(decimal_overflow());
+                }
+            }
+            Acc::ExactMean {
+                sums,
+                counts,
+                decimal,
+            } => {
+                let mut overflowed = false;
+                let mut add = |group: usize, value: i128| {
+                    let (sum, wrapped) = sums[group].overflowing_add(value);
+                    sums[group] = sum;
+                    counts[group] += 1;
+                    overflowed |= wrapped;
+                };
+                match decimal {
+                    true => each_valid(values.as_primitive::<Decimal128Type>(), groups, add),
+                    false => {
+                        let ints = values.as_primitive::<Int64Type>();
+                        each_valid(ints, groups, |group, value| add(group, value.into()));
+                    }
+                }
+                if overflowed {
+                    return Err(decimal_overflow());
                 }
             }
             Acc::ExtremeDecimal { best, seen, max } => {
@@ -615,8 +619,8 @@ impl Acc {
                 );
             }
             Acc::Pair { .. } => {
-                return Err(Error(
-                    "internal error: a pair aggregate needs two columns".into(),
+                return Err(Error::new(
+                    "internal error: a pair aggregate needs two columns",
                 ));
             }
             Acc::Median(all) | Acc::Quantile { all, .. } => {
@@ -659,8 +663,8 @@ impl Acc {
                 }
             }
             Acc::ArgExtreme { .. } => {
-                return Err(Error(
-                    "internal error: an aggregate of two columns was given one".into(),
+                return Err(Error::new(
+                    "internal error: an aggregate of two columns was given one",
                 ));
             }
             Acc::DistinctFixed(all) => {
@@ -736,7 +740,7 @@ impl Acc {
             ..
         } = self
         else {
-            return Err(Error("internal error: not a pair aggregate".into()));
+            return Err(Error::new("internal error: not a pair aggregate"));
         };
         let (ys, xs) = (as_floats(first)?, as_floats(second)?);
         let (ys, xs) = (
@@ -804,6 +808,20 @@ impl Acc {
             ) => {
                 for (from, to) in pairs() {
                     sums[to] += other[from];
+                    counts[to] += other_counts[from];
+                }
+            }
+            (
+                Acc::ExactMean { sums, counts, .. },
+                Acc::ExactMean {
+                    sums: other,
+                    counts: other_counts,
+                    ..
+                },
+            ) => {
+                for (from, to) in pairs() {
+                    let sum = sums[to].checked_add(other[from]);
+                    sums[to] = sum.ok_or_else(decimal_overflow)?;
                     counts[to] += other_counts[from];
                 }
             }
@@ -992,7 +1010,7 @@ impl Acc {
             ) => {
                 for (from, to) in pairs() {
                     let sum = sums[to].checked_add(other[from]);
-                    sums[to] = sum.ok_or_else(|| Error("decimal overflow".into()))?;
+                    sums[to] = sum.ok_or_else(decimal_overflow)?;
                     seen[to] |= other_seen[from];
                 }
             }
@@ -1052,7 +1070,7 @@ impl Acc {
                     counts[to] = a + b;
                 }
             }
-            _ => return Err(Error("internal error: mismatched aggregate states".into())),
+            _ => return Err(Error::new("internal error: mismatched aggregate states")),
         }
         Ok(())
     }
@@ -1082,7 +1100,18 @@ impl Acc {
             }
             Acc::Mean { sums, counts } => {
                 let means = sums.into_iter().zip(counts);
-                let means = means.map(|(sum, count)| (count > 0).then(|| sum / count as f64));
+                let means = means.map(|(sum, count)| (count > 0).then_some(sum / count as f64));
+                Arc::new(means.collect::<Float64Array>())
+            }
+            Acc::ExactMean {
+                sums,
+                counts,
+                decimal,
+            } => {
+                let means = sums.into_iter().zip(counts);
+                let means = means.map(|(sum, count)| {
+                    (count > 0).then(|| scalar::exact_mean(sum, count, decimal))
+                });
                 Arc::new(means.collect::<Float64Array>())
             }
             Acc::Stddev {
@@ -1096,7 +1125,7 @@ impl Acc {
                 let root = matches!(func, AggFn::Stddev | AggFn::StddevPop);
                 let spreads = squares.into_iter().zip(counts).map(|(squares, count)| {
                     let divisor = if population { count } else { count - 1.0 };
-                    let variance = (divisor > 0.0).then(|| squares / divisor)?;
+                    let variance = (divisor > 0.0).then_some(squares / divisor)?;
                     Some(if root { variance.sqrt() } else { variance })
                 });
                 Arc::new(spreads.collect::<Float64Array>())
@@ -1200,6 +1229,12 @@ impl Acc {
                 Arc::new(products)
             }
             Acc::Strings { texts, seen, .. } => {
+                let bytes: usize = texts.iter().map(String::len).sum();
+                if i32::try_from(bytes).is_err() {
+                    return Err(Error::new(
+                        "the texts that `string_agg` puts together take more than 2 GB",
+                    ));
+                }
                 let texts = texts.into_iter().zip(seen);
                 let texts: StringArray = texts.map(|(text, seen)| seen.then_some(text)).collect();
                 Arc::new(texts)
@@ -1235,21 +1270,33 @@ pub fn aggregate_groups(
     Ok(canonical(acc.finish(call.ty, count)?))
 }
 
+/// Lays an error of an aggregate to the call that asks for it.
+fn traced<T>(result: Result<T>, origin: Origin) -> Result<T> {
+    result.map_err(|err| err.at(origin))
+}
+
 type Named<T> = [(Arc<str>, T)];
 
 /// The groups and aggregate states of some of the input.
 struct State {
-    converter: Option<Arc<RowConverter>>,
+    /// What the keys look like. Without keys the whole input is one group.
+    format: Option<Arc<Format>>,
     groups: Groups,
-    accs: Vec<Acc>,
+    /// Each aggregate, and where the program asks for it.
+    accs: Vec<(Acc, Origin)>,
 }
 
 impl State {
-    fn new(converter: &Option<Arc<RowConverter>>, aggs: &Named<AggCall>) -> Result<State> {
-        let accs = aggs.iter().map(|(_, call)| Acc::new(call));
+    fn new(format: &Option<Arc<Format>>, aggs: &Named<AggCall>) -> Result<State> {
+        let accs = aggs
+            .iter()
+            .map(|(_, call)| Ok((Acc::new(call)?, call.origin)));
         Ok(State {
-            converter: converter.clone(),
-            groups: Groups::default(),
+            format: format.clone(),
+            groups: match format {
+                Some(format) => Groups::new(format),
+                None => Groups::default(),
+            },
             accs: accs.collect::<Result<_>>()?,
         })
     }
@@ -1261,21 +1308,18 @@ impl State {
         aggs: &Named<AggCall>,
     ) -> Result<()> {
         let rows = batch.num_rows();
-        let groups: Vec<u32> = match &self.converter {
-            Some(converter) => {
+        let groups: Vec<u32> = match &self.format {
+            Some(format) => {
                 let mut columns = Vec::with_capacity(keys.len());
                 for (_, key) in keys {
                     columns.push(eval_array(key, batch)?);
                 }
-                let key_rows = converter.convert_columns(&columns)?;
-                let ids = (0..rows).map(|row| self.groups.intern(key_rows.row(row).as_ref()));
-                ids.collect()
+                self.groups.number(&format.keys(&columns)?)
             }
-            // Without keys the whole input is one group.
             None => vec![0; rows],
         };
         let count = self.count();
-        for (acc, (_, call)) in self.accs.iter_mut().zip(aggs) {
+        for ((acc, origin), (_, call)) in self.accs.iter_mut().zip(aggs) {
             let values = match &call.arg {
                 Some(arg) => Some(eval_array(arg, batch)?),
                 None => None,
@@ -1283,16 +1327,16 @@ impl State {
             match (&values, &call.arg2) {
                 (Some(first), Some(second)) if call.func.extra() == Extra::Column => {
                     let second = eval_array(second, batch)?;
-                    acc.update_pair(first, &second, &groups, count)?;
+                    traced(acc.update_pair(first, &second, &groups, count), *origin)?;
                 }
-                _ => acc.update(values.as_ref(), &groups, count)?,
+                _ => traced(acc.update(values.as_ref(), &groups, count), *origin)?,
             }
         }
         Ok(())
     }
 
     fn count(&self) -> usize {
-        match self.converter {
+        match self.format {
             Some(_) => self.groups.len(),
             None => 1,
         }
@@ -1302,14 +1346,14 @@ impl State {
     /// after this state's rows. Returns the ids, in `other`, of the groups that are new here.
     fn merge(&mut self, other: &State, wanted: impl Fn(u32) -> bool) -> Result<Vec<u32>> {
         let mut added = Vec::new();
-        let mapping: Vec<u32> = match self.converter {
+        let mapping: Vec<u32> = match self.format {
             Some(_) => (0..other.groups.len() as u32)
                 .map(|id| {
                     if !wanted(id) {
                         return SKIP;
                     }
                     let known = self.groups.len();
-                    let group = self.groups.intern(other.groups.key(id));
+                    let group = self.groups.number_of(&other.groups, id);
                     if group as usize == known {
                         added.push(id);
                     }
@@ -1319,8 +1363,8 @@ impl State {
             None => vec![0],
         };
         let count = self.count();
-        for (acc, other) in self.accs.iter_mut().zip(&other.accs) {
-            acc.merge(other, &mapping, count)?;
+        for ((acc, origin), (other, _)) in self.accs.iter_mut().zip(&other.accs) {
+            traced(acc.merge(other, &mapping, count), *origin)?;
         }
         Ok(added)
     }
@@ -1328,16 +1372,12 @@ impl State {
     /// The result: one row per group, in group order.
     fn finish(self, aggs: &Named<AggCall>, schema: &Schema) -> Result<RecordBatch> {
         let count = self.count();
-        let mut columns: Vec<ArrayRef> = match &self.converter {
-            Some(converter) => {
-                let parser = converter.parser();
-                let keys = (0..count as u32).map(|id| parser.parse(self.groups.key(id)));
-                converter.convert_rows(keys)?
-            }
+        let mut columns: Vec<ArrayRef> = match &self.format {
+            Some(format) => self.groups.into_columns(format)?,
             None => Vec::new(),
         };
-        for (acc, (_, call)) in self.accs.into_iter().zip(aggs) {
-            columns.push(canonical(acc.finish(call.ty, count)?));
+        for ((acc, origin), (_, call)) in self.accs.into_iter().zip(aggs) {
+            columns.push(canonical(traced(acc.finish(call.ty, count), origin)?));
         }
         make_batch(schema, columns, count)
     }
@@ -1345,9 +1385,6 @@ impl State {
 
 /// Marks a group that a merge leaves out.
 const SKIP: u32 = u32::MAX;
-
-/// How many batches are read before they are aggregated.
-const WINDOW: usize = 64;
 
 /// How many consecutive batches one core aggregates into a partial result.
 const RUN: usize = 4;
@@ -1362,23 +1399,22 @@ pub fn aggregate(
     aggs: &Named<AggCall>,
     schema: &Schema,
 ) -> Result<BatchIter> {
-    let converter = match keys {
+    let format = match keys {
         [] => None,
         _ => {
-            let fields = keys
-                .iter()
-                .map(|(_, key)| SortField::new(arrow_type(key.ty.dtype)));
-            Some(Arc::new(RowConverter::new(fields.collect())?))
+            let types = keys.iter().map(|(_, key)| key.ty.dtype);
+            Some(Arc::new(Format::new(types)?))
         }
     };
-    let new_state = || State::new(&converter, aggs);
+    let new_state = || State::new(&format, aggs);
     // The input is taken a window at a time, so that it is never all in memory at once. Its
     // batches are aggregated in runs, each on its own core. Runs have a fixed size: how the
     // rows are grouped into partial results, and with it the rounding of a floating-point
     // sum, must not depend on the machine.
     let mut runs: Vec<State> = Vec::new();
+    let window = RUN * rayon::current_num_threads();
     loop {
-        let batches: Vec<RecordBatch> = input.by_ref().take(WINDOW).collect::<Result<_>>()?;
+        let batches: Vec<RecordBatch> = input.by_ref().take(window).collect::<Result<_>>()?;
         if batches.is_empty() {
             break;
         }
@@ -1389,21 +1425,19 @@ pub fn aggregate(
             }
             Ok(state)
         });
-        runs.extend(aggregated.collect::<Result<Vec<_>>>()?);
+        runs.extend(in_order(aggregated.collect())?);
     }
 
     let groups: usize = runs.iter().map(|run| run.groups.len()).sum();
     let partitions = rayon::current_num_threads();
-    let batch = if groups < PARTITION_MIN || partitions == 1 {
-        let mut total = new_state()?;
-        for run in &runs {
-            total.merge(run, |_| true)?;
-        }
-        total.finish(aggs, schema)?
-    } else {
-        merge_partitioned(&runs, partitions, &new_state, aggs, schema)?
-    };
-    Ok(Box::new(std::iter::once(Ok(batch))))
+    if groups >= PARTITION_MIN && partitions > 1 {
+        return merge_partitioned(&runs, partitions, &new_state, aggs, schema);
+    }
+    let mut total = new_state()?;
+    for run in &runs {
+        total.merge(run, |_| true)?;
+    }
+    Ok(slices(total.finish(aggs, schema)?))
 }
 
 /// Merges runs that hold many groups. The groups are divided by a hash of their key, and
@@ -1416,20 +1450,20 @@ fn merge_partitioned(
     new_state: &(impl Fn() -> Result<State> + Sync),
     aggs: &Named<AggCall>,
     schema: &Schema,
-) -> Result<RecordBatch> {
+) -> Result<BatchIter> {
     let hasher = DefaultHashBuilder::default();
     let part_of: Vec<Vec<u32>> = runs
         .par_iter()
         .map(|run| {
             let ids = 0..run.groups.len() as u32;
-            let part = |id| (hasher.hash_one(run.groups.key(id)) >> 32) as usize % partitions;
+            let part = |id| (run.groups.hash(&hasher, id) >> 32) as usize % partitions;
             ids.map(|id| part(id) as u32).collect()
         })
         .collect();
 
     // For each part: its rows, and for each row where its group first appears, as the number
     // of the run and the group's id in that run.
-    let merged: Vec<(RecordBatch, Vec<u64>)> = (0..partitions as u32)
+    let merged = (0..partitions as u32)
         .into_par_iter()
         .map(|part| -> Result<(RecordBatch, Vec<u64>)> {
             let mut total = new_state()?;
@@ -1440,10 +1474,9 @@ fn merge_partitioned(
             }
             Ok((total.finish(aggs, schema)?, first_seen))
         })
-        .collect::<Result<_>>()?;
+        .collect::<Vec<_>>();
+    let merged = in_order(merged)?;
 
-    let batches: Vec<&RecordBatch> = merged.iter().map(|(batch, _)| batch).collect();
-    let all = arrow::compute::concat_batches(&batches[0].schema(), batches)?;
     let mut order: Vec<(u64, u32)> = merged
         .iter()
         .flat_map(|(_, first_seen)| first_seen)
@@ -1452,5 +1485,6 @@ fn merge_partitioned(
         .collect();
     order.par_sort_unstable();
     let rows = UInt32Array::from_iter_values(order.into_iter().map(|(_, row)| row));
-    Ok(arrow::compute::take_record_batch(&all, &rows)?)
+    let parts = Held::of(merged.into_iter().map(|(batch, _)| batch).collect())?;
+    Ok(parts.in_order_of(rows))
 }

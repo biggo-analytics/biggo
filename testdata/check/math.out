@@ -220,7 +220,7 @@ error: `between` takes a value and the two ends of a range
 42 | between(1, 2)
    | ^^^^^^^^^^^^^
 
-error: cannot apply `>=` to int and string
+error: cannot apply `>=` to int and string; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
   --> check/math.bgo:43:1
    |
 43 | between(1, "a", "b")

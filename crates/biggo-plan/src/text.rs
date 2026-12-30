@@ -1,7 +1,11 @@
 //! Text functions on single values. The engine and the virtual machine both compute with
 //! these, so a function gives the same answer on a column as on a value.
 
+use std::sync::Arc;
+
 use regex::Regex;
+
+use crate::Quoted;
 
 /// The longest string that padding may produce.
 pub const MAX_PADDED: i64 = 1_000_000;
@@ -235,24 +239,75 @@ pub fn format_exact(value: i128, scale: u32, decimals: i64, separator: &str) -> 
     written(value < 0, &whole, &fraction, separator)
 }
 
-/// The regular expression that matches what a SQL `LIKE` pattern matches: `%` stands for
-/// any run of characters, `_` for any one, and a backslash makes the next character plain.
-pub fn like(pattern: &str) -> Result<Regex, String> {
-    let mut source = String::from("(?s)^");
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '%' => source.push_str(".*"),
-            '_' => source.push('.'),
-            '\\' => match chars.next() {
-                Some(plain) => source.push_str(&regex::escape(plain.encode_utf8(&mut [0; 4]))),
-                None => return Err(format!("the pattern `{pattern}` ends in a backslash")),
-            },
-            c => source.push_str(&regex::escape(c.encode_utf8(&mut [0; 4]))),
+/// What a SQL `LIKE` pattern matches: `%` stands for any run of characters, `_` for any one,
+/// and a backslash makes the next character plain. The usual forms do not need a regular
+/// expression, which takes several times as long.
+#[derive(Clone, Debug)]
+pub enum Like {
+    /// `text%`, `%text`, `%text%`, and a pattern without a `%`.
+    Starts(Arc<str>),
+    Ends(Arc<str>),
+    Contains(Arc<str>),
+    Is(Arc<str>),
+    Other(Regex),
+}
+
+impl Like {
+    pub fn new(pattern: &str) -> Result<Like, String> {
+        // The plain texts between the runs of `%`.
+        let mut plain = vec![String::new()];
+        let mut source = String::from("(?s)^");
+        let mut any_one = false;
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            let c = match c {
+                '%' => {
+                    source.push_str(".*");
+                    plain.push(String::new());
+                    continue;
+                }
+                '_' => {
+                    source.push('.');
+                    any_one = true;
+                    continue;
+                }
+                '\\' => match chars.next() {
+                    Some(plain) => plain,
+                    None => return Err(format!("the pattern `{pattern}` ends in a backslash")),
+                },
+                c => c,
+            };
+            source.push_str(&regex::escape(c.encode_utf8(&mut [0; 4])));
+            plain.last_mut().expect("never empty").push(c);
+        }
+        let whole = plain.len() == 1;
+        let (from_start, to_end) = (!plain[0].is_empty(), !plain[plain.len() - 1].is_empty());
+        let mut parts = plain.into_iter().filter(|part| !part.is_empty());
+        let part: Arc<str> = parts.next().unwrap_or_default().into();
+        if !any_one && parts.next().is_none() {
+            return Ok(match (whole, from_start, to_end) {
+                (true, ..) => Like::Is(part),
+                (_, true, _) => Like::Starts(part),
+                (_, _, true) => Like::Ends(part),
+                _ => Like::Contains(part),
+            });
+        }
+        source.push('$');
+        let regex = Regex::new(&source);
+        regex
+            .map(Like::Other)
+            .map_err(|_| format!("`{pattern}` is too long a pattern"))
+    }
+
+    pub fn matches(&self, text: &str) -> bool {
+        match self {
+            Like::Starts(part) => text.starts_with(&**part),
+            Like::Ends(part) => text.ends_with(&**part),
+            Like::Contains(part) => text.contains(&**part),
+            Like::Is(whole) => text == &**whole,
+            Like::Other(regex) => regex.is_match(text),
         }
     }
-    source.push('$');
-    Regex::new(&source).map_err(|_| format!("`{pattern}` is too long a pattern"))
 }
 
 /// The SHA-256 digest of the bytes of `text`, as 64 hexadecimal digits, and the MD5 digest
@@ -268,67 +323,186 @@ pub fn md5(text: &str) -> String {
 }
 
 fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut text = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        for digit in [byte >> 4, byte & 0xF] {
+            text.push(char::from(b"0123456789abcdef"[usize::from(digit)]));
+        }
+    }
+    text
+}
+
+/// How many letters have to be put in, taken out, changed, or swapped with the next one to
+/// make one word of the other.
+fn distance(from: &[char], to: &[char]) -> usize {
+    let mut above: Vec<usize> = Vec::new();
+    let mut last: Vec<usize> = (0..=to.len()).collect();
+    for (row, &a) in from.iter().enumerate() {
+        let mut next = vec![row + 1];
+        for (column, &b) in to.iter().enumerate() {
+            let changed = last[column] + usize::from(a != b);
+            let mut least = changed.min(last[column + 1] + 1).min(next[column] + 1);
+            if row > 0 && column > 0 && a == to[column - 1] && b == from[row - 1] {
+                least = least.min(above[column - 1] + 1);
+            }
+            next.push(least);
+        }
+        above = std::mem::replace(&mut last, next);
+    }
+    last[to.len()]
+}
+
+/// The name among `known` that someone who wrote `name` probably meant: the same but for
+/// letter case or what stands between its words, or a slip or two away, as `totl` is from
+/// `total`. The longer the name, the more slips it may have.
+pub fn nearest<'k>(name: &str, known: impl IntoIterator<Item = &'k str>) -> Option<&'k str> {
+    let plain = |name: &str| -> Vec<char> {
+        let letters = name.chars().filter(|c| !matches!(c, '_' | '-' | ' '));
+        letters.flat_map(char::to_lowercase).collect()
+    };
+    let wanted = plain(name);
+    let slips = match wanted.len() {
+        0..=2 => 0,
+        3..=5 => 1,
+        6..=8 => 2,
+        _ => 3,
+    };
+    let near = known.into_iter().filter_map(|known| {
+        let other = plain(known);
+        // Most names are too short or too long, which is quick to see.
+        let near = wanted.len().abs_diff(other.len()) <= slips && !wanted.is_empty();
+        let away = near.then(|| distance(&wanted, &other))?;
+        (away <= slips).then_some((away, known))
+    });
+    near.min_by_key(|(away, _)| *away).map(|(_, known)| known)
 }
 
 /// The truth value that `text` spells out, in any letter case and with space around it.
 pub fn to_bool(text: &str) -> Option<bool> {
     let text = text.trim();
     let is = |words: &[&str]| words.iter().any(|word| text.eq_ignore_ascii_case(word));
-    if is(&["true", "t", "yes", "y", "1"]) {
+    if is(&["true", "t", "yes", "y", "on", "1"]) {
         Some(true)
-    } else if is(&["false", "f", "no", "n", "0"]) {
+    } else if is(&["false", "f", "no", "n", "off", "0"]) {
         Some(false)
     } else {
         None
     }
 }
 
-/// A number as people write it: with separators of thousands (`1,234.5`), a percent sign
-/// (`45%` is 0.45), or parentheses for a negative amount (`(120)`). `None` for anything else.
-pub fn parse_number(text: &str) -> Option<f64> {
-    let mut text = text.trim();
-    let mut negative = false;
-    if let Some(inner) = text
-        .strip_prefix('(')
-        .and_then(|rest| rest.strip_suffix(')'))
-    {
-        negative = true;
-        text = inner.trim();
+/// The codes of the currencies that are in use, as ISO 4217 lists them.
+const CURRENCIES: &str = "AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BGN BHD BIF BMD \
+    BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP \
+    ERN ETB EUR FJD FKP GBP GEL GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ILS INR IQD IRR ISK \
+    JMD JOD JPY KES KGS KHR KMF KPW KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK \
+    MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD OMR PAB PEN PGK PHP PKR PLN PYG \
+    QAR RON RSD RUB RWF SAR SBD SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SYP SZL THB TJS TMT TND \
+    TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV WST XAF XCD XCG XOF \
+    XPF YER ZAR ZMW ZWG";
+
+/// Whether `word` stands for a currency: a sign, which may have letters before it, as in
+/// `US$`, a code in capitals, or the Thai word for the baht.
+fn is_currency(word: &str) -> bool {
+    let sign = |c: char| matches!(c, '$' | '¢'..='¥' | '฿' | '៛' | '৳' | '\u{20a0}'..='\u{20cf}' | '﷼' | '＄' | '￡' | '￥' | '￦');
+    match word.strip_suffix(sign) {
+        Some(letters) => letters.len() <= 3 && letters.bytes().all(|b| b.is_ascii_uppercase()),
+        None => word == "บาท" || CURRENCIES.split_ascii_whitespace().any(|code| code == word),
     }
-    let percent = match text.strip_suffix('%') {
-        Some(rest) => {
-            text = rest.trim_end();
-            true
-        }
-        None => false,
+}
+
+/// The mark between the whole part of a number and its fraction that `text` names.
+pub fn decimal_mark(text: &str) -> Result<char, String> {
+    match text {
+        "." => Ok('.'),
+        "," => Ok(','),
+        _ => Err(format!(
+            "`decimal` is the mark before the fraction of a number, \".\" or \",\"; found {}",
+            Quoted(text)
+        )),
+    }
+}
+
+/// The digits of a whole number without the marks between its thousands: `1,234,567`, or
+/// `12,34,567` as in India. `None` if the marks do not stand where they should, for then they
+/// may mean something else: `12,90` is twelve and ninety hundredths to someone.
+fn ungrouped(whole: &str, decimal: char) -> Option<String> {
+    let Some(mark) = whole.chars().find(|c| !c.is_ascii_digit()) else {
+        return Some(whole.to_string());
     };
-    match text.as_bytes().first() {
-        Some(b'-') => {
-            negative = !negative;
-            text = &text[1..];
-        }
-        Some(b'+') => text = &text[1..],
-        _ => {}
-    }
-    // Only digits, separators between them, one point, and an exponent make a number: this
-    // keeps out the words that the float parser also takes, such as `inf` and `nan`.
-    let starts = text
-        .as_bytes()
-        .first()
-        .is_some_and(|byte| byte.is_ascii_digit() || *byte == b'.');
-    let plain = text
-        .bytes()
-        .all(|byte| byte.is_ascii_digit() || b",._eE+-".contains(&byte));
-    if !starts || !plain || text.contains(",,") || text.ends_with(',') {
+    let thousands = if decimal == ',' { '.' } else { ',' };
+    let spaces = [' ', '\u{a0}', '\u{2009}', '\u{202f}', '\'', '’', '_'];
+    if mark != thousands && !spaces.contains(&mark) {
         return None;
     }
-    let digits: String = text.chars().filter(|c| !matches!(c, ',' | '_')).collect();
-    let mut value: f64 = digits.parse().ok()?;
-    if percent {
-        value /= 100.0;
+    let groups: Vec<&str> = whole.split(mark).collect();
+    let (first, rest) = groups.split_first()?;
+    let (last, middle) = rest.split_last()?;
+    let of = |length: usize| middle.iter().all(|group| group.len() == length);
+    let placed = ((1..=3).contains(&first.len()) && of(3))
+        || ((1..=2).contains(&first.len()) && of(2) && mark == ',');
+    let digits = |group: &&str| group.bytes().all(|byte| byte.is_ascii_digit());
+    let fits = placed && last.len() == 3 && !first.starts_with('0') && groups.iter().all(digits);
+    fits.then(|| groups.concat())
+}
+
+/// A number as people write it: with marks between its thousands (`1,234.5`), a percent sign
+/// (`45%` is 0.45), the sign or the code of a currency, and for a negative amount a minus on
+/// either side or parentheses (`(120)`). `decimal` is the mark before the fraction. `None`
+/// for anything else.
+pub fn parse_number(text: &str, decimal: char) -> Option<f64> {
+    let (mut text, mut negative) = (text.trim(), false);
+    let (mut signed, mut unit, mut percent) = (false, false, false);
+    // What stands around the number, from the outside in, and each of it once.
+    loop {
+        let bare = if let Some(rest) = text.strip_prefix('(').filter(|_| !signed) {
+            (signed, negative) = (true, true);
+            rest.strip_suffix(')')?
+        } else if let Some(rest) = text.strip_prefix(['-', '−', '+']).filter(|_| !signed) {
+            (signed, negative) = (true, !text.starts_with('+'));
+            rest
+        } else if let Some(rest) = text.strip_suffix(['-', '−']).filter(|_| !signed) {
+            (signed, negative) = (true, true);
+            rest
+        } else if let Some(rest) = text.strip_suffix('%').filter(|_| !unit) {
+            (unit, percent) = (true, true);
+            rest
+        } else if !unit && text.contains(|c: char| c.is_ascii_digit()) {
+            let digit = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '−' | '+');
+            let start = text.find(digit).unwrap_or(0);
+            let end = text.rfind(digit).map_or(text.len(), |last| {
+                last + text[last..].chars().next().map_or(0, char::len_utf8)
+            });
+            let (before, after) = (text[..start].trim(), text[end..].trim());
+            let word = match (before.is_empty(), after.is_empty()) {
+                (true, true) => break,
+                (false, true) => before,
+                (true, false) => after,
+                (false, false) => return None,
+            };
+            if !is_currency(word) {
+                return None;
+            }
+            unit = true;
+            &text[start..end]
+        } else {
+            break;
+        };
+        text = bare.trim();
     }
-    Some(if negative { -value } else { value })
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, exponent.parse::<i32>().ok()?),
+        None => (text, 0),
+    };
+    let (whole, fraction) = mantissa.split_once(decimal).unwrap_or((mantissa, ""));
+    if !fraction.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let whole = ungrouped(whole, decimal)?;
+    let exponent = exponent.checked_sub(if percent { 2 } else { 0 })?;
+    // The words that are floats too, such as `inf`, have not come this far.
+    let value: f64 = format!("{whole}.{fraction}e{exponent}").parse().ok()?;
+    let value = if negative { -value } else { value };
+    value.is_finite().then_some(value)
 }
 
 /// Compiles a regular expression. The error says what is wrong with `pattern` on one line.
@@ -368,6 +542,129 @@ pub fn regex_extract<'t>(regex: &Regex, text: &'t str, group: usize) -> Option<&
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbers_are_read_as_people_write_them() {
+        let good = [
+            ("1,234.50", 1234.5),
+            ("1234.5", 1234.5),
+            ("1,234,567", 1_234_567.0),
+            ("12,34,567.8", 1_234_567.8),
+            ("1 234.50", 1234.5),
+            ("1\u{a0}234\u{a0}567", 1_234_567.0),
+            ("1'234.50", 1234.5),
+            ("1_000", 1000.0),
+            (".5", 0.5),
+            ("5.", 5.0),
+            ("1.5e3", 1500.0),
+            ("1e3", 1000.0),
+            ("45%", 0.45),
+            ("33.3 %", 0.333),
+            ("(120)", -120.0),
+            ("-120", -120.0),
+            ("−120", -120.0),
+            ("1,234.50-", -1234.5),
+            ("+7", 7.0),
+            ("$5.00", 5.0),
+            ("-$5.00", -5.0),
+            ("$-5.00", -5.0),
+            ("($5.00)", -5.0),
+            ("฿1,234.50", 1234.5),
+            ("1,500 บาท", 1500.0),
+            ("US$ 12", 12.0),
+            ("THB 1,500", 1500.0),
+            ("1,500.25 THB", 1500.25),
+            (" 17 ", 17.0),
+        ];
+        for (text, value) in good {
+            assert_eq!(parse_number(text, '.'), Some(value), "{text}");
+        }
+        let bad = [
+            "",
+            "-",
+            ".",
+            "%",
+            "()",
+            "1,",
+            "1,,2",
+            "1.2.3",
+            "12abc",
+            "12 kg",
+            "twelve",
+            "inf",
+            "nan",
+            "12,90",
+            "7,5",
+            "0,99",
+            "0,123",
+            "1.234,50",
+            "1.5,5",
+            "1,234.5,6",
+            "1,,234",
+            ",234",
+            "1,234,",
+            "1,2345",
+            "1 2",
+            "--5",
+            "(-5)",
+            "(5",
+            "5)",
+            "$5 THB",
+            "top 10",
+            "5%%",
+            "1e",
+            "e5",
+            "1e999",
+            "0x10",
+            "1/2",
+            "2026-01-05",
+            "٣",
+        ];
+        for text in bad {
+            assert_eq!(parse_number(text, '.'), None, "{text}");
+        }
+        let comma = [
+            ("1.234,50", 1234.5),
+            ("12,90", 12.9),
+            ("7,5", 7.5),
+            ("1.000,00", 1000.0),
+            ("1 234,50 €", 1234.5),
+            ("1.234.567", 1_234_567.0),
+            ("-12,5 %", -0.125),
+        ];
+        for (text, value) in comma {
+            assert_eq!(parse_number(text, ','), Some(value), "{text}");
+        }
+        for text in ["1,234.50", "12.90", "1.234,50,1"] {
+            assert_eq!(parse_number(text, ','), None, "{text}");
+        }
+        assert_eq!(decimal_mark(","), Ok(','));
+        assert!(decimal_mark(";").is_err());
+    }
+
+    #[test]
+    fn a_name_with_a_slip_in_it_is_found() {
+        let known = [
+            "id",
+            "total",
+            "invoice_no",
+            "Customer Name",
+            "ราคา",
+            "units",
+        ];
+        let nearest = |name| nearest(name, known);
+        assert_eq!(nearest("totl"), Some("total"));
+        assert_eq!(nearest("toatl"), Some("total"));
+        assert_eq!(nearest("Total"), Some("total"));
+        assert_eq!(nearest("customer_name"), Some("Customer Name"));
+        assert_eq!(nearest("invoiceno"), Some("invoice_no"));
+        assert_eq!(nearest("invoice_num"), Some("invoice_no"));
+        assert_eq!(nearest("ID"), Some("id"));
+        assert_eq!(nearest("ราค"), Some("ราคา"));
+        for far in ["ie", "price", "", "_", "unit_price"] {
+            assert_eq!(nearest(far), None, "{far}");
+        }
+    }
 
     #[test]
     fn substrings_count_characters() {
@@ -469,7 +766,7 @@ mod tests {
 
     #[test]
     fn like_patterns_match_whole_strings() {
-        let matches = |pattern: &str, text: &str| like(pattern).unwrap().is_match(text);
+        let matches = |pattern: &str, text: &str| Like::new(pattern).unwrap().matches(text);
         assert!(matches("wid%", "widget"));
         assert!(!matches("wid%", "a widget"));
         assert!(matches("%get", "widget"));
@@ -480,26 +777,47 @@ mod tests {
         assert!(matches("a.b", "a.b"));
         assert!(!matches("a.b", "axb"));
         assert!(matches("%", "two\nlines"));
-        assert!(like("oops\\").is_err());
+        assert!(Like::new("oops\\").is_err());
+
+        // The forms that need no regular expression match what one would.
+        let texts = [
+            "", "a", "ab", "ba", "aba", "xay", "a%", "%a", "x%", "\na\n", "ก", "กa", "aa",
+        ];
+        for pattern in [
+            "", "%", "%%", "a", "a%", "%a", "%a%", "a%%", "%%a", "a%a", "%a%a%", "_", "_a", "a_%",
+            "a\\%", "\\%a", "%\\%%", "ก%", "%ก",
+        ] {
+            let slow = format!("{pattern}%").replace("%%", "%");
+            let regex = |pattern: &str| {
+                let mut source = String::from("(?s)^");
+                let mut plain = false;
+                for c in pattern.chars() {
+                    match c {
+                        '%' if !plain => source.push_str(".*"),
+                        '_' if !plain => source.push('.'),
+                        '\\' if !plain => {
+                            plain = true;
+                            continue;
+                        }
+                        c => source.push_str(&regex::escape(&c.to_string())),
+                    }
+                    plain = false;
+                }
+                Regex::new(&(source + "$")).unwrap()
+            };
+            for text in texts {
+                for pattern in [pattern, &slow] {
+                    let expected = regex(pattern).is_match(text);
+                    assert_eq!(matches(pattern, text), expected, "{pattern:?} {text:?}");
+                }
+            }
+        }
     }
 
     #[test]
-    fn numbers_are_read_as_people_write_them() {
-        assert_eq!(parse_number("1,234.50"), Some(1234.5));
-        assert_eq!(parse_number(" 45% "), Some(0.45));
-        assert_eq!(parse_number("(120)"), Some(-120.0));
-        assert_eq!(parse_number("-1,000"), Some(-1000.0));
-        assert_eq!(parse_number("(-5)"), Some(5.0));
-        assert_eq!(parse_number("+7"), Some(7.0));
-        assert_eq!(parse_number(".5"), Some(0.5));
-        assert_eq!(parse_number("1e3"), Some(1000.0));
-        assert_eq!(parse_number("1_000"), Some(1000.0));
-        for bad in [
-            "", "abc", "12abc", "nan", "inf", "1,,2", "1,", "%", "--1", "1.2.3", "()",
-        ] {
-            assert_eq!(parse_number(bad), None, "{bad:?}");
-        }
+    fn truth_values_are_read_as_people_write_them() {
         assert_eq!(to_bool(" Yes "), Some(true));
+        assert_eq!(to_bool("on"), Some(true));
         assert_eq!(to_bool("FALSE"), Some(false));
         assert_eq!(to_bool("0"), Some(false));
         assert_eq!(to_bool("2"), None);

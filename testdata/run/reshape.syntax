@@ -3,7 +3,7 @@
 (let wide
   (|> sales
     (call group product)
-    (call pivot region (list "north" "south") (call sum qty))
+    (call pivot region (list "north" "south") (call sum qty) (others: null))
     (call sort product)))
 (call print wide)
 (call print
@@ -14,11 +14,19 @@
     (call pivot product
       (list "widget" "gadget")
       (rows: (call count))
-      (best: (call max price)))
+      (best: (call max price))
+      (others: "rest"))
     (call sort month)))
+(let regions (list "north" "south" "east" "west"))
+(call print (|> sales (call pivot region regions (call count))))
 (call print
-  (|> sales (call pivot region (list "north" "south" "west") (call count))))
-(call print (|> sales (call pivot qty (list 0 5) (call mean price))))
+  (|> sales (call pivot qty (list 0 5) (call mean price) (others: "other"))))
+(let some
+  (|> sales
+    (call derive (region: (if (== region "south") (block null) (block region))))))
+(call print
+  (|> some
+    (call pivot region (list "north" "east") (call sum qty) (others: "unknown"))))
 (let people
   (call from_rows
     (list

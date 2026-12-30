@@ -4,7 +4,8 @@ Editor support for biggo programs (`.bgo` files):
 
 - syntax highlighting, bracket matching, and `//` comment toggling
 - errors as you type, from the same checker that `biggo check` runs
-- the type of the expression under the cursor on hover — for a table, its columns
+- the type of the expression under the cursor on hover — for a table, its columns — in a file with
+  errors too
 - completion as you type, also on a line that is not finished: the columns of the table at
   that point in a pipeline (those that `derive`, `agg` and `join` gave it among them), the
   fields of a record after `.`, the variables, functions and types in scope, the built-in
@@ -19,8 +20,8 @@ always agree.
 
 ## Install
 
-The extension needs `biggo` itself. Build it from the root of this repository and put it on
-your `PATH`:
+The extension needs `biggo` itself. [Install a release](../../README.md#getting-started), or build
+it from the root of this repository and put it on your `PATH`:
 
 ```sh
 cargo build --release

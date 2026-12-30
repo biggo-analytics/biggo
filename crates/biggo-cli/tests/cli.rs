@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
 
 use biggo_syntax::shown_path;
@@ -118,18 +118,42 @@ fn rejects_bad_usage() {
     let (_, stderr, code) = biggo(&["run"], "");
     assert!(stderr.starts_with("biggo run: expected a file"), "{stderr}");
     assert_eq!(code, Some(2));
-    let (_, stderr, code) = biggo(&["check", "a.bgo", "b.bgo"], "");
+    let (_, stderr, code) = biggo(&["check"], "");
     assert!(
-        stderr.starts_with("biggo check: expected exactly one file"),
+        stderr.starts_with("biggo check: expected at least one file"),
         "{stderr}"
     );
     assert_eq!(code, Some(2));
     let (_, stderr, code) = biggo(&["frobnicate"], "");
     assert!(
-        stderr.starts_with("biggo: unknown command `frobnicate`"),
+        stderr
+            .starts_with("biggo: unknown command `frobnicate`\n\nusage: biggo <command> [args]\n"),
         "{stderr}"
     );
     assert_eq!(code, Some(2));
+    let known = [
+        ("chek", "did you mean `check`?"),
+        (
+            "testdata/sales.bgo",
+            "a program is run with `biggo run testdata/sales.bgo`",
+        ),
+    ];
+    for (command, advice) in known {
+        let (_, stderr, code) = biggo(&[command], "");
+        let expected = format!("biggo: unknown command `{command}`; {advice}\n");
+        assert_eq!((stderr, code), (expected, Some(2)));
+    }
+}
+
+#[test]
+fn the_usage_is_the_one_in_the_documentation() {
+    let (usage, stderr, code) = biggo(&["help"], "");
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    assert!(snapshot("docs/07-tools.md").contains(&usage), "{usage}");
+    for asked in [&["run", "--help"][..], &["fmt", "-h"], &["help", "check"]] {
+        let answer = biggo(asked, "");
+        assert_eq!(answer, (usage.clone(), String::new(), Some(0)), "{asked:?}");
+    }
 }
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -138,12 +162,37 @@ fn snapshot(path: &str) -> String {
     std::fs::read_to_string(format!("{ROOT}/{path}")).unwrap()
 }
 
+/// A directory for the files of one test, which goes when the test has passed.
+struct Scratch(std::path::PathBuf);
+
+impl std::ops::Deref for Scratch {
+    type Target = std::path::Path;
+
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for Scratch {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
 /// A fresh directory for the files of one test.
-fn scratch(name: &str) -> std::path::PathBuf {
+fn scratch(name: &str) -> Scratch {
     let dir = std::env::temp_dir().join(format!("biggo-test-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    Scratch(dir)
 }
 
 #[test]
@@ -162,6 +211,147 @@ fn explain_prints_plans_without_running() {
         (stdout, stderr.as_str(), code),
         (snapshot("testdata/sales.plan"), "", Some(0))
     );
+}
+
+#[test]
+fn explain_runs_what_the_program_goes_on_with() {
+    let folder = scratch("explain-needed");
+    let program = folder.join("p.bgo");
+    let source = "\
+let t = from_rows([{ id: 1, qty: 5 }, { id: 2, qty: 12 }])
+let top = to_rows(t |> agg(most = max(qty)))[0].most ?? 0
+assert(100 / count(t) == 50.0)
+print(t |> where(qty == top) |> select(id))
+write_csv(t, \"out.csv\")
+";
+    std::fs::write(&program, source).unwrap();
+    let (stdout, stderr, code) = biggo(&["explain", program.to_str().unwrap()], "");
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    // The last plans know what the query before them gave.
+    assert_eq!(stdout.matches("optimized plan:").count(), 4, "{stdout}");
+    assert!(stdout.contains("Filter: qty == 12"), "{stdout}");
+    assert!(!folder.join("out.csv").exists());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A program that is stopped takes the file with it that it has not finished.
+#[test]
+#[cfg(unix)]
+fn a_stopped_program_leaves_no_file() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    let folder = scratch("stopped");
+    let program = folder.join("p.bgo");
+    let source = "\
+let few = from_rows(map(range(0, 3000), fn(i) { { k: 1, i: i } }))
+write_csv(join(few, few |> select(k, j = i), on = k), \"out.csv\")
+";
+    std::fs::write(&program, source).unwrap();
+    let partial = || {
+        let mut entries = std::fs::read_dir(&folder).unwrap();
+        entries.any(|entry| entry.unwrap().path().extension() == Some("partial".as_ref()))
+    };
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_biggo"));
+        command.args(["run", program.to_str().unwrap()]);
+        // Whoever runs the tests in the background may have them ignore Ctrl-C.
+        let heed = move || {
+            // SAFETY: the call takes a signal and one of its two standard answers.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+            Ok(())
+        };
+        // SAFETY: a process that has just been split off may call `signal`.
+        let mut child = unsafe { command.pre_exec(heed) }.spawn().unwrap();
+        while !partial() {
+            let ended = child.try_wait().unwrap();
+            assert!(ended.is_none(), "it ended on its own: {ended:?}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // SAFETY: the process is a child of this one that has not been waited for.
+        unsafe { libc::kill(child.id() as i32, signal) };
+        assert_eq!(child.wait().unwrap().signal(), Some(signal));
+        assert!(!partial() && !folder.join("out.csv").exists());
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// An editor reads the imports of every file that is opened in it.
+#[test]
+#[cfg(unix)]
+fn only_a_file_of_some_size_is_imported() {
+    let folder = scratch("imports");
+    let program = folder.join("p.bgo");
+    let check = |target: &str| {
+        std::fs::write(&program, format!("import \"{target}\"\n")).unwrap();
+        biggo(&["check", program.to_str().unwrap()], "").1
+    };
+    let refused = check("/dev/zero");
+    assert!(
+        refused.contains("cannot read `/dev/zero`: it is not a file"),
+        "{refused}"
+    );
+    assert!(check(".").contains("it is not a file"));
+    let large = std::fs::File::create(folder.join("large.bgo")).unwrap();
+    large.set_len(17 << 20).unwrap();
+    assert!(check("large.bgo").contains("it is larger than 16 MB"));
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// As in `biggo parse x.bgo | head`, where the reader has seen enough.
+#[test]
+fn an_output_that_nobody_reads_is_no_mistake() {
+    let folder = scratch("unread");
+    let long = |line: fn(usize) -> String| (0..5000).map(line).collect::<String>();
+    let right = folder.join("right.bgo");
+    std::fs::write(&right, long(|n| format!("let value_{n} = {n}\n"))).unwrap();
+    let wrong = folder.join("wrong.bgo");
+    std::fs::write(&wrong, long(|n| format!("let value_{n} = \"a\" + {n}\n"))).unwrap();
+    let prints = folder.join("prints.bgo");
+    let program = "each(range(0, 100000), fn(n) { print(n) })\n";
+    std::fs::write(&prints, program).unwrap();
+    for (command, file) in [
+        ("parse", &right),
+        ("check", &wrong),
+        ("run", &wrong),
+        ("run", &prints),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_biggo"))
+            .args([command, file.to_str().unwrap()])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut rest = String::new();
+        if file == &wrong {
+            drop(child.stderr.take());
+            child.stdout.take().unwrap().read_to_string(&mut rest)
+        } else {
+            drop(child.stdout.take());
+            child.stderr.take().unwrap().read_to_string(&mut rest)
+        }
+        .unwrap();
+        let code = child.wait().unwrap().code();
+        assert_eq!((rest.as_str(), code), ("", Some(1)), "{command}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The threads that share the rows of a query have less room for deep expressions than the one
+/// that the program runs on. A test of a library would have neither.
+#[test]
+fn a_long_sum_fits_on_every_thread() {
+    let folder = scratch("long-sum");
+    for file in 0..8 {
+        let rows = "1\n2\n".repeat(20);
+        std::fs::write(folder.join(format!("{file}.csv")), format!("x\n{rows}")).unwrap();
+    }
+    let sum = vec!["x"; 9000].join(" + ");
+    let program =
+        format!("print(to_rows(read_csv<{{ x: int }}>(\"*.csv\") |> agg(s = sum({sum}))))\n");
+    std::fs::write(folder.join("p.bgo"), program).unwrap();
+    let (stdout, stderr, code) = biggo(&["run", folder.join("p.bgo").to_str().unwrap()], "");
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    assert_eq!(stdout, format!("[{{s: {}}}]\n", 9000 * 60 * 8));
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 #[test]
@@ -184,6 +374,53 @@ fn check_reports_type_errors() {
 }
 
 #[test]
+fn check_and_fmt_take_files_and_folders() {
+    let dir = scratch("folders");
+    let files = [
+        ("good.bgo", "print(1)\n"),
+        ("notes.txt", "not a program"),
+        ("lib/bad.bgo", "print(nope)\n"),
+        ("lib/.old/bad.bgo", "print(nope)\n"),
+        ("target/bad.bgo", "print(nope)\n"),
+        ("untidy.bgo", "print( 2 )\n"),
+    ];
+    for (name, text) in files {
+        let path = dir.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let folder = shown_path(&dir);
+    let errors = |stderr: &str| {
+        let errors = stderr.lines().filter(|line| line.contains(" error in "));
+        errors.map(String::from).collect::<Vec<_>>()
+    };
+
+    let (_, stderr, code) = biggo(&["check", &folder], "");
+    let bad = format!("1 error in {folder}/lib/bad.bgo");
+    assert_eq!((errors(&stderr), code), (vec![bad.clone()], Some(1)));
+    // The files after a bad one are checked too.
+    let (bad_file, good) = (
+        format!("{folder}/lib/bad.bgo"),
+        format!("{folder}/good.bgo"),
+    );
+    let (_, stderr, code) = biggo(&["check", &bad_file, &good, &bad_file], "");
+    assert_eq!((errors(&stderr), code), (vec![bad.clone(), bad], Some(1)));
+
+    let untidy = format!("{folder}/untidy.bgo");
+    let (stdout, _, code) = biggo(&["fmt", "--check", &folder], "");
+    assert_eq!((stdout, code), (format!("{untidy}\n"), Some(1)));
+    let (stdout, stderr, code) = biggo(&["fmt", &folder], "");
+    assert_eq!((&*stdout, &*stderr, code), ("", "", Some(0)));
+    assert_eq!(std::fs::read_to_string(&untidy).unwrap(), "print(2)\n");
+
+    let empty = format!("{folder}/empty");
+    std::fs::create_dir(&empty).unwrap();
+    let (_, stderr, code) = biggo(&["check", &empty], "");
+    let nothing = format!("biggo check: no `.bgo` file in {empty}\n");
+    assert_eq!((stderr, code), (nothing, Some(0)));
+}
+
+#[test]
 fn repl_shows_tables_and_types_stay_checked() {
     let session = "\
 type Sale = { region: string, qty: int }
@@ -199,15 +436,15 @@ sales |> count()
 +--------+-------+
 | region | units |
 +--------+-------+
-| east   | 7     |
-| north  | 21    |
-| south  | 17    |
+| east   |     7 |
+| north  |    21 |
+| south  |    17 |
 +--------+-------+
 10
 "
     );
     assert!(
-        stderr.starts_with("error: cannot apply `>` to int and string\n"),
+        stderr.starts_with("error: cannot apply `>` to int and string; "),
         "{stderr}"
     );
     assert_eq!(code, Some(0));
@@ -251,7 +488,7 @@ fn fmt_rewrites_files_and_check_lists_them() {
     // A file with syntax errors is reported and left alone.
     let (_, stderr, code) = biggo(&["fmt", broken], "");
     assert!(
-        stderr.starts_with("error: expected an expression, found end of file"),
+        stderr.starts_with("error: this `(` is never closed"),
         "{stderr}"
     );
     assert_eq!(code, Some(1));
@@ -302,11 +539,54 @@ fn build_makes_a_standalone_executable() {
 }
 
 #[test]
+fn build_replaces_only_what_it_made() {
+    let dir = scratch("build-over");
+    let build = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_biggo"))
+            .current_dir(&dir)
+            .arg("build")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        (stderr, output.status.code())
+    };
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    // The executable would have the name of the program.
+    std::fs::write(dir.join("report"), "print(1)\n").unwrap();
+    let message = "biggo: report is part of the program; name another file for the executable \
+                   with `-o`\n";
+    assert_eq!(build(&["report"]), (message.to_string(), Some(1)));
+    assert_eq!(
+        build(&["report", "-o", "report"]),
+        (message.to_string(), Some(1))
+    );
+    assert_eq!(read("report"), b"print(1)\n");
+    // Or that of another file.
+    std::fs::write(dir.join("sales.bgo"), "print(1)\n").unwrap();
+    std::fs::write(dir.join("sales"), "keep me\n").unwrap();
+    let message = "biggo: sales is there already, and `biggo build` did not make it; name the \
+                   file for the executable with `-o`\n";
+    assert_eq!(build(&["sales.bgo"]), (message.to_string(), Some(1)));
+    assert_eq!(read("sales"), b"keep me\n");
+    // A name that is given is meant, and an executable of an earlier time makes room.
+    assert_eq!(
+        build(&["sales.bgo", "-o", "sales"]),
+        (String::new(), Some(0))
+    );
+    std::fs::write(dir.join("sales.bgo"), "print(2)\n").unwrap();
+    assert_eq!(build(&["sales.bgo"]), (String::new(), Some(0)));
+    let output = Command::new(dir.join("sales")).output().unwrap();
+    assert_eq!(output.stdout, b"2\n");
+}
+
+#[test]
 fn lsp_answers_an_editor() {
     let frame = |body: &str| format!("Content-Length: {}\r\n\r\n{body}", body.len());
     let input = frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
         + &frame(r#"{"jsonrpc":"2.0","method":"exit"}"#);
-    let (stdout, stderr, code) = biggo(&["lsp"], &input);
+    // This is how the client library of VS Code starts it.
+    let (stdout, stderr, code) = biggo(&["lsp", "--stdio"], &input);
     assert!(
         stdout.contains(r#""documentFormattingProvider":true"#),
         "{stdout}"
@@ -702,6 +982,16 @@ fn help_describes_a_builtin_function() {
         "{stderr}"
     );
     assert_eq!((stdout.as_str(), code), ("", Some(1)));
+
+    let (stdout, _, code) = biggo(&["help", "??"], "");
+    let entry = "Keywords and operators:\n  a ?? b\n    a if it is not null, otherwise b\n";
+    assert!(stdout.starts_with(entry) && code == Some(0), "{stdout}");
+    let (stdout, _, code) = biggo(&["help", "--list", "window"], "");
+    let entry = "Window function:\n  row_number()\n";
+    assert!(stdout.starts_with(entry) && code == Some(0), "{stdout}");
+    let (_, stderr, code) = biggo(&["help", "--list", "colours"], "");
+    let answer = "biggo help: there is no group `colours`; the groups are ";
+    assert!(stderr.starts_with(answer) && code == Some(1), "{stderr}");
 }
 
 /// `biggo help` knows every function that the checker does.
@@ -727,6 +1017,9 @@ let t = from_rows([{ a: 1, b: \"x\" }])
 :wat
 :help nonesuch
 y
+let qty = 5
+:reset
+from_rows([{ qty: 7 }]) |> where(qty > 6) |> count()
 :quit
 print(\"not reached\")
 ";
@@ -739,7 +1032,8 @@ string:
   ends_with(s, part)
 ";
     assert!(stdout.starts_with(shown), "{stdout}");
-    assert!(!stdout.contains("not reached"), "{stdout}");
+    // Without `:reset`, `qty` would be a column and a variable.
+    assert!(stdout.ends_with("\n1\n"), "{stdout}");
     let complaints = "\
 `:type` takes one expression
 `:type` takes an expression, as in `:type 1 + 2`
@@ -756,6 +1050,13 @@ error: undefined name `y`
     // Asking for a type defines nothing: `y` is still unknown afterwards.
     assert!(stderr.starts_with(complaints), "{stderr}");
     assert_eq!(code, Some(0));
+
+    // The words of other languages work too, until the session gives them a meaning.
+    let (stdout, stderr, code) = biggo(&["repl"], "help\nexit()\nprint(\"not reached\")\n");
+    assert!(stdout.starts_with(":help ") && !stdout.contains("not reached"));
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    let (stdout, stderr, code) = biggo(&["repl"], "let quit = 5\nquit\nquit + 1\n");
+    assert_eq!((&*stdout, &*stderr, code), ("5\n6\n", "", Some(0)));
 }
 
 /// Runs a one-line program from the root of the project and gives what it wrote as an error.
@@ -803,7 +1104,8 @@ fn files_that_do_not_fit_their_options_are_explained() {
         (
             format!("print(read_json<{{ id: int }}>(\"{data}/bad_array.json\"))"),
             format!(
-                "error: {data}/bad_array.json: every item must be one JSON object, but one is 5"
+                "error: {data}/bad_array.json, item 2: every item must be one JSON object, but this \
+                 one is 5"
             ),
         ),
         (
@@ -821,8 +1123,10 @@ fn files_that_do_not_fit_their_options_are_explained() {
             format!("error: {data}/book.xlsx has no sheet \"Nope\"; its sheets are Sales, Plain, สาขา, Block"),
         ),
         (
-            format!("print(read_excel<{{ id: int }}>(\"{data}/book.xlsx\", range = \"B:F\"))"),
-            "error: `range` names the first and the last cell of a block, as in \"B3:F200\"; found \"B:F\"".to_string(),
+            format!("print(read_excel<{{ id: int }}>(\"{data}/book.xlsx\", range = \"F:B\"))"),
+            "error: `range` names the first and the last cell of a block, as in \"B3:F200\", or its \
+             first and last column, as in \"B:F\"; found \"F:B\""
+                .to_string(),
         ),
         (
             format!("print(read_excel<{{ id: int }}>(\"{data}/missing.xlsx\"))"),
@@ -837,12 +1141,15 @@ fn files_that_do_not_fit_their_options_are_explained() {
         ),
         (
             format!("print(read_excel<{{ id: int, branch: int }}>(\"{data}/book.xlsx\", skip = 3))"),
-            format!("error: column `branch` of {data}/book.xlsx: cannot read 'north' as an int"),
+            format!(
+                "error: {data}/book.xlsx, sheet \"Sales\", cell B5: cannot read 'north' as an int \
+                 for column `branch`"
+            ),
         ),
         (
             format!("print(read_excel<{{ id: int, units: int }}>(\"{data}/book.xlsx\", skip = 3))"),
             format!(
-                "error: column `units` of {data}/book.xlsx has missing values, \
+                "error: {data}/book.xlsx, sheet \"Sales\", cell C6: column `units` has no value, \
                  but is declared `int`; declare it `int?`"
             ),
         ),
@@ -859,7 +1166,7 @@ fn files_that_do_not_fit_their_options_are_explained() {
         ),
         (
             "write_excel(from_rows([{ a: 1 }]), \"target/never.xlsx\", sheet = \"a/b\")".to_string(),
-            "error: a sheet cannot be named \"a/b\": a name has 1 to 31 characters, and none of [ ] : * ? / \\"
+            "error: a sheet cannot be named \"a/b\": a name has 1 to 31 characters, none of them [ ] : * ? / \\, and no ' at either end"
                 .to_string(),
         ),
     ];
@@ -892,15 +1199,18 @@ fn infer_writes_the_row_type_of_a_file() {
         "",
     );
     let expected = "\
+// \"NA\" and \"-\" seem to stand for missing values, and `nulls` names them; \
+that makes null of them in `region`, `note` too
 type ReportTitle = {
   id: int,
-  region: string,
-  units: string?,
-  price: string,
+  region: string?,
+  units: int?,
+  price: float?,
   note: string?,
 }
 
-let report_title = read_csv<ReportTitle>(\"testdata/run/data/report_title.csv\", skip = 3)
+let report_title = read_csv<ReportTitle>(\"testdata/run/data/report_title.csv\", skip = 3, \
+nulls = [\"NA\", \"-\"])
 ";
     assert_eq!(
         (stdout.as_str(), stderr.as_str(), code),
@@ -979,7 +1289,7 @@ let items = read_json<Items>(\"testdata/run/data/items.json\")
     assert_eq!(code, Some(1));
     let (_, stderr, code) = biggo(&["infer"], "");
     assert!(
-        stderr.starts_with("biggo infer: expected one file\n\nusage: biggo infer"),
+        stderr.starts_with("biggo infer: expected a file\n\nusage: biggo infer"),
         "{stderr}"
     );
     assert_eq!(code, Some(2));
@@ -1068,6 +1378,171 @@ fn what_infer_writes_runs() {
     );
 }
 
+/// What `infer` says of columns that no type reads as they are is what a program can call.
+#[test]
+fn what_infer_says_of_a_column_reads_it() {
+    let dir = scratch("infer-calls");
+    let run = |args: &[&str]| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_biggo"));
+        let output = command.args(args).current_dir(&dir).output().unwrap();
+        let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+        (text(output.stdout), text(output.stderr))
+    };
+    std::fs::create_dir(dir.join("orders")).unwrap();
+    let january = "id,paid,share,open,qty\n1,13/01/2026,12.5%,Yes,5\n2,N/A,3%,No,TBD\n";
+    let february = "qty,id,paid,share,open,note\n7,3,05/02/2026,100%,No,x\n8,4,14/02/2026,0%,No,\n";
+    std::fs::write(dir.join("orders/2026-01.csv"), january).unwrap();
+    std::fs::write(dir.join("orders/2026-02.csv"), february).unwrap();
+    let (program, stderr) = run(&["infer", "orders/*.csv"]);
+    let expected = "\
+// 2 files match, and the types are those that fit all of them
+// `note` is not in orders/2026-01.csv, and is left out
+// `paid` holds dates written like 13/01/2026: parse_date(paid, \"%d/%m/%Y\") reads them
+// `share` holds numbers written like 12.5%: parse_number(share) reads that one as 0.125
+// `open` holds truth values written like Yes: to_bool(open) reads them
+// `qty` is an int but for \"TBD\" in orders/2026-01.csv, line 3: \
+try_to_int(qty) makes null of that
+// \"N/A\" seems to stand for a missing value, and `nulls` names it
+type Orders = {
+  id: int,
+  paid: string?,
+  share: string,
+  open: string,
+  qty: string,
+}
+
+let orders = read_csv<Orders>(\"orders/*.csv\", nulls = [\"N/A\"])
+";
+    assert_eq!((program.as_str(), stderr.as_str()), (expected, ""));
+    let calls = "\
+orders
+  |> derive(paid = parse_date(paid, \"%d/%m/%Y\"), share = parse_number(share),
+            open = to_bool(open), qty = try_to_int(qty))
+  |> agg(last = max(paid), share = sum(share), open = count_if(open), qty = sum(qty))
+  |> print()
+";
+    let (stdout, stderr) = run(&["run", "-e", &format!("{program}{calls}")]);
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("| 2026-02-14 | 1.155 |    1 |  20 |"),
+        "{stdout}"
+    );
+
+    // What stands for a missing value can be named, and hides no type then.
+    let (program, _) = run(&["infer", "orders/2026-01.csv", "--nulls", "TBD,x"]);
+    assert!(
+        program.contains("  qty: int?,\n") && program.contains("nulls = [\"TBD\", \"x\", \"N/A\"]"),
+        "{program}"
+    );
+
+    // One call reads files of one kind only.
+    std::fs::write(dir.join("orders/2026-03.csv"), "id;paid\n5;1\n").unwrap();
+    let (stdout, stderr) = run(&["infer", "orders/*.csv"]);
+    assert!(
+        stdout.is_empty()
+            && stderr.contains(
+                "orders/2026-01.csv has \",\" between its columns, and orders/2026-03.csv has \";\""
+            ),
+        "{stderr}"
+    );
+    let (_, stderr) = run(&["infer", "orders/2027*.csv"]);
+    assert_eq!(stderr, "biggo infer: no file matches orders/2027*.csv\n");
+}
+
+/// The names in a data file are written by whoever made the file. However odd they are, the
+/// program that `infer` prints reads the file, and holds nothing that the file wrote as code.
+#[test]
+fn what_infer_writes_holds_no_code_of_the_file() {
+    let dir = scratch("infer-names");
+    let names = [
+        "x`: int }\nprint(\"code from the header\")\ntype Z = { `y",
+        "in",
+        "type",
+        "2nd half",
+        "ยอดขายที่ปิด",
+        "a\\b",
+        "say \"hi\"",
+        "tab\there",
+        "// not a comment",
+        "\u{202e}reversed",
+    ];
+    let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+    let header: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+    let values: Vec<String> = (1..=names.len()).map(|value| value.to_string()).collect();
+    let csv = format!("{}\n{}\n", header.join(","), values.join(","));
+    std::fs::write(dir.join("ที่ มา.csv"), csv).unwrap();
+    let json = |text: &str| {
+        let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+        text.replace('\n', "\\n").replace('\t', "\\t")
+    };
+    let entries = names.iter().zip(&values);
+    let entries: Vec<String> = entries
+        .map(|(name, value)| format!("\"{}\": {value}", json(name)))
+        .collect();
+    // A value that has no type in the language is told of in a comment, by its name.
+    let list = "x\nprint(\"from a comment\")\n//";
+    let object = format!("[{{{}, \"{}\": [1]}}]", entries.join(", "), json(list));
+    std::fs::write(dir.join("in.json"), object).unwrap();
+
+    let run = |args: &[&str], stdin: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_biggo"))
+            .args(args)
+            .current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(stdin.as_bytes()).unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    // The same table in the other kinds of file, under names that need care too.
+    let (program, complaint) = run(&["infer", "ที่ มา.csv"], "");
+    assert_eq!(complaint, "");
+    let table = program.lines().last().unwrap().split(' ').nth(1).unwrap();
+    let write = format!(
+        "{program}write_parquet({table}, \"ที่ มา.parquet\")\n\
+         write_excel({table}, \"let.xlsx\", sheet = \"ที่ 'หนึ่ง' ก\")\n\
+         write_sql({table}, \"order.db\", \"order\")\n\
+         write_sql({table}, \"order.db\", \"my \\\"orders\\\"\")\n"
+    );
+    assert_eq!(run(&["run", "-"], &write), (String::new(), String::new()));
+
+    let sources: [&[&str]; 6] = [
+        &["ที่ มา.csv"],
+        &["in.json"],
+        &["ที่ มา.parquet"],
+        &["let.xlsx"],
+        &["order.db", "order"],
+        &["order.db", "my \"orders\""],
+    ];
+    for source in sources {
+        let (program, complaint) = run(&[&["infer"], source].concat(), "");
+        assert_eq!(complaint, "", "{source:?}");
+        let table = program.lines().last().unwrap().split(' ').nth(1).unwrap();
+        let program = format!(
+            "{program}let row = to_rows({table})[0]\n\
+             print(row.`2nd half`, row.`ยอดขายที่ปิด`, row.`in`, row.`type`)\n"
+        );
+        let shown = run(&["run", "-"], &program);
+        assert_eq!(
+            shown,
+            ("4 5 2 3\n".to_string(), String::new()),
+            "{source:?}:\n{program}"
+        );
+        // Formatting leaves the names as they are.
+        let (formatted, complaint) = run(&["fmt", "-"], &program);
+        assert_eq!(complaint, "", "{source:?}");
+        assert_eq!(run(&["run", "-"], &formatted), shown, "{formatted}");
+    }
+}
+
 /// Needs a PostgreSQL server: set `BIGGO_TEST_POSTGRES` to the address of a database that
 /// can be written to, such as `postgres://app:password@localhost:5432/shop`. Without it the
 /// test passes without having tried anything.
@@ -1094,7 +1569,7 @@ print(back |> where(ok) |> select(id, name, paid, note, maybe))
 print(read_sql<Person>(db, "select * from biggo_test_people order by id desc;") |> select(id, at) |> take(1))
 print(read_sql<Person>(db, "select * from biggo_test_people where id = 1 -- the first") |> select(id) |> count())
 type Made = { n: int, label: string, big: decimal, moment: datetime, flag: bool? }
-print(read_sql<Made>(db, "select count(*) as n, 'x' || 'y' as label, 12345678901234567890.123456::numeric as big, timestamptz '2026-01-05 09:30:00+07' as moment, null::boolean as flag from biggo_test_people"))
+print(read_sql<Made>(db, "select count(*) as n, 'x' || 'y' as label, 12345678901234567890.123456::numeric as big, timestamptz '2026-01-05 09:30:00+07' as moment, null::boolean as flag from biggo_test_people", zone = "Asia/Bangkok"))
 
 // A table is replaced whole, and one that is read can be the one that is written.
 write_sql(back |> where(id > 1), db, "public.biggo_test_people")
@@ -1111,24 +1586,24 @@ print(read_sql<{ nope: int }>(db, "select id from biggo_test_people"))
 +----+----------+------+------+-------+
 | id | name     | paid | note | maybe |
 +----+----------+------+------+-------+
-| 1  | Ann, \"A\" | 12.5 |      | null  |
+|  1 | Ann, \"A\" | 12.5 |      |  null |
 +----+----------+------+------+-------+
 +----+---------------------+
 | id | at                  |
 +----+---------------------+
-| 2  | 2026-02-28T23:59:59 |
+|  2 | 2026-02-28T23:59:59 |
 +----+---------------------+
 1
 +---+-------+-----------------------------+---------------------+------+
-| n | label | big                         | moment              | flag |
+| n | label |                         big | moment              | flag |
 +---+-------+-----------------------------+---------------------+------+
-| 2 | xy    | 12345678901234567890.123456 | 2026-01-05T02:30:00 | null |
+| 2 | xy    | 12345678901234567890.123456 | 2026-01-05T09:30:00 | null |
 +---+-------+-----------------------------+---------------------+------+
 1
 ";
     assert_eq!(stdout, expected, "{stderr}");
     // The address is named without its password.
-    let (_, shown) = biggo_plan::source::server(&address).unwrap();
+    let shown = biggo_plan::source::server(&address).unwrap().unwrap().shown;
     let complaint = format!("error: {shown} has no column `nope`; its columns are id\n");
     assert!(stderr.starts_with(&complaint), "{stderr}");
     if let Some((_, rest)) = address.split_once("://")
@@ -1226,22 +1701,22 @@ print(read_sql<{ nope: int }>(db, "select id from biggo_test_people"))
 +----+--------------+------+------+-------+
 | id | name         | paid | note | maybe |
 +----+--------------+------+------+-------+
-| 1  | Ann, \"A\" 'q' | 12.5 |      | null  |
+|  1 | Ann, \"A\" 'q' | 12.5 |      |  null |
 +----+--------------+------+------+-------+
 +----+---------------------+
 | id | at                  |
 +----+---------------------+
-| 2  | 2026-02-28T23:59:59 |
+|  2 | 2026-02-28T23:59:59 |
 +----+---------------------+
 +---+-------+----------------------+------+
-| n | label | big                  | flag |
+| n | label |                  big | flag |
 +---+-------+----------------------+------+
 | 2 | xy    | 1234567890123.123456 | null |
 +---+-------+----------------------+------+
 1
 ";
     assert_eq!(stdout, expected, "{stderr}");
-    let (_, shown) = biggo_plan::source::server(&address).unwrap();
+    let shown = biggo_plan::source::server(&address).unwrap().unwrap().shown;
     let complaint = format!("error: {shown} has no column `nope`; its columns are id\n");
     assert!(stderr.starts_with(&complaint), "{stderr}");
 }

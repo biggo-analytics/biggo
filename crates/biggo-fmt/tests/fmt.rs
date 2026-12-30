@@ -169,6 +169,14 @@ fn comments_stay_where_they_are() {
         "fn f() {\n  // nothing yet\n}",
         "fn f() {\n  // nothing yet\n}\n",
     );
+    check(
+        "fn f(\n  // the price\n  a: int, // of one\n  b: int = 1 // how many\n) -> int { a }",
+        "fn f(\n  // the price\n  a: int,  // of one\n  b: int = 1,  // how many\n) -> int { a }\n",
+    );
+    check(
+        "let f = fn(a, // first\n  b) { a + b } // sum\nfn g(a: int) { // why\n  a\n}",
+        "let f = fn(\n  a,  // first\n  b,\n) { a + b }  // sum\nfn g(a: int) {\n  // why\n  a\n}\n",
+    );
     // A comment with no place of its own moves to the end of its statement.
     check("let x = 1 + // why\n  2", "let x = 1 + 2  // why\n");
 }

@@ -57,8 +57,8 @@ print(top(sales, 2))
 +------------+--------+---------+-----+-------+
 | date       | region | product | qty | price |
 +------------+--------+---------+-----+-------+
-| 2026-03-01 | south  | widget  | 12  | 2.5   |
-| 2026-01-05 | north  | widget  | 10  | 2.5   |
+| 2026-03-01 | south  | widget  |  12 |   2.5 |
+| 2026-01-05 | north  | widget  |  10 |   2.5 |
 +------------+--------+---------+-----+-------+
 ```
 
@@ -122,7 +122,8 @@ print(to_date(start), to_datetime(@2026-05-05))
 
 - `date` is a calendar day, from year 0000 to 9999.
 - `datetime` is a date and time with no time zone ("the time you see on the clock"), with
-  microsecond precision.
+  microsecond precision. A moment that comes with its time zone is read
+  [by the clocks that the program names](05-data-sources.md#times-with-an-offset-from-utc).
 - `duration` is a span of time. It can be negative. It prints as `HH:MM:SS`, prefixed with `Nd`
   when it is longer than one day.
 
@@ -351,16 +352,17 @@ print(to_datetime("2026-03-04T05:06:07"), to_datetime("2026-03-04 05:06:07.25"),
 
 | Function | Accepts | Notes |
 | --- | --- | --- |
-| `to_int(x)` | `float` `decimal` `string` `bool` `int` | drops the fraction (toward zero), does not round; `true` becomes `1` |
+| `to_int(x)` | `float` `decimal` `string` `bool` `int` | drops the fraction of a number (toward zero), does not round; a string must be a whole number; `true` becomes `1` |
 | `to_float(x)` | `int` `decimal` `string` `float` | |
-| `to_decimal(x)` | `int` `float` `string` `decimal` | more than 6 places is rounded |
+| `to_decimal(x)` | `int` `float` `string` `decimal` | a `float` is rounded to 6 places; a string with more is an error |
 | `to_string(x)` | every type that can be a column | the same text that `print` shows |
-| `to_date(x)` | `string` `datetime` `date` | a string must be `YYYY-MM-DD`; a datetime drops its time |
-| `to_datetime(x)` | `string` `date` `datetime` | a string is `YYYY-MM-DDTHH:MM:SS`, or with a space in place of `T`, and can have fractional seconds |
-| `to_bool(x)` | `string` `int` `bool` | `true` / `false`, `yes` / `no`, `1` / `0`, in any letter case |
+| `to_date(x)`, `to_date(s, zone)` | `string` `datetime` `date` | a string is `YYYY-MM-DD`; of a datetime, and of a string that is one, the day |
+| `to_datetime(x)`, `to_datetime(s, zone)` | `string` `date` `datetime` | a string is `YYYY-MM-DDTHH:MM:SS`, or with a space in place of `T`, and can have fractional seconds; one with an offset such as `+07:00` needs a `zone` |
+| `to_bool(x)` | `string` `int` `bool` | `true` / `false`, `yes` / `no`, `on` / `off`, `1` / `0`, in any letter case |
 
-If a string cannot be converted, the program stops with an error that names the value (you do not
-silently get null):
+The strings that can be converted are [those that can be read from a file](05-data-sources.md#how-values-look-in-files).
+If one cannot be, the program stops with an error that names the value (you do not silently get
+null):
 
 ```biggo error
 print(to_int("12 baht"))
@@ -372,6 +374,7 @@ error: cannot convert '12 baht' to an int
   |
 1 | print(to_int("12 baht"))
   |       ^^^^^^^^^^^^^^^^^
+  = `try_to_int` gives null instead
 ```
 
 When the data may hold values that do not convert, use the `try_` form of the function. It has a
@@ -444,10 +447,10 @@ true true true true NaN
 +------+-----+-------+
 | high | low | kinds |
 +------+-----+-------+
-| NaN  | 0.0 | 3     |
+|  NaN | 0.0 |     3 |
 +------+-----+-------+
 +-----+
-| v   |
+|   v |
 +-----+
 | NaN |
 | NaN |
