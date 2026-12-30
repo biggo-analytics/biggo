@@ -124,6 +124,25 @@ Observations:
 - **SQLite** is read on a single thread and converted one value at a time, so it reaches 4 million
   rows per second and does not get faster with more cores.
 
+### Packed files
+
+`sales.csv` as it is, and packed with the `gzip` and `zstd` programs. The query sums `qty * price` per
+region for the rows with `qty > 2`:
+
+| File | Size | biggo | Peak memory | DuckDB |
+| --- | --- | --- | --- | --- |
+| `sales.csv` | 187 MB | 0.11 s | 245 MB | 0.24 s |
+| `sales.csv.zst` | 70 MB | 0.36 s | 144 MB | 0.47 s |
+| `sales.csv.gz` | 67 MB | 0.49 s | 143 MB | 0.87 s |
+
+One core unpacks the file, and the time is almost all its. The other cores read the rows as they come. A
+packed file takes less memory than the plain one, because that is mapped as a whole. For data that is
+read more than once, Parquet is as small as a packed file and faster than the plain one.
+
+Dates such as `31/12/2026` and numbers such as `1.234,50` take 1.2 times as long to read as the usual
+forms do. That is still faster than reading them as text and converting them in the program with
+`parse_date` and `parse_number`, which takes 1.9 times as long.
+
 ## Compared with DuckDB and Polars
 
 Times are in seconds, and lower is better. Bold marks the fastest in each row.
@@ -212,6 +231,9 @@ per row. The VM is there to tie queries together.
 | `biggo fmt` on the same program | 54 ms | 515,000 lines/second |
 | CSV → Parquet, 5 million rows | 0.80 s | 6.3 million rows/second |
 | CSV → JSON Lines, 5 million rows | 1.43 s | 3.5 million rows/second |
+| CSV → CSV, 4 columns, 5 million rows | 0.40 s | 12 million rows/second |
+| CSV → CSV packed with Zstandard, the same rows | 1.0 s | 5 million rows/second |
+| CSV → CSV packed with gzip, the same rows | 2.5 s | 2 million rows/second |
 | CSV → SQLite, 1 million rows | 0.75 s | 1.3 million rows/second |
 
 The type checker is fast enough for the language server to re-analyze the whole file on every

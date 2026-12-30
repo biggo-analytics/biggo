@@ -5,6 +5,7 @@ use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -64,7 +65,7 @@ pub(crate) struct Draft {
 impl Draft {
     /// Opens a file to write what `target` is to hold.
     pub(crate) fn create(target: &Target) -> Result<(File, Draft)> {
-        let refuse = |err: std::io::Error| target.refuse(err);
+        let refuse = |err: io::Error| target.refuse(err);
         let existing = std::fs::metadata(&target.path).ok();
         // Only a regular file is replaced. Anything else, such as a terminal or a pipe, is
         // written to as it is.
@@ -118,6 +119,31 @@ impl Draft {
         drop(unfinished);
         self.written = None;
         Ok(())
+    }
+
+    /// Adds what was written to the end of the file that has the name: all of it, or nothing.
+    pub(crate) fn add(self) -> Result<()> {
+        let Some((path, _)) = &self.written else {
+            return Ok(());
+        };
+        let refuse = |err: io::Error| self.target.refuse(err);
+        let mut written = File::open(path).map_err(refuse)?;
+        let place = &self.target.path;
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(place)
+            .map_err(refuse)?;
+        let before = file.metadata().map_err(refuse)?.len();
+        // A row that is cut off would be worse than none. While this is held, somebody who stops
+        // the process has to wait for it.
+        let unfinished = unfinished();
+        let added = io::copy(&mut written, &mut file).and_then(|_| file.sync_all());
+        if added.is_err() {
+            let file = OpenOptions::new().write(true).open(place);
+            let _ = file.and_then(|file| file.set_len(before));
+        }
+        drop(unfinished);
+        added.map_err(refuse)
     }
 }
 

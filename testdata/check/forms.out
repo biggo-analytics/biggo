@@ -1,0 +1,101 @@
+error: `decimal` is the mark before the fraction of a number, "." or ","; found ";"
+ --> check/forms.bgo:5:34
+  |
+5 | read_csv<Row>("a.csv", decimal = ";")
+  |                                  ^^^
+
+error: `decimal` must be string, found int
+ --> check/forms.bgo:6:34
+  |
+6 | read_csv<Row>("a.csv", decimal = 1)
+  |                                  ^
+
+error: no date can be read by `dd/mm/yyyy`: it has to have the day, the month and the year, as `%d/%m/%Y` has
+ --> check/forms.bgo:7:38
+  |
+7 | read_csv<Day>("a.csv", date_format = "dd/mm/yyyy")
+  |                                      ^^^^^^^^^^^^
+
+error: no date can be read by `%d/%m`: it has to have the day, the month and the year, as `%d/%m/%Y` has
+ --> check/forms.bgo:8:38
+  |
+8 | read_csv<Day>("a.csv", date_format = "%d/%m")
+  |                                      ^^^^^^^
+
+error: `%d/%m/%Y %z` asks for a part that a date does not have, such as a time zone
+ --> check/forms.bgo:9:38
+  |
+9 | read_csv<Day>("a.csv", date_format = "%d/%m/%Y %z")
+  |                                      ^^^^^^^^^^^^^
+
+error: no date can be read by `%H:%M`: it has to have the day, the month and the year, as `%d/%m/%Y` has
+  --> check/forms.bgo:10:42
+   |
+10 | read_csv<Day>("a.csv", datetime_format = "%H:%M")
+   |                                          ^^^^^^^
+
+error: the era is "common" or "buddhist", not "thai"
+  --> check/forms.bgo:11:56
+   |
+11 | read_csv<Day>("a.csv", date_format = "%d/%m/%Y", era = "thai")
+   |                                                        ^^^^^^
+
+error: `era` says how the years in `date_format` and `datetime_format` are counted, and the call has neither
+  --> check/forms.bgo:12:30
+   |
+12 | read_csv<Day>("a.csv", era = "buddhist")
+   |                              ^^^^^^^^^^
+
+error: `on_error` is "stop" or "null", not "skip"
+  --> check/forms.bgo:13:35
+   |
+13 | read_csv<Day>("a.csv", on_error = "skip")
+   |                                   ^^^^^^
+
+error: `on_error` must be string, found null
+  --> check/forms.bgo:14:35
+   |
+14 | read_csv<Day>("a.csv", on_error = null)
+   |                                   ^^^^
+
+error: `decimal` is about columns of numbers, and the row type has none
+  --> check/forms.bgo:17:47
+   |
+17 | read_csv<{ name: string }>("a.csv", decimal = ",")
+   |                                               ^^^
+
+error: `date_format` is about columns of the type `date`, and the row type has none
+  --> check/forms.bgo:18:38
+   |
+18 | read_csv<Row>("a.csv", date_format = "%d/%m/%Y")
+   |                                      ^^^^^^^^^^
+
+error: `datetime_format` is about columns of the type `datetime`, and the row type has none
+  --> check/forms.bgo:19:42
+   |
+19 | read_csv<Row>("a.csv", datetime_format = "%d/%m/%Y")
+   |                                          ^^^^^^^^^^
+
+error: `on_error = "null"` is about columns that can hold null and are not strings, and the row type has none; declare them as in `int?`
+  --> check/forms.bgo:20:35
+   |
+20 | read_csv<Row>("a.csv", on_error = "null")
+   |                                   ^^^^^^
+
+error: `read_parquet` has no argument `on_error`; it takes zone, file_name
+  --> check/forms.bgo:23:32
+   |
+23 | read_parquet<Day>("a.parquet", on_error = "null")
+   |                                ^^^^^^^^
+
+error: `read_sql` has no argument `date_format`; it takes zone
+  --> check/forms.bgo:24:45
+   |
+24 | read_sql<Day>("a.db", "select * from days", date_format = "%d/%m/%Y")
+   |                                             ^^^^^^^^^^^
+
+error: `write_csv` has no argument `decimal`; it takes delimiter, encoding, append
+  --> check/forms.bgo:25:45
+   |
+25 | write_csv(from_rows([{ a: 1.5 }]), "a.csv", decimal = ",")
+   |                                             ^^^^^^^

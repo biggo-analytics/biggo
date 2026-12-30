@@ -355,7 +355,8 @@ A pattern is text in which each `%` code stands for a part of the date:
 - Names of months and days are in English.
 - Reading is lenient about padding: `%d/%m/%Y` reads both `09/10/2026` and `9/10/2026`. It is
   strict about the year: `%Y` needs all four digits, so `31/12/25` does not become the year 25.
-  `%y` reads two, 69 to 99 as 1969 to 1999 and 00 to 68 as 2000 to 2068.
+  `%y` reads two, 70 to 99 as 1970 to 1999 and 00 to 69 as 2000 to 2069; in the Buddhist era, 00 to
+  99 are 2500 to 2599.
 - `parse_date` and `parse_datetime` stop the program for text that does not fit the pattern or
   that is no real date. The `try_` forms give null instead.
 - `parse_datetime` with a pattern that has no time of day gives the start of the day.
@@ -363,7 +364,10 @@ A pattern is text in which each `%` code stands for a part of the date:
   Subtracting 543 after reading would not be enough, because 29 February 2567 is a real day but
   the year 2567 has no 29 February.
 - The pattern and the era cannot depend on a column. A pattern that is written out as a string is
-  checked before the program runs.
+  checked before the program runs. One that is to read dates needs all of a date in it: `%d/%m` writes
+  one, but cannot read any.
+- For a whole column of a file, `read_csv(..., date_format = "%d/%m/%Y")` reads such texts
+  [straight into dates](05-data-sources.md#numbers-and-dates-in-another-form).
 
 ### Conversions
 
@@ -418,7 +422,8 @@ print(parse_number("1.234,50 €", decimal = ","), parse_number("12,90"), parse_
   with a minus on either side or parentheses for a negative amount. `decimal = ","` is for numbers
   with a comma before the fraction, `1.234,50`. The marks between thousands have to stand where they
   belong, or the number could mean something else than it seems to: `"12,90"` is null without
-  `decimal = ","`, and so is everything that is not a number.
+  `decimal = ","`, and so is everything that is not a number. `read_csv(..., decimal = ",")` reads a
+  file [like that](05-data-sources.md#numbers-and-dates-in-another-form).
 - `hash(x)` is a number from 0 up that is the same for the same value on every machine and in
   every version, and spread evenly: `where(hash(customer) % 10 == 0)` keeps the same tenth of
   the customers in every table. A `seed` gives another spread.
@@ -709,17 +714,25 @@ Details: [Working with tables](04-tables.md)
 | Function | Meaning |
 | --- | --- |
 | `read_csv<T>(path)`, `read_csv<T>(path, delimiter = d, encoding = e, header = false, skip = n, nulls = [...])` | A table from a CSV file, which can have another delimiter than `,`, another encoding than UTF-8, lines before its header or no header, and texts that mean null |
+| `read_csv<T>(path, decimal = ",", date_format = "%d/%m/%Y", datetime_format = p, era = "buddhist")`, and so `read_json` and `read_excel` | Numbers and dates in the form in which the file has them |
+| `read_csv<T>(path, on_error = "null")`, and so `read_json` and `read_excel` | A value that cannot be read becomes null, where its column can hold one, and a note at the end of the program says how many there are |
 | `read_csv<T>(path, zone = "Asia/Bangkok")`, and so every other function that reads | Times with an offset from UTC, `2026-01-05T09:30:00+07:00`, are read as what the clocks of the zone show. Without `zone` they are an error |
 | `read_parquet<T>(path)` | A table from a Parquet file |
 | `read_json<T>(path)` | A table from a file of JSON objects: one per line, or one array of them |
+| `read_csv<T>("-")`, `read_json<T>("-")`; `write_csv(t, "-")`, and so the other functions that write text | A table from standard input, and one to standard output |
 | `read_csv<T>(pattern, file_name = "column")`, and so `read_json` and `read_parquet` | A table from every file that a pattern such as `"logs/*.csv"` matches; the column named takes the path of the file of each row |
 | `read_excel<T>(path)`, `read_excel<T>(path, sheet = s, range = "B3:F200", skip = n, header = false, nulls = [...])` | A table from one sheet of an Excel workbook: the first sheet, or the one named, and all of it, or a block of its cells |
 | `read_sql<T>(path, query)` | The result of a query on a SQLite database, or on a PostgreSQL or MySQL server when `path` is an address such as `"postgres://user:password@host/database"` or `"mysql://..."` |
-| `write_csv(t, path)`, `write_csv(t, path, delimiter = d, encoding = e)` | Writes a table as CSV |
+| `write_csv(t, path)`, `write_csv(t, path, delimiter = d, encoding = e)` | Writes a table as CSV, packed if `path` ends in `.gz` or `.zst` |
 | `write_parquet(t, path)` | Writes a table as Parquet |
-| `write_json(t, path)` | Writes a table as JSON Lines |
+| `write_json(t, path)` | Writes a table as JSON Lines, packed if `path` ends in `.gz` or `.zst` |
 | `write_excel(t, path)`, `write_excel(t, path, sheet = s)` | Writes a table as an Excel workbook with one sheet |
 | `write_sql(t, path, name)` | Writes a table to a SQLite database, or to a PostgreSQL or MySQL server, as the table named `name` |
+| `write_csv(t, path, append = true)`, and so `write_json` and `write_sql` | Adds the rows to a file, or to a table of a database, all of them or none |
+| `exists(path)` | Whether there is a file or a folder: a `bool` |
+| `list_files(pattern)` | The paths of the files that a pattern such as `"logs/*.csv"` matches, in the order of their names: a `list<string>` |
+| `read_text(path)`, `read_text(path, encoding = e)` | All of a file as one `string` |
+| `write_text(s, path)`, `write_text(s, path, encoding = e, append = true)` | Writes a text as a file, or adds it to the end of one |
 
 `T` is the row type, such as `{ id: int, name: string? }`. Details: [Data sources](05-data-sources.md)
 

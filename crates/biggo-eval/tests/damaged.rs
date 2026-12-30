@@ -8,9 +8,11 @@ use biggo_eval::{Outcome, Session};
 const ROW: &str =
     "{ id: int?, name: string?, price: decimal?, share: float?, day: date?, ok: bool? }";
 
-const FILES: [(&str, &str, &str); 5] = [
+const FILES: [(&str, &str, &str); 7] = [
     ("t.csv", "write_csv(t, \"t.csv\")", "read_csv"),
+    ("t.csv.gz", "write_csv(t, \"t.csv.gz\")", "read_csv"),
     ("t.json", "write_json(t, \"t.json\")", "read_json"),
+    ("t.json.zst", "write_json(t, \"t.json.zst\")", "read_json"),
     ("t.xlsx", "write_excel(t, \"t.xlsx\")", "read_excel"),
     (
         "t.parquet",

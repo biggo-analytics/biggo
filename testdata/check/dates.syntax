@@ -37,3 +37,8 @@
 (call fiscal_year @2026-01-01 "10")
 (call buddhist_year 2569)
 (call weekday @2026-01-01 (era: "buddhist"))
+(call parse_date "31/12/2026" "dd/mm/yyyy")
+(|> events
+  (call derive (read: (call try_parse_date text "%d/%m")))
+  (call print))
+(call try_parse_datetime "31/12/2026 09:30" "%d/%m/%Y %I:%M")

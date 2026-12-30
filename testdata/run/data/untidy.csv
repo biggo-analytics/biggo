@@ -1,0 +1,7 @@
+id,day,units,price,note
+1,2026-01-05,10,2.5,ok
+2,2026-02-30,3,2.5,no such day
+3,2026-01-07,three,2.5,a word
+4,2026-01-08,,2.5,nothing
+5,soon,7,2.5.1,two at once
+6,2026-01-10,8,2.5,ok

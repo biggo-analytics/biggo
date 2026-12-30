@@ -20,6 +20,8 @@ pub enum Unread {
     Fraction,
     /// A time comes with its offset from UTC, and nothing says whose clock it is read by.
     Offset,
+    /// A date is not written in the form that was named for the dates of the source.
+    Pattern,
 }
 
 pub type Read<T> = Result<T, Unread>;
@@ -41,13 +43,14 @@ impl Unread {
             Unread::Offset => "; it has an offset from UTC, so say by whose clocks to read it, \
                  as in `zone = \"Asia/Bangkok\"`"
                 .into(),
+            Unread::Pattern => format!("; it is not written as `{}_format` says", dtype.name()),
         }
     }
 
     /// The same for a text that a program converts with `to_int`, `to_date` or their like.
     pub fn advice_in_call(self, dtype: DataType) -> String {
         match self {
-            Unread::Form | Unread::Range => self.advice(dtype),
+            Unread::Form | Unread::Range | Unread::Pattern => self.advice(dtype),
             Unread::Places => format!(
                 "; a decimal has {DECIMAL_SCALE} digits after the point, and \
                  `to_decimal(to_float(text))` rounds to them"

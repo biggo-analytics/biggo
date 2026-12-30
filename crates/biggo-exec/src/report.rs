@@ -1,14 +1,16 @@
 //! Tables as text for people: Markdown for a document or a message, HTML for a page.
 
 use std::borrow::Cow;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray};
 use biggo_plan::{DataType, Plan, Schema};
 
 use crate::draft::{Draft, Target};
+use crate::infer::unpacked_path;
 use crate::ops::parallel;
+use crate::packed::Output;
 use crate::{Result, execute, expr, optimize};
 
 /// Where the text of a table goes, piece by piece.
@@ -53,16 +55,14 @@ fn whole(write: impl FnOnce(Out) -> Result<()>) -> Result<String> {
     Ok(whole)
 }
 
-/// Writes a file whose text comes piece by piece.
+/// Writes a file whose text comes piece by piece. It is packed if its name says so.
 fn file(target: &Target, write: impl FnOnce(Out) -> Result<()>) -> Result<()> {
+    let refuse = |err: io::Error| target.refuse(err);
     let (file, draft) = Draft::create(target)?;
-    let mut file = BufWriter::new(file);
-    write(&mut |text| {
-        let written = file.write_all(text.as_bytes());
-        written.map_err(|err| target.refuse(err))
-    })?;
-    file.flush().map_err(|err| target.refuse(err))?;
-    drop(file);
+    let mut file = BufWriter::new(Output::new(file, &target.path).map_err(refuse)?);
+    write(&mut |text| file.write_all(text.as_bytes()).map_err(refuse))?;
+    let output = file.into_inner().map_err(|err| refuse(err.into_error()))?;
+    output.finish().map_err(refuse)?;
     draft.keep()
 }
 
@@ -182,8 +182,8 @@ pub fn write_markdown(plan: &Arc<Plan>, target: &Target) -> Result<()> {
 
 /// Writes a table as a page that a browser opens, titled with the name of the file.
 pub fn write_html(plan: &Arc<Plan>, target: &Target) -> Result<()> {
-    let title = target.path.file_stem().unwrap_or_default();
-    let title = html_text(&title.to_string_lossy());
+    let path = unpacked_path(&target.path);
+    let title = html_text(&path.file_stem().unwrap_or_default().to_string_lossy());
     file(target, |out| {
         out(&format!(
             "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n\

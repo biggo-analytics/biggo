@@ -375,6 +375,7 @@ dependencies = [
  "calamine",
  "csv",
  "encoding_rs",
+ "flate2",
  "glob",
  "hashbrown",
  "libc",
@@ -394,6 +395,7 @@ dependencies = [
  "tokio-postgres-rustls",
  "unicode-width",
  "webpki-roots",
+ "zstd",
 ]
 
 [[package]]

@@ -1,0 +1,25 @@
+// Mistakes in what the functions that read files are told of how numbers and dates are written.
+type Row = { id: int, name: string }
+type Day = { day: date, at: datetime? }
+
+read_csv<Row>("a.csv", decimal = ";")
+read_csv<Row>("a.csv", decimal = 1)
+read_csv<Day>("a.csv", date_format = "dd/mm/yyyy")
+read_csv<Day>("a.csv", date_format = "%d/%m")
+read_csv<Day>("a.csv", date_format = "%d/%m/%Y %z")
+read_csv<Day>("a.csv", datetime_format = "%H:%M")
+read_csv<Day>("a.csv", date_format = "%d/%m/%Y", era = "thai")
+read_csv<Day>("a.csv", era = "buddhist")
+read_csv<Day>("a.csv", on_error = "skip")
+read_csv<Day>("a.csv", on_error = null)
+
+// Options that no column of the type is about.
+read_csv<{ name: string }>("a.csv", decimal = ",")
+read_csv<Row>("a.csv", date_format = "%d/%m/%Y")
+read_csv<Row>("a.csv", datetime_format = "%d/%m/%Y")
+read_csv<Row>("a.csv", on_error = "null")
+
+// Files that say themselves what is a number and what a date.
+read_parquet<Day>("a.parquet", on_error = "null")
+read_sql<Day>("a.db", "select * from days", date_format = "%d/%m/%Y")
+write_csv(from_rows([{ a: 1.5 }]), "a.csv", decimal = ",")

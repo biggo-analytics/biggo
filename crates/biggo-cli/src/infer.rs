@@ -3,7 +3,8 @@
 
 use std::path::Path;
 
-use biggo_exec::infer::{Guess, Known, format_of, infer};
+use biggo_exec::infer::{Guess, Known, format_of, infer, unpacked_path};
+use biggo_plan::dates::Era;
 use biggo_plan::{CsvOptions, Format, Name, Quoted, shown_path, visible};
 use biggo_syntax::Interner;
 use biggo_syntax::ast::StmtKind;
@@ -90,7 +91,7 @@ fn words(path: &str) -> Vec<String> {
             .map(str::to_lowercase)
             .collect()
     };
-    let path = Path::new(path);
+    let path = unpacked_path(Path::new(path));
     match words(path.file_stem()) {
         none if none.is_empty() => words(path.parent().and_then(Path::file_name)),
         words => words,
@@ -192,16 +193,26 @@ fn render(file: &str, known: &Known, guess: &Guess) -> String {
             option("nulls", &format!("[{}]", nulls.join(", ")));
         }
     }
+    let spelling = &guess.spelling;
+    if let Some(mark) = spelling.decimal {
+        option("decimal", &Quoted(&mark.to_string()));
+    }
+    let forms = [&spelling.date, &spelling.datetime];
+    for (form, name) in forms.iter().zip(["date_format", "datetime_format"]) {
+        if let Some(form) = form {
+            option(name, &Quoted(form.text()));
+        }
+    }
+    if forms.iter().any(|form| {
+        form.as_ref()
+            .is_some_and(|form| form.era() == Era::Buddhist)
+    }) {
+        option("era", &Quoted("buddhist"));
+    }
     if let Some(zone) = &guess.zone {
         option("zone", &Quoted(zone));
     }
-    let read = match guess.format {
-        Format::Excel => "read_excel",
-        Format::Csv => "read_csv",
-        Format::Json => "read_json",
-        Format::Parquet => "read_parquet",
-        Format::Sqlite | Format::Postgres | Format::Mysql => "read_sql",
-    };
+    let read = guess.format.reader();
     text.push_str(&format!("let {table} = {read}<{ty}>({call})\n"));
     text
 }
@@ -265,6 +276,8 @@ mod tests {
         assert_eq!(named("ยอดขาย.csv"), ("ยอดขาย".into(), "ยอดขาย".into()));
         assert_eq!(named("sales/*.csv"), ("Sales".into(), "sales".into()));
         assert_eq!(named("*.csv"), ("Row".into(), "data".into()));
+        assert_eq!(named("sales.csv.gz"), ("Sales".into(), "sales".into()));
+        assert_eq!(named("sales/*.csv.zst"), ("Sales".into(), "sales".into()));
     }
 
     #[test]

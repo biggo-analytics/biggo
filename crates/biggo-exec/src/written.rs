@@ -6,14 +6,26 @@
 use std::sync::LazyLock;
 
 use biggo_plan::dates::{Era, Pattern, make_datetime, split};
-use biggo_plan::{Name, Scalar, text};
+use biggo_plan::{DataType, Name, Quoted, Scalar, read, text};
 
 use crate::fields::shortened;
 
 /// One way to write a date, or a date with a time of day.
-struct Style {
-    pattern: Pattern,
-    era: Era,
+#[derive(Debug)]
+pub(crate) struct Style {
+    pub(crate) pattern: Pattern,
+    pub(crate) era: Era,
+}
+
+/// The way in which all texts of a column are written.
+#[derive(Clone, Copy)]
+pub(crate) enum Form {
+    Dates(&'static Style),
+    /// Numbers with this mark before their fraction. They are `whole` if none has one.
+    Numbers {
+        mark: char,
+        whole: bool,
+    },
 }
 
 static STYLES: LazyLock<Vec<Style>> = LazyLock::new(|| {
@@ -128,6 +140,53 @@ fn number_call(column: &str, point: char) -> String {
     format!("parse_number({}{decimal})", Name(column))
 }
 
+/// The number that a text stands for if `mark` is the one before a fraction.
+fn number_shown(text: &str, mark: char) -> String {
+    let number = text::plain_number(text, mark).unwrap_or_default();
+    match (read::int(&number), read::float(&number)) {
+        (Ok(value), _) => Scalar::Int(value).to_string(),
+        (_, Ok(value)) => Scalar::Float(value).to_string(),
+        _ => number,
+    }
+}
+
+/// The option of the call that reads a file which has a number read that is written like `text`,
+/// unless that is read as it is.
+pub(crate) fn number_option(text: &str) -> Option<String> {
+    let reads = |mark: &char| text::plain_number(text, *mark).is_some();
+    let mut marks = POINTS.iter().filter(|mark| reads(mark));
+    if read::float(text).is_ok() {
+        return None;
+    }
+    let mut option = format!("`decimal = \"{}\"`", marks.next()?);
+    if let Some(other) = marks.next() {
+        option += &format!(", or `\"{other}\"` if that is the mark before a fraction");
+    }
+    Some(option)
+}
+
+/// The option of the call that reads a file which has values of `dtype`, dates or times, read that
+/// are written like `text`.
+pub(crate) fn date_option(text: &str, dtype: DataType) -> Option<String> {
+    if !has_digit(text) {
+        return None;
+    }
+    let mut written = Written::new();
+    written.see(text, false);
+    let style = written.styles(written.era()).next()?;
+    let era = match style.era {
+        Era::Common => "",
+        Era::Buddhist => ", era = \"buddhist\"",
+    };
+    let pattern = Quoted(style.pattern.text());
+    let mut option = format!("`{}_format = {pattern}{era}`", dtype.name());
+    if let Some((_, other)) = written.swapped(style.era) {
+        let other = Quoted(other.pattern.text());
+        option += &format!(", or `{other}` if the month comes first");
+    }
+    Some(option)
+}
+
 /// Whether a text that no type reads as it is has the digits of a code, such as `007`, or of
 /// a number that is too long to be one.
 fn is_code(text: &str) -> bool {
@@ -143,10 +202,14 @@ pub(crate) struct Written {
     styles: Vec<usize>,
     /// Whether each text with a digit is a number, with a point or with a comma in it.
     numbers: [bool; 2],
+    /// Whether each of these numbers is an int.
+    whole: [bool; 2],
     /// Whether every text is a truth value.
     pub(crate) truths: bool,
     /// The first text with a digit that no type reads as it is.
     example: Option<String>,
+    /// The first number with a point in it that a type reads as it is.
+    pointed: Option<String>,
     /// The first text that two of the ways read differently.
     twofold: Option<String>,
 }
@@ -156,8 +219,10 @@ impl Written {
         Written {
             styles: (0..STYLES.len()).collect(),
             numbers: [true; 2],
+            whole: [true; 2],
             truths: true,
             example: None,
+            pointed: None,
             twofold: None,
         }
     }
@@ -174,14 +239,21 @@ impl Written {
         if !has_digit(text) {
             return;
         }
-        if !plain && self.example.is_none() {
-            self.example = Some(text.to_string());
+        let example = match plain {
+            true if text.contains('.') => Some(&mut self.pointed),
+            true => None,
+            false => Some(&mut self.example),
+        };
+        if let Some(example) = example.filter(|example| example.is_none()) {
+            *example = Some(text.to_string());
         }
         self.styles
             .retain(|&style| STYLES[style].read(text).is_some());
         let code = !plain && is_code(text);
-        for (fits, point) in self.numbers.iter_mut().zip(POINTS) {
-            *fits = *fits && !code && text::parse_number(text, point).is_some();
+        for (at, point) in POINTS.into_iter().enumerate() {
+            let number = text::parse_number(text, point).and(text::plain_number(text, point));
+            self.numbers[at] &= !code && number.is_some();
+            self.whole[at] &= number.is_some_and(|number| read::int(&number).is_ok());
         }
         if self.twofold.is_none() && self.reads_differently(text) {
             self.twofold = Some(text.to_string());
@@ -200,11 +272,13 @@ impl Written {
     /// Takes note of what is known of the texts of another file.
     pub(crate) fn join(&mut self, other: &Written) {
         self.styles.retain(|style| other.styles.contains(style));
-        for (fits, others) in self.numbers.iter_mut().zip(other.numbers) {
-            *fits = *fits && others;
+        for at in 0..POINTS.len() {
+            self.numbers[at] &= other.numbers[at];
+            self.whole[at] &= other.whole[at];
         }
         self.truths = self.truths && other.truths;
         self.example = self.example.take().or_else(|| other.example.clone());
+        self.pointed = self.pointed.take().or_else(|| other.pointed.clone());
         self.twofold = self.twofold.take().or_else(|| other.twofold.clone());
     }
 
@@ -227,6 +301,89 @@ impl Written {
         let first = self.styles(era).next()?;
         let mut others = self.styles(era);
         Some((first, others.find(|other| first.is_swapped(other))?))
+    }
+
+    /// Whether the texts are numbers that can be read in one way only.
+    pub(crate) fn has_one_mark(&self) -> bool {
+        self.numbers[0] != self.numbers[1]
+    }
+
+    /// The form of all texts, unless a type reads them as they are, or some of them can be read in
+    /// two ways. Where a number may have a point or a comma before its fraction, it has a `comma`
+    /// if the file suggests it.
+    pub(crate) fn form(&self, comma: bool) -> Option<Form> {
+        self.example.as_ref()?;
+        let era = self.era();
+        if let Some(style) = self.styles(era).next() {
+            return match self.swapped(era) {
+                Some(_) => None,
+                None => Some(Form::Dates(style)),
+            };
+        }
+        let mark = match (self.numbers, &self.twofold) {
+            ([true, true], None) if comma => ',',
+            ([true, true], None) | ([true, false], _) => '.',
+            ([false, true], _) => ',',
+            _ => return None,
+        };
+        self.numbers(mark)
+    }
+
+    /// Whether there are texts with a digit that no type reads as they are.
+    pub(crate) fn has_example(&self) -> bool {
+        self.example.is_some()
+    }
+
+    /// Whether there are numbers with a point that a type reads as they are.
+    pub(crate) fn has_points(&self) -> bool {
+        self.pointed.is_some()
+    }
+
+    /// The form of all texts, if they can be numbers with this mark before their fraction.
+    pub(crate) fn numbers(&self, mark: char) -> Option<Form> {
+        let at = POINTS.iter().position(|point| *point == mark)?;
+        let whole = self.whole[at];
+        self.numbers[at].then_some(Form::Numbers { mark, whole })
+    }
+
+    /// The form of all texts, if they can be dates in this style.
+    pub(crate) fn dates(&self, style: &'static Style) -> Option<Form> {
+        self.example.as_ref()?;
+        let mut styles = self.styles.iter().map(|&style| &STYLES[style]);
+        let fits = styles.any(|other| std::ptr::eq(other, style));
+        fits.then_some(Form::Dates(style))
+    }
+
+    /// Says how the texts of `column` are written, which an option of the call that reads the file
+    /// has read.
+    pub(crate) fn note_of_form(&self, column: &str, form: Form) -> String {
+        let example = self.example.as_ref().or(self.pointed.as_ref());
+        let example = example.map_or("", String::as_str);
+        let (kind, option, value) = match form {
+            Form::Dates(style) if style.pattern.is_of_whole_days() => {
+                ("dates", "date_format", style.value(example))
+            }
+            Form::Dates(style) => ("times", "datetime_format", style.value(example)),
+            Form::Numbers { mark, .. } => ("numbers", "decimal", number_shown(example, mark)),
+        };
+        format!(
+            "`{column}` holds {kind} written like {}: `{option}` says how they are read, that one \
+             as {value}",
+            shortened(example)
+        )
+    }
+
+    /// What to say of numbers that a type reads as they are, if every point in them may as well
+    /// stand between thousands.
+    pub(crate) fn note_of_points(&self, column: &str) -> Option<String> {
+        let example = self.pointed.as_deref().filter(|_| self.numbers[1])?;
+        Some(format!(
+            "`{column}` holds numbers that can be read in two ways, such as {}: that one is {}, \
+             and with `decimal = \",\"` it is {}",
+            shortened(example),
+            number_shown(example, '.'),
+            number_shown(example, ',')
+        ))
     }
 
     /// Says how the texts of `column` are written and which call reads them. There may be a few

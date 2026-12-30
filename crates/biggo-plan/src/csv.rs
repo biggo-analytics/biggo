@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use encoding_rs::{Encoding, UTF_8};
 
-use crate::zone::Zone;
-use crate::{Name, Quoted};
+use crate::{Name, Quoted, Spelling};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CsvOptions {
@@ -85,8 +84,11 @@ pub struct ReadOptions {
     /// For a workbook: the block of cells that holds the table, as in `B3:F200`, when it is
     /// not all of the sheet.
     pub range: Option<Arc<str>>,
-    /// The zone whose clocks a time that comes with its offset from UTC is read by.
-    pub zone: Option<Zone>,
+    /// How the numbers and dates are written.
+    pub spelling: Spelling,
+    /// Whether a value that cannot be read is null, in a column that can hold one. It stops the
+    /// query otherwise.
+    pub lenient: bool,
 }
 
 impl Default for ReadOptions {
@@ -98,7 +100,22 @@ impl Default for ReadOptions {
             file_column: None,
             sheet: None,
             range: None,
-            zone: None,
+            spelling: Spelling::default(),
+            lenient: false,
+        }
+    }
+}
+
+impl ReadOptions {
+    /// What `on_error` names: whether a value that cannot be read is null.
+    pub fn lenient(on_error: &str) -> Result<bool, String> {
+        match on_error {
+            "stop" => Ok(false),
+            "null" => Ok(true),
+            _ => Err(format!(
+                "`on_error` is \"stop\" or \"null\", not {}",
+                Quoted(on_error)
+            )),
         }
     }
 }
@@ -122,8 +139,9 @@ impl fmt::Display for ReadOptions {
             let texts: Vec<String> = self.nulls.iter().map(|t| Quoted(t).to_string()).collect();
             write!(f, " nulls [{}]", texts.join(", "))?;
         }
-        if let Some(zone) = &self.zone {
-            write!(f, " zone {zone}")?;
+        write!(f, "{}", self.spelling)?;
+        if self.lenient {
+            f.write_str(" errors as null")?;
         }
         if let Some(column) = &self.file_column {
             write!(f, " file name in {}", Name(column))?;
@@ -148,6 +166,7 @@ impl fmt::Display for CsvOptions {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Zone;
 
     #[test]
     fn a_delimiter_is_one_plain_character() {
@@ -189,10 +208,15 @@ mod tests {
             file_column: Some("from file".into()),
             sheet: Some("2026".into()),
             range: Some("B3:F9".into()),
-            zone: Zone::named("Asia/Bangkok").ok(),
+            spelling: Spelling {
+                zone: Zone::named("Asia/Bangkok").ok(),
+                decimal: Some(','),
+                ..Spelling::default()
+            },
+            lenient: true,
         };
         let shown = " sheet \"2026\" range B3:F9 no header skip 2 nulls [\"NA\", \"-\"] \
-                     zone Asia/Bangkok file name in `from file`";
+                     decimal \",\" zone Asia/Bangkok errors as null file name in `from file`";
         assert_eq!(options.to_string(), shown);
     }
 }

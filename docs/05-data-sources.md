@@ -9,7 +9,7 @@ them follow the same principles:
   file if it already exists, and creates the folder if it does not exist yet. The result is
   written under a temporary name beside the file and takes the file's name only when all of it
   is there: a query that fails leaves the old file as it was, and a query can replace the file
-  that it reads.
+  that it reads. [`append = true`](#adding-to-a-file) adds the rows to what is there instead.
 - **path** is relative to the folder of the program file, not to where you run the command. So you
   can move a program, together with its data, and run it from anywhere. Write it with `/` between
   its parts on every system, Windows included: that is also how biggo shows a path, in its
@@ -147,9 +147,112 @@ database. Spaces around it do not matter, except in a `string`.
 - Where a file holds numbers and not texts, as JSON, Excel, Parquet and SQLite do, a whole number is
   an `int` even if it is written `2.0`, and a `float` becomes the `decimal` of its first 15 digits,
   which are all that a `float` is sure of.
-- What is written in another way can be read as `string` and converted by the program: see
-  [`parse_date`](06-builtins.md#dates-and-times) for `31/01/2026`, and
-  [`parse_number`](06-builtins.md#conversions) for `1,200.50`, `1.200,50`, `฿1,200` and `45%`.
+- What is written in another way, such as `31/01/2026`, `1.200,50` or `45%`, is read when the call says
+  [how the file writes it](#numbers-and-dates-in-another-form).
+
+### Numbers and dates in another form
+
+Four named arguments of `read_csv`, `read_excel` and `read_json` say how a file writes its numbers and
+its dates, so that the columns can be declared as what they are:
+
+| Argument | Meaning |
+| --- | --- |
+| `decimal` | The mark before the fraction of a number: `"."` or `","`. Numbers are read as people write them then: with marks between the thousands, `%`, the sign of a currency, or parentheses around a negative amount |
+| `date_format` | The form of the values of `date` columns, as a [pattern](06-builtins.md#dates-and-times): `"%d/%m/%Y"` |
+| `datetime_format` | The form of the values of `datetime` columns: `"%d/%m/%Y %H:%M"` |
+| `era` | `"buddhist"` if the years in these patterns are those of the Buddhist era, as in Thai dates: 2569 for 2026 |
+
+The file [`data/invoices.csv`](data/invoices.csv) comes from a program that is set to German:
+
+```text
+no;issued;due;amount;discount
+1;05/01/2026;04/02/2026 17:00;1.234,50 €;12,5%
+2;17/01/2026;;0,99 €;
+3;28/02/2026;30/03/2026 12:00;(1.000,00) €;3%
+```
+
+```biggo
+type Invoice = { no: int, issued: date, due: datetime?, amount: decimal, discount: float? }
+let invoices = read_csv<Invoice>(
+  "data/invoices.csv",
+  delimiter = ";",
+  decimal = ",",
+  date_format = "%d/%m/%Y",
+  datetime_format = "%d/%m/%Y %H:%M",
+)
+print(invoices)
+```
+
+```text output
++----+------------+---------------------+----------+----------+
+| no | issued     | due                 |   amount | discount |
++----+------------+---------------------+----------+----------+
+|  1 | 2026-01-05 | 2026-02-04T17:00:00 |  1234.5  |    0.125 |
+|  2 | 2026-01-17 | null                |     0.99 |     null |
+|  3 | 2026-02-28 | 2026-03-30T12:00:00 | -1000    |    0.03  |
++----+------------+---------------------+----------+----------+
+```
+
+- [`biggo infer`](07-tools.md#biggo-infer) finds these forms and writes them into the call. Where the
+  day or the month may come first, as in `05/01/2026`, it names both patterns: which one is right is
+  for you to say.
+- A call names one form for all columns of a type. Declare a column that is written in another one as
+  `string`, and convert it in the program: `parse_date(sent, "%m/%d/%Y")`.
+- A value that does not have the form is an error, even if it could be read without the option: with
+  `date_format = "%d/%m/%Y"`, the text `2026-01-05` is not a date.
+- No digit is lost on the way: a `decimal` is read exactly.
+- In a workbook and in JSON, the forms are those of values that are text. A cell that holds a number
+  or a date, and a number without quotes, are what they are.
+- An option that no column of the row type is about, such as `decimal` for a type without numbers, is
+  an error.
+
+### Values that cannot be read
+
+A value that cannot be read stops the program, with the place where it is. Where a few such values do
+not matter, `on_error = "null"` makes null of them, in the columns whose type allows null. The file
+[`data/readings.csv`](data/readings.csv) has a day that no month has, and a word among numbers:
+
+```text
+id,day,level
+1,2026-01-05,10
+2,2026-02-30,12
+3,2026-01-07,high
+4,2026-01-08,9
+```
+
+```biggo
+type Reading = { id: int, day: date?, level: int? }
+let readings = read_csv<Reading>("data/readings.csv", on_error = "null")
+print(readings)
+```
+
+```text output
++----+------------+-------+
+| id | day        | level |
++----+------------+-------+
+|  1 | 2026-01-05 |    10 |
+|  2 | null       |    12 |
+|  3 | 2026-01-07 |  null |
+|  4 | 2026-01-08 |     9 |
++----+------------+-------+
+```
+
+The nulls are not made without a word. At the end of the program, biggo says on standard error how many
+there are, and where the first is:
+
+```text
+note: null stands for 2 values that could not be read; the first: data/readings.csv, line 3: cannot read '2026-02-30' as a date for column `day`
+```
+
+- `read_csv`, `read_excel` and `read_json` take `on_error`. Without it, or with `on_error = "stop"`, the
+  first such value is an error.
+- A column that is not declared nullable has no place for a null, so in it such a value is an error
+  either way. So is what is wrong with the file itself: a row with too few fields, a quote that is never
+  closed, text in another encoding.
+- Only the columns that a query uses are read, and counted. A query that stops early, as before a
+  `take`, does not know how many there are, and the note does not say.
+- To look at the values instead, declare the column `string` and ask for the rows in which
+  `level != "" and is_null(try_to_int(level))`.
 
 ### Times with an offset from UTC
 
@@ -333,7 +436,9 @@ Files that come out of other systems are often not a plain table. Three more nam
 | `header` | `true` | Whether the first line (after those skipped) names the columns. With `header = false` it is a row, and the columns of the file are the columns of the row type, in the order they are declared |
 | `nulls` | `[]` | Texts that mean null, besides an empty field, such as `["NA", "-", "n/a"]` |
 
-A fourth, [`zone`](#times-with-an-offset-from-utc), says how to read times with an offset from UTC.
+Others say how [numbers and dates](#numbers-and-dates-in-another-form) are written, how to read
+[times with an offset](#times-with-an-offset-from-utc) from UTC, and what to do with
+[values that cannot be read](#values-that-cannot-be-read).
 
 The file [`data/report.csv`](data/report.csv) starts with three lines that are not part of the
 table, and marks missing values in two ways:
@@ -437,6 +542,143 @@ print(logs |> group(source) |> agg(hits = sum(hits)) |> sort(source))
   and with `/` between its parts on every system.
   `regex_extract(source, r"(\d{4}-\d{2})")` or `split_part` takes a part of it, such as a month.
 - `file_name` also works with a path that is one file.
+- `list_files("data/logs/*.csv")` gives the paths alone: see [Files as values](#files-as-values).
+
+## Packed files
+
+A CSV or JSON file that is packed with gzip or Zstandard is read like any other. biggo knows it by its
+first bytes, whatever its name is. A file is written packed if its name ends in `.gz` or `.zst`:
+
+```biggo
+type Sale = { date: date, region: string, product: string, qty: int, price: float? }
+write_csv(read_csv<Sale>("data/sales.csv"), "out/sales.csv.gz")
+print(read_csv<Sale>("out/sales.csv.gz") |> where(qty > 5) |> count())
+```
+
+```text output
+3
+```
+
+- The result is the same as that of the unpacked file, to the last digit.
+- A packed file can only be unpacked from its start to its end, which one core does while the others
+  read what is ready. So it takes longer than the unpacked file, though no more memory: 187 MB of CSV
+  take 0.11 seconds unpacked, 0.36 from Zstandard and 0.49 from gzip.
+- Two kinds are held in memory whole: a JSON file that is one array, and a CSV file in another
+  encoding than UTF-8.
+- Packed files that were put one after another, as with `cat a.csv.gz b.csv.gz`, are read as one.
+- A file that was cut short, or damaged, is an error.
+- `write_text`, `write_markdown` and `write_html` write packed files too, and `read_text` reads them.
+- Parquet files and workbooks are compressed inside, and SQLite has to find its way around in a
+  database: unpack such a file before it is read.
+
+## Adding to a file
+
+With `append = true`, the rows are added to what is there:
+
+```biggo
+type Day = { day: date, units: int }
+let first: list<Day> = [{ day: @2026-03-01, units: 12 }]
+let second: list<Day> = [{ day: @2026-03-02, units: 9 }]
+
+write_csv(from_rows(first), "out/daily.csv")
+write_csv(from_rows(second), "out/daily.csv", append = true)
+print(read_text("out/daily.csv"))
+
+write_sql(from_rows(first), "out/daily.db", "daily")
+write_sql(from_rows(second), "out/daily.db", "daily", append = true)
+print(read_sql<{ units: int }>("out/daily.db", "select sum(units) as units from daily"))
+```
+
+```text output
+day,units
+2026-03-01,12
+2026-03-02,9
++-------+
+| units |
++-------+
+|    21 |
++-------+
+```
+
+| Function | Where the rows go |
+| --- | --- |
+| `write_csv`, `write_json`, `write_text` | To the end of the file. One that is not there, or has nothing in it, is written from its start; a CSV file then gets its header |
+| `write_sql` | Into the table. One that is not there is made |
+
+- All of the rows are added or none: a query that fails partway leaves the file or the table as it was.
+- The columns of the table have to be those of the CSV file, in the same order. If the order differs, the
+  error says so, and `select` puts them right.
+- Columns are matched to those of a database table by their names. A column that the rows do not have is
+  null in them, or gets what the table has for that case.
+- Nothing can be added to a packed file, or to a JSON file that is one array. Parquet files and workbooks
+  can only be written whole: write a file for each day, and read them together with a
+  [pattern](#many-files-at-once).
+- Two programs should not add to one file at the same moment. A database puts them in order; a file
+  does not.
+
+## Standard input and standard output
+
+The path `"-"` stands for standard input where a file is read, and for standard output where one is
+written. So a program can stand between others:
+
+```sh
+curl -s https://example.com/sales.csv.gz | biggo run totals.bgo > totals.csv
+```
+
+```biggo check
+let sales = read_csv<{ region: string, qty: int }>("-")
+write_csv(sales |> group(region) |> agg(units = sum(qty)) |> sort(region), "-")
+```
+
+- `read_csv`, `read_json` and `read_text` read from there, packed or not. `write_csv`, `write_json`,
+  `write_markdown`, `write_html` and `write_text` write there. Parquet files, workbooks and databases need
+  a file.
+- What comes in is kept in memory until the program ends, so that a table can be used more than once.
+- With `append = true`, `write_csv` leaves out the header: the rows come after those that are there.
+- What `print` prints goes to standard output too, in the order in which the program runs. Errors and
+  notes go to standard error, and so do not get into the table.
+- A program that itself comes in through standard input, as with `biggo run -`, cannot read data there.
+  Give the program as a file, or as text with `biggo run -e '...'`.
+- A program whose output nobody reads any more, as in `biggo run totals.bgo | head`, ends without a
+  message.
+
+## Files as values
+
+| Function | Result |
+| --- | --- |
+| `exists(path)` | Whether there is a file or a folder |
+| `list_files(pattern)` | The paths of the files that a pattern matches, in the order of their names |
+| `read_text(path)` | All of a file as one `string` |
+| `write_text(text, path)` | Writes a text as a file |
+
+```biggo
+print(list_files("data/logs/*.csv"), exists("data/logs/2026-03.csv"))
+
+let page = "# Sales by product\n\n" + to_markdown(
+  read_csv<{ product: string, qty: int }>("data/sales.csv") |> group(product) |> agg(units = sum(qty)),
+)
+write_text(page, "out/sales.md")
+print(read_text("out/sales.md"))
+```
+
+```text output
+["data/logs/2026-01.csv", "data/logs/2026-02.csv"] false
+# Sales by product
+
+| product | units |
+| --- | ---: |
+| widget | 33 |
+| gadget | 9 |
+| gizmo | 3 |
+```
+
+- The paths of `list_files` are written the way the pattern is, as in the column that
+  [`file_name`](#many-files-at-once) names. A pattern that matches nothing gives an empty list, where the
+  functions that read tables stop with an error.
+- `read_text` and `write_text` take `encoding`, as `read_csv` does, and `write_text` takes
+  [`append`](#adding-to-a-file). Nothing is put between two texts that are added: a line ends with the
+  `"\n"` that is written.
+- A text is held in memory whole. For a table there are the functions that read one.
 
 ## Parquet
 
@@ -620,6 +862,8 @@ The named arguments of `read_excel`:
 | `header` | `true` | Whether the first row names the columns; with `header = false` they are the columns of the row type, in order |
 | `nulls` | `[]` | Texts that mean null, besides an empty cell |
 | `zone` | | How to read texts of times [with an offset from UTC](#times-with-an-offset-from-utc) |
+| `decimal`, `date_format`, `datetime_format`, `era` | | How [numbers and dates](#numbers-and-dates-in-another-form) are written that are typed as text |
+| `on_error` | `"stop"` | `"null"` makes null of [values that cannot be read](#values-that-cannot-be-read) |
 | `file_name` | | The column that takes the path of the file, as for [many files at once](#many-files-at-once) |
 
 How cells become values:
@@ -709,8 +953,8 @@ read_sql<{ product: string, units: int }>("out/shop.db", "select * from product_
   [rules for texts](#how-values-look-in-files), and a number if the declared type holds it. The `REAL`
   2.0 is an `int`, 2.5 is not, and 0 and 1 are a `bool`.
 - `write_sql` **replaces** the whole table of that name (other tables in the database are not
-  touched). The write happens in a single transaction: if it fails partway, the old table is still
-  there.
+  touched), or adds to it with [`append = true`](#adding-to-a-file). The write happens in a single
+  transaction: if it fails partway, the old table is still there.
 - A `where` that follows `read_sql` runs in biggo and is not pushed into the SQL: if the table is
   large, filter in the query. `take(n)` right after `read_sql` stops the reading after `n` rows.
 - Reading from SQLite runs on a single thread.
@@ -755,8 +999,9 @@ write_sql(daily, shop, "reports.daily_revenue")
 - Only the columns the program uses are sent by the server, and `take(n)` right after `read_sql`
   stops it after `n` rows; the rows keep the order that the query asks for. A `where` in biggo is
   checked after the rows arrive: to filter a large table, filter in the query.
-- `write_sql` **replaces** the table of that name, in one transaction: the table changes when
-  every row is in it, or not at all. `"schema.table"` names a table in a schema. Columns are
+- `write_sql` **replaces** the table of that name, or adds to it with
+  [`append = true`](#adding-to-a-file), in one transaction: the table changes when every row is in it,
+  or not at all. `"schema.table"` names a table in a schema. Columns are
   made as `bigint`, `double precision`, `boolean`, `text`, `date`, `timestamp` and
   `numeric(38, 6)`; a `duration` is stored as its seconds.
 - Rows cross the connection with PostgreSQL's `COPY`, which is the fastest way in and out of
@@ -815,7 +1060,9 @@ write_sql(orders |> where(not paid), shop, "unpaid_orders")
 - `write_sql` **replaces** the table of that name. MySQL cannot undo the making of a table, so
   the rows are written to a new table that takes the name, in one step, when every row is in it;
   a query that fails leaves the old table as it was. Columns are made as `BIGINT`, `DOUBLE`,
-  `BOOLEAN`, `LONGTEXT`, `DATE`, `DATETIME(6)` and `DECIMAL(38, 6)`.
+  `BOOLEAN`, `LONGTEXT`, `DATE`, `DATETIME(6)` and `DECIMAL(38, 6)`. With
+  [`append = true`](#adding-to-a-file) the rows are added to the table, all of them or none if its
+  engine knows transactions, as InnoDB does.
 - A MySQL table cannot hold a `float` that is not a number (`NaN`) or is infinite: writing one
   is an error that names the column.
 - The password, its characters and `connect_timeout` are as for PostgreSQL.
@@ -844,6 +1091,8 @@ Connect to it with `ssl-mode=REQUIRED`, or name the file with the certificate of
 | `x.csv has no column `c`; its columns are a, b` | The column name does not match the header (upper and lower case are treated as different) |
 | `x.csv, line 12: column `c` has no value, but is declared `int`; declare it `int?`` | A value is missing in a column that is not declared nullable. In a CSV file an empty text is one too |
 | `x.csv, line 12: cannot read 'abc' as an int for column `c`` | The value on that line is not of the declared type |
+| `x.csv, line 12: cannot read '31/01/2026' as a date for column `day`; if the file writes them like this, say so with `date_format = "%d/%m/%Y"`` | See [Numbers and dates in another form](#numbers-and-dates-in-another-form) |
+| `x.csv, line 12: cannot read '2026-01-05' as a date for column `day`; it is not written as `date_format` says` | The file writes its dates in more than one way. Declare the column `string`, and read it with `try_parse_date(day, "%d/%m/%Y") ?? try_to_date(day)` |
 | `x.csv, line 12: cannot read '2026-01-05T09:30:00+07:00' as a datetime for column `at`; it has an offset from UTC, so say by whose clocks to read it, as in `zone = "Asia/Bangkok"`` | See [Times with an offset from UTC](#times-with-an-offset-from-utc) |
 | `x.csv, line 12: cannot read '0.1234567' as a decimal for column `rate`; a decimal has 6 digits after the point, so read it as `float`, or as `string`` | The number has more digits than a `decimal` holds, and biggo does not round it on its own |
 | `x.csv is not UTF-8 text; if it is in another encoding, name it, as in `encoding = "tis-620"`` | The file is in another encoding, such as TIS-620 or Windows-1252 |
@@ -854,6 +1103,8 @@ Connect to it with `ssl-mode=REQUIRED`, or name the file with the certificate of
 | `x.json, line 12: every line must be one JSON object, but this one is 5` | A line (or, in an array, an item) is a number, a string or a list instead of an object |
 | `no object of x.json has a field `totl`; did you mean `total`?` | The name in the row type is not the one in the file |
 | `x.json starts a JSON array with `[`, but does not end with `]`` | The file is cut short, or has something after the array |
+| `x.csv.gz is not whole: it ends in the middle of what is packed in it` | The packed file is cut short, as after a download that broke off |
+| `cannot add to x.csv: its columns are a, b, and those of the table are a, c` | Rows can only be [added](#adding-to-a-file) to a file with the same columns |
 | `no file matches logs/*.csv in ..., the folder of the program` | A pattern that matches nothing: check the folder, which is relative to the program |
 | `x.csv has 3 columns, but its row type has 5` | With `header = false`, the file has fewer columns than the row type declares |
 | `x.csv has nothing after the 9 lines that `skip` passes over` | `skip` is larger than the file |

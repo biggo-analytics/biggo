@@ -39,3 +39,8 @@ fiscal_year(@2026-01-01)
 fiscal_year(@2026-01-01, "10")
 buddhist_year(2569)
 weekday(@2026-01-01, era = "buddhist")
+
+// Patterns that write dates, and cannot read any.
+parse_date("31/12/2026", "dd/mm/yyyy")
+events |> derive(read = try_parse_date(text, "%d/%m")) |> print()
+try_parse_datetime("31/12/2026 09:30", "%d/%m/%Y %I:%M")

@@ -23,6 +23,7 @@ mod keys;
 mod mapped;
 mod math;
 mod ops;
+mod packed;
 mod parts;
 mod print;
 mod report;
@@ -30,9 +31,11 @@ mod row_groups;
 mod rows;
 mod scan;
 mod shared;
+mod stdin;
 mod stop;
 mod text;
 mod window;
+mod write;
 mod written;
 
 pub use compare::{Difference, difference};
@@ -42,24 +45,25 @@ pub use excel::write_excel;
 pub use histogram::histogram;
 pub use print::format_table;
 pub use report::{to_html, to_markdown, write_html, write_markdown};
+pub use scan::{list_files, read_text};
+pub use stdin::take_stdin;
 pub use stop::{go_on, stop, stopped};
+pub use write::{
+    Unwritten, add_csv, add_json, csv_to, json_to, text_to, write_csv, write_json, write_text,
+};
 
 use std::fmt;
 use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{AsArray, Float64Array, RecordBatch, RecordBatchOptions};
-use arrow::datatypes::{
-    DataType as ArrowType, DurationMicrosecondType, Field as ArrowField, Schema as ArrowSchema,
-};
+use arrow::array::{RecordBatch, RecordBatchOptions};
+use arrow::datatypes::Schema as ArrowSchema;
 use arrow::error::ArrowError;
 use biggo_plan::{
-    AggCall, AggFn, ColType, CsvOptions, DataType, Expr, ExprKind, Field, Memory, Origin, Plan,
-    Scalar, ScalarFn, Schema, describe_schema,
+    AggCall, AggFn, ColType, DataType, Expr, ExprKind, Field, Memory, Origin, Plan, Scalar,
+    ScalarFn, Schema, describe_schema,
 };
-use encoding_rs::{EncoderResult, Encoding};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::errors::ParquetError;
@@ -341,140 +345,8 @@ pub fn from_rows(schema: &Arc<Schema>, rows: &[Vec<Scalar>]) -> Result<Plan> {
     Ok(memory(schema.clone(), vec![batch]))
 }
 
-/// Gives the columns of a batch the form they have in a text file, which is the form the
-/// readers take back: a decimal as its digits, a duration as a number of seconds.
-fn for_text_file(batch: &RecordBatch) -> Result<RecordBatch> {
-    let schema = batch.schema();
-    let mut fields = Vec::with_capacity(batch.num_columns());
-    let mut columns = Vec::with_capacity(batch.num_columns());
-    for (field, column) in schema.fields().iter().zip(batch.columns()) {
-        match field.data_type() {
-            ArrowType::Decimal128(..) => {
-                fields.push(ArrowField::new(field.name(), ArrowType::Utf8, true));
-                columns.push(expr::to_strings(column)?);
-            }
-            ArrowType::Duration(_) => {
-                let micros = column.as_primitive::<DurationMicrosecondType>();
-                let seconds: Float64Array = micros.unary(|micros| micros as f64 / 1e6);
-                fields.push(ArrowField::new(field.name(), ArrowType::Float64, true));
-                columns.push(Arc::new(seconds));
-            }
-            _ => {
-                fields.push(field.as_ref().clone());
-                columns.push(column.clone());
-            }
-        }
-    }
-    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
-    let schema = Arc::new(ArrowSchema::new(fields));
-    Ok(RecordBatch::try_new_with_options(
-        schema, columns, &options,
-    )?)
-}
-
-pub fn write_csv(plan: &Arc<Plan>, target: &Target, options: CsvOptions) -> Result<()> {
-    let (file, draft) = Draft::create(target)?;
-    csv_into(plan, target, file, options)?;
-    draft.keep()
-}
-
-fn csv_into(plan: &Arc<Plan>, target: &Target, file: File, options: CsvOptions) -> Result<()> {
-    let batches = execute(&optimize(plan))?;
-    let builder = arrow::csv::WriterBuilder::new()
-        .with_header(true)
-        .with_delimiter(options.delimiter);
-    // The writer produces UTF-8. For another encoding it writes each batch to memory, and
-    // the batch goes to the file converted.
-    let (mut writer, mut encoded) = match options.encoding {
-        None => (builder.build(CsvOutput::File(file)), None),
-        Some(encoding) => {
-            let text = Arc::<std::sync::Mutex<Vec<u8>>>::default();
-            let writer = builder.build(CsvOutput::Memory(text.clone()));
-            (writer, Some((encoding, file, text)))
-        }
-    };
-    let mut write = |batch: &RecordBatch| -> Result<()> {
-        writer.write(&for_text_file(batch)?)?;
-        if let Some((encoding, file, text)) = &mut encoded {
-            let mut text = text.lock().expect("the writer does not panic");
-            let bytes = encode(&String::from_utf8_lossy(&text), encoding).map_err(|c| {
-                let name = encoding.name().to_ascii_lowercase();
-                Error::new(format!("{c:?} cannot be written as {name}"))
-            })?;
-            file.write_all(&bytes).map_err(|err| target.refuse(err))?;
-            text.clear();
-        }
-        Ok(())
-    };
-    let mut wrote = false;
-    for batch in batches {
-        write(&batch?)?;
-        wrote = true;
-    }
-    // The header is written with the first batch, so an empty result still needs one.
-    if !wrote {
-        write(&RecordBatch::new_empty(convert::arrow_schema(
-            &plan.schema(),
-        )))?;
-    }
-    Ok(())
-}
-
-/// Where the CSV writer puts its text: straight into the file, or into memory on the way to
-/// another encoding.
-enum CsvOutput {
-    File(File),
-    Memory(Arc<std::sync::Mutex<Vec<u8>>>),
-}
-
-impl Write for CsvOutput {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        match self {
-            CsvOutput::File(file) => file.write(bytes),
-            CsvOutput::Memory(text) => text.lock().expect("the writer does not panic").write(bytes),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            CsvOutput::File(file) => file.flush(),
-            CsvOutput::Memory(_) => Ok(()),
-        }
-    }
-}
-
-/// `text` in `encoding`, or the first character that the encoding does not have.
-fn encode(text: &str, encoding: &'static Encoding) -> std::result::Result<Vec<u8>, char> {
-    let mut encoder = encoding.new_encoder();
-    let mut bytes = Vec::new();
-    let mut rest = text;
-    loop {
-        let room = encoder.max_buffer_length_from_utf8_without_replacement(rest.len());
-        bytes.reserve(room.unwrap_or(rest.len()).max(16));
-        let (result, read) =
-            encoder.encode_from_utf8_to_vec_without_replacement(rest, &mut bytes, true);
-        rest = &rest[read..];
-        match result {
-            EncoderResult::InputEmpty => return Ok(bytes),
-            EncoderResult::OutputFull => {}
-            EncoderResult::Unmappable(c) => return Err(c),
-        }
-    }
-}
-
-/// Writes one JSON object per row, a row per line.
-pub fn write_json(plan: &Arc<Plan>, target: &Target) -> Result<()> {
-    let (file, draft) = Draft::create(target)?;
-    let mut writer = arrow::json::LineDelimitedWriter::new(file);
-    for batch in execute(&optimize(plan))? {
-        writer.write_batches(&[&for_text_file(&batch?)?])?;
-    }
-    writer.finish()?;
-    drop(writer);
-    draft.keep()
-}
-
 pub fn write_parquet(plan: &Arc<Plan>, target: &Target) -> Result<()> {
+    packed::not_named_packed(target)?;
     let schema = convert::arrow_schema(&plan.schema());
     let properties = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
@@ -499,11 +371,24 @@ fn sql_name(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-/// Writes the rows of `plan` as a table of a SQLite database, in place of the table of that
-/// name if the database has one; the database is created if it does not exist. Dates,
-/// datetimes, and decimals are stored as text, and durations as seconds.
-pub fn write_sqlite(plan: &Arc<Plan>, target: &Target, table: &str) -> Result<()> {
+/// What to say when rows cannot be added to a table because it lacks a column that they have.
+/// `None` if it has them all.
+pub(crate) fn lacking(there: &[String], schema: &Schema, table: &str) -> Option<String> {
+    let mut names = schema.fields.iter().map(|field| &*field.name);
+    let missing = names.find(|name| !there.iter().any(|other| other == name))?;
+    Some(format!(
+        "the table `{table}` has no column `{missing}`; its columns are {}",
+        there.join(", ")
+    ))
+}
+
+/// Writes the rows of `plan` as a table of a SQLite database; the database is created if it does
+/// not exist. If it has a table of that name, the rows are added to it where `adding` says so, and
+/// it is replaced otherwise. Dates, datetimes, and decimals are stored as text, and durations as
+/// seconds.
+pub fn write_sqlite(plan: &Arc<Plan>, target: &Target, table: &str, adding: bool) -> Result<()> {
     use rusqlite::types::Value;
+    packed::not_named_packed(target)?;
     let fail = |err: rusqlite::Error| target.refuse(err);
     let schema = plan.schema();
     let columns = schema.fields.iter().map(|field| {
@@ -520,13 +405,34 @@ pub fn write_sqlite(plan: &Arc<Plan>, target: &Target, table: &str) -> Result<()
     let batches = collect(plan)?;
     let mut connection = rusqlite::Connection::open(&target.path).map_err(fail)?;
     let transaction = connection.transaction().map_err(fail)?;
-    let drop = format!("DROP TABLE IF EXISTS {}", sql_name(table));
-    transaction.execute(&drop, []).map_err(fail)?;
-    let create = format!("CREATE TABLE {} ({})", sql_name(table), columns.join(", "));
-    transaction.execute(&create, []).map_err(fail)?;
+    let there: Vec<String> = {
+        let columns = format!("PRAGMA table_info({})", sql_name(table));
+        let mut columns = transaction.prepare(&columns).map_err(fail)?;
+        let names = columns.query_map([], |row| row.get(1)).map_err(fail)?;
+        names.collect::<rusqlite::Result<_>>().map_err(fail)?
+    };
+    match adding && !there.is_empty() {
+        true => {
+            if let Some(message) = lacking(&there, &schema, table) {
+                return Err(target.refuse(message));
+            }
+        }
+        false => {
+            let drop = format!("DROP TABLE IF EXISTS {}", sql_name(table));
+            transaction.execute(&drop, []).map_err(fail)?;
+            let create = format!("CREATE TABLE {} ({})", sql_name(table), columns.join(", "));
+            transaction.execute(&create, []).map_err(fail)?;
+        }
+    }
     {
-        let slots = vec!["?"; schema.fields.len()].join(", ");
-        let insert = format!("INSERT INTO {} VALUES ({slots})", sql_name(table));
+        let names = schema.fields.iter().map(|field| sql_name(&field.name));
+        let names: Vec<String> = names.collect();
+        let slots = vec!["?"; names.len()].join(", ");
+        let insert = format!(
+            "INSERT INTO {} ({}) VALUES ({slots})",
+            sql_name(table),
+            names.join(", ")
+        );
         let mut insert = transaction.prepare(&insert).map_err(fail)?;
         for batch in batches {
             for row in 0..batch.num_rows() {

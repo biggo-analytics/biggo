@@ -430,7 +430,7 @@ error: expected a row type such as `{id: int}`, found int
 84 | read_json<int>("x.json")
    |           ^^^
 
-error: `write_sql` takes a table, the path of a SQLite database, and the name to store the table under
+error: `write_sql` takes a table, the path of a SQLite database, and the name to store the table under, and can take `append` by name
   --> check/values.bgo:85:1
    |
 85 | write_sql(sales, "x.db")

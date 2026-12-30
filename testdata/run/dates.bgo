@@ -27,7 +27,9 @@ print(format_date(friday, "%d/%m/%Y"), format_date(moment, "%Y%m%d %H:%M:%S"), f
 print(format_date(friday, "%d/%m/%Y", era = "buddhist"), format_date(friday, "%d/%m/%y", era = "buddhist"))
 print(parse_date("09/10/2026", "%d/%m/%Y"), parse_date("9 Oct 2026", "%d %b %Y"), parse_datetime("20260105 10:30", "%Y%m%d %H:%M"))
 print(parse_date("29/02/2567", "%d/%m/%Y", era = "buddhist"), parse_datetime("05/01/2569", "%d/%m/%Y", era = "buddhist"))
-print(try_parse_date("31/02/2026", "%d/%m/%Y"), try_parse_date("29/02/2568", "%d/%m/%Y", era = "buddhist"), try_parse_datetime("x", "%Y"))
+// Two digits of a year are of the century that began in 2500.
+print(parse_date("09/10/69", "%d/%m/%y", era = "buddhist"), parse_date("29/02/00", "%d/%m/%y"))
+print(try_parse_date("31/02/2026", "%d/%m/%Y"), try_parse_date("29/02/2568", "%d/%m/%Y", era = "buddhist"), try_parse_datetime("x", "%F"))
 
 print(time_bucket(moment, minutes(15)), time_bucket(moment, hours(1)), time_bucket(@1969-12-31T23:59, hours(6)))
 print(to_unix(moment), to_unix(@1970-01-01), from_unix(86400), from_unix(1.5), from_unix(-1))
@@ -36,7 +38,7 @@ print(fiscal_year(friday, 10), fiscal_year(@2026-09-30, 10), fiscal_year(friday,
 // A null argument gives null.
 let none: date? = null
 let blank: string? = null
-print(weekday(none), add_months(none, 1), days_between(none, friday), format_date(none, "%Y"), parse_date(blank, "%Y"))
+print(weekday(none), add_months(none, 1), days_between(none, friday), format_date(none, "%Y"), parse_date(blank, "%F"))
 print(format_date(friday, blank), make_date(2026, 1, to_int(blank)))
 
 // On columns.

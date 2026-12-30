@@ -10,8 +10,9 @@ use arrow::array::RecordBatch;
 use biggo_plan::Scan;
 use rayon::prelude::*;
 
-use crate::fields::{Nulls, Plainly, Texts};
-use crate::scan::{PIECE_BYTES, Pieces, Shape, Text, failed, reading};
+use crate::fields::{Fault, Nulls, Plainly, Spelled, Texts};
+use crate::packed::{Cut, Packing, Part, Parts, Unpacked};
+use crate::scan::{Batches, Cells, PIECE_BYTES, Pieces, Shape, Text, failed, reading};
 use crate::{Error, Result};
 
 /// Where a reader of CSV text stands between two characters.
@@ -85,6 +86,9 @@ fn whole_rows(data: &[u8], delimiter: u8) -> usize {
     }
     end
 }
+
+/// Which of the places that `through` gives is that for a block at whose start a row starts.
+const OUTSIDE: usize = Place::Outside as usize;
 
 /// The place at the end of `block` for each place there can be at its start, in the order of
 /// `Place`. Only the quotes in it matter, so the rest is passed over quickly.
@@ -208,33 +212,35 @@ impl Ranges {
         }
     }
 
-    /// If the text ends inside quotes, the start of its last row, and the quote that opens a
-    /// field there and is not closed.
-    fn unclosed(&self, mut start: usize) -> Option<(usize, usize)> {
-        if !self.done || self.place != Place::Inside {
-            return None;
-        }
-        let data: &[u8] = &self.text;
-        loop {
-            let end = row_end(data, start, Place::Outside, self.delimiter);
-            if end == data.len() {
-                break;
-            }
-            start = end;
-        }
-        let (mut place, mut opened) = (Place::Outside, start);
-        for (at, &byte) in data.iter().enumerate().skip(start) {
-            let next = match byte {
-                b'"' => place.after_quote(data, at, self.delimiter),
-                _ => place.after_other(),
-            };
-            if place == Place::Outside && next == Place::Inside {
-                opened = at;
-            }
-            place = next;
-        }
-        Some((start, opened))
+    /// The last row of the text and its quote that is not closed, if the text ends inside quotes.
+    fn unclosed(&self, start: usize) -> Option<(usize, usize)> {
+        let runs_away = self.done && self.place == Place::Inside;
+        runs_away.then(|| last_quote(&self.text, start, self.delimiter))
     }
+}
+
+/// In a text that ends inside quotes, and in which a row starts at `start`: where its last row
+/// starts, and the quote that opens a field there and is not closed.
+fn last_quote(data: &[u8], mut start: usize, delimiter: u8) -> (usize, usize) {
+    loop {
+        let end = row_end(data, start, Place::Outside, delimiter);
+        if end == data.len() {
+            break;
+        }
+        start = end;
+    }
+    let (mut place, mut opened) = (Place::Outside, start);
+    for (at, &byte) in data.iter().enumerate().skip(start) {
+        let next = match byte {
+            b'"' => place.after_quote(data, at, delimiter),
+            _ => place.after_other(),
+        };
+        if place == Place::Outside && next == Place::Inside {
+            opened = at;
+        }
+        place = next;
+    }
+    (start, opened)
 }
 
 /// Each range, and for the last one of a text that ends inside quotes, where that begins.
@@ -493,6 +499,8 @@ pub(crate) struct Table<'t> {
     pub(crate) width: usize,
     pub(crate) places: &'t [usize],
     pub(crate) nulls: Nulls<'t>,
+    /// Names the place in the file of the row that starts at a place in the text.
+    pub(crate) place: &'t dyn Fn(usize) -> String,
 }
 
 /// What is wrong with a text, and where in it the row starts that it is wrong in.
@@ -515,7 +523,7 @@ impl Table<'_> {
         &self,
         text: &str,
         most: usize,
-        batches: &mut Vec<RecordBatch>,
+        batches: &mut Batches,
     ) -> Result<Option<Wrong>> {
         // Places are kept in 32 bits, and may be twice as far as the text is long.
         if text.len() > (u32::MAX / 2) as usize {
@@ -523,7 +531,8 @@ impl Table<'_> {
             return Err(Error::new(format!("{file} has a row of more than 2 GB")));
         }
         if let Some(rows) = Regular::of(text, self.delimiter, self.width) {
-            let wrong = self.values(&rows, rows.rows().min(most), batches)?;
+            let count = rows.rows().min(most);
+            let wrong = self.values(&rows, count, |row| rows.start(row), batches)?;
             return Ok(wrong.map(|(row, what)| Wrong {
                 at: rows.start(row),
                 what,
@@ -531,8 +540,9 @@ impl Table<'_> {
         }
         let rows = Rows::of(text, self.delimiter, self.width);
         let count = rows.starts.len().min(most);
-        if let Some((row, what)) = self.values(&rows, count, batches)? {
-            let at = rows.starts[row] as usize;
+        let start = |row: usize| rows.starts[row] as usize;
+        if let Some((row, what)) = self.values(&rows, count, start, batches)? {
+            let at = start(row);
             return Ok(Some(Wrong { at, what }));
         }
         let odd = rows.odd.filter(|_| count < most);
@@ -548,7 +558,7 @@ impl Table<'_> {
         &self,
         mut source: impl BufRead,
         failed: impl Fn(io::Error) -> Error,
-        batches: &mut Vec<RecordBatch>,
+        batches: &mut Batches,
     ) -> Result<()> {
         let (mut text, mut enough) = (Vec::new(), PIECE_BYTES);
         loop {
@@ -589,20 +599,32 @@ impl Table<'_> {
         }
     }
 
-    /// Reads the first `count` rows, up to the first with a value that cannot be read.
+    /// Reads the first `count` rows, up to the first with a value that cannot be read. `start`
+    /// says where in the text a row starts.
     fn values<T: Texts>(
         &self,
         texts: &T,
         count: usize,
-        batches: &mut Vec<RecordBatch>,
+        start: impl Fn(usize) -> usize,
+        batches: &mut Batches,
     ) -> Result<Option<(usize, What)>> {
-        let (shape, places) = (self.shape, self.places);
-        let notation = Plainly { zone: shape.zone };
-        let bad = shape.rows(texts, count, places, self.nulls, &notation, batches)?;
-        Ok(bad.map(|(row, index, fault)| {
-            let field = &shape.read.fields[index];
-            (row, What::Value(fault.message(field, "column")))
-        }))
+        let shape = self.shape;
+        let cells = Cells {
+            texts,
+            count,
+            places: self.places,
+            nulls: self.nulls,
+        };
+        let what =
+            |index: usize, fault: &Fault| shape.told(fault, &shape.read.fields[index], "column");
+        let told = |row: usize, index: usize, fault: Fault| {
+            format!("{}: {}", (self.place)(start(row)), what(index, &fault))
+        };
+        let bad = match &shape.spelling {
+            None => shape.rows(&cells, &Plainly { zone: shape.zone }, batches, told)?,
+            Some(spelling) => shape.rows(&cells, &Spelled(spelling), batches, told)?,
+        };
+        Ok(bad.map(|(row, index, fault)| (row, What::Value(what(index, &fault)))))
     }
 }
 
@@ -616,27 +638,33 @@ pub(crate) fn after_blank_lines(data: &[u8], start: usize) -> usize {
             .count()
 }
 
-/// The names of the columns of a file, and where its rows start.
-fn layout(scan: &Scan, shape: &Shape, data: &[u8]) -> Result<(Vec<String>, usize)> {
-    let shown = &scan.display_path;
-    let delimiter = scan.csv.delimiter;
-    // The lines before the table are not rows of it, so a quote in them opens nothing.
+/// Where the first row of a file is, after `skip` lines that are not of the table. They are not
+/// rows of it, so a quote in them opens nothing.
+pub(crate) fn first_row_at(data: &[u8], skip: usize, delimiter: u8) -> Range<usize> {
     let mut start = match data.starts_with(b"\xef\xbb\xbf") {
         true => 3,
         false => 0,
     };
-    for _ in 0..scan.read.skip {
+    for _ in 0..skip {
         start = line_end(data, start);
     }
-    if start == data.len() && scan.read.skip > 0 {
+    let start = after_blank_lines(data, start);
+    start..row_end(data, start, Place::Outside, delimiter)
+}
+
+/// The names of the columns of a file, and where its rows start.
+fn layout(scan: &Scan, shape: &Shape, data: &[u8]) -> Result<(Vec<String>, usize)> {
+    let shown = &scan.display_path;
+    let delimiter = scan.csv.delimiter;
+    let row = first_row_at(data, scan.read.skip, delimiter);
+    if row.start == data.len() && scan.read.skip > 0 {
         return Err(Error::new(format!(
             "{shown} has nothing after the {} lines that `skip` passes over",
             scan.read.skip
         )));
     }
-    let start = after_blank_lines(data, start);
-    let end = row_end(data, start, Place::Outside, delimiter);
-    let Ok(row) = std::str::from_utf8(&data[start..end]) else {
+    let start = row.start;
+    let Ok(row) = std::str::from_utf8(&data[row]) else {
         return Err(not_utf8(shown));
     };
     let (first, length) = first_row(row, delimiter);
@@ -688,8 +716,20 @@ fn not_utf8(file: &str) -> Error {
     ))
 }
 
-pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
-    let text = Arc::new(Text::open(scan)?);
+/// Rows to read together, which are a part of a text.
+struct Block {
+    text: Arc<Text>,
+    rows: Range<usize>,
+    /// The quote after these rows that opens a field and is never closed, if there is one.
+    unclosed: Option<usize>,
+    /// The lines of the file that are before the text.
+    lines: usize,
+}
+
+type Blocks = Box<dyn Iterator<Item = Result<Block>> + Send>;
+
+/// The rows of a file that is there as it is, in blocks, and the names of its columns.
+fn blocks(scan: &Scan, shape: &Shape, text: Arc<Text>) -> Result<(Vec<String>, Blocks)> {
     if text.is_empty() {
         return Err(Error::new(format!("{} is empty", scan.display_path)));
     }
@@ -713,29 +753,140 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
         }
     };
     let (names, body) = text.read(&scan.display_path, |text| layout(scan, shape, text))?;
+    let ranges = Ranges::new(text.clone(), body, PIECE_BYTES, scan.csv.delimiter);
+    let blocks = ranges.map(move |(rows, unclosed)| {
+        Ok(Block {
+            text: text.clone(),
+            rows,
+            unclosed,
+            lines: 0,
+        })
+    });
+    Ok((names, Box::new(blocks)))
+}
+
+/// The same for a packed file, of which no more is unpacked than what is asked for.
+fn packed_blocks(
+    scan: &Scan,
+    shape: &Shape,
+    mut unpacked: Unpacked,
+) -> Result<(Vec<String>, Blocks)> {
+    let delimiter = scan.csv.delimiter;
+    let mut held = Vec::new();
+    let mut enough = PIECE_BYTES;
+    loop {
+        unpacked.fill_row(&mut held, enough)?;
+        let row = first_row_at(&held, scan.read.skip, delimiter);
+        if unpacked.ended() || row.end < held.len() {
+            break;
+        }
+        enough = held.len() * 2;
+    }
+    if held.is_empty() {
+        return Err(Error::new(format!("{} is empty", scan.display_path)));
+    }
+    let (names, body) = layout(scan, shape, &held)?;
+    let lines = line_of(&held, body) - 1;
+    let held = held.split_off(body);
+    let parts = Parts::new(unpacked, held, lines, cutter(PIECE_BYTES, delimiter));
+    let blocks = parts.map(move |part| {
+        let Part { text, lines, last } = part?;
+        let whole = 0..text.len();
+        let ends_in = |text: &Text| through(text, 0..text.len(), delimiter)[OUTSIDE];
+        let runs_away = last && ends_in(&text) == Place::Inside;
+        let (rows, unclosed) = match runs_away {
+            true => {
+                let (row, quote) = last_quote(&text, 0, delimiter);
+                (0..row, Some(quote))
+            }
+            false => (whole, None),
+        };
+        Ok(Block {
+            text,
+            rows,
+            unclosed,
+            lines,
+        })
+    });
+    Ok((names, Box::new(blocks)))
+}
+
+/// Cuts a text that becomes known bit by bit at the places where `Ranges` cuts it, so that a
+/// query gives the same for a file and for the same file when it is packed.
+fn cutter(target: usize, delimiter: u8) -> impl FnMut(&[u8]) -> Cut + Send {
+    // The next cut is where the row ends that this block starts in. The part starts at `start`.
+    let (mut block, mut start) = (1, 0);
+    move |held| {
+        while block * target < start {
+            block += 1;
+        }
+        let at = block * target - start;
+        if held.len() <= at {
+            return Cut::Beyond(at + target / 32);
+        }
+        let place = through(held, 0..at, delimiter)[OUTSIDE];
+        let end = row_end(held, at, place, delimiter);
+        if end == held.len() {
+            return Cut::Beyond(held.len() * 2);
+        }
+        block += 1;
+        start += end;
+        Cut::At(end)
+    }
+}
+
+pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
+    let mut text = Arc::new(Text::open(scan)?);
+    let (names, blocks) = match Packing::of(&text) {
+        None => blocks(scan, shape, text)?,
+        Some(packing) => {
+            let unpacked = Unpacked::new(&text, packing, &scan.display_path)?;
+            match scan.csv.encoding {
+                None => packed_blocks(scan, shape, unpacked)?,
+                Some(_) => {
+                    text = Arc::new(Text::Held(unpacked.rest(Vec::new())?));
+                    self::blocks(scan, shape, text)?
+                }
+            }
+        }
+    };
     let places: Arc<[usize]> = places(scan, shape, &names)?.into();
     let (delimiter, width, header) = (scan.csv.delimiter, names.len(), scan.read.header);
     let nulls: Arc<[Arc<str>]> = scan.read.nulls.clone().into();
     let (shape, most) = (shape.clone(), shape.most());
-    let ranges = Ranges::new(text.clone(), body, PIECE_BYTES, delimiter);
-    let pieces = ranges.flat_map(move |(range, unclosed)| {
+    let pieces = blocks.flat_map(move |block| {
+        let Block {
+            text,
+            rows: range,
+            unclosed,
+            lines,
+        } = match block {
+            Ok(block) => block,
+            Err(err) => return std::iter::once(failed(err)).chain(None),
+        };
         let (source, file) = (text.clone(), shape.file.clone());
-        let (text, shape) = (text.clone(), shape.clone());
+        let shape = shape.clone();
         let (places, nulls) = (places.clone(), nulls.clone());
         let open = unclosed.map(|quote| {
-            let line = line_of(&text, quote);
+            let line = lines + line_of(&text, quote);
             failed(Error::new(format!(
                 "{}, line {line}: the quote that opens a field here is never closed",
                 shape.file
             )))
         });
-        let piece = move |batches: &mut Vec<_>| {
+        let piece = move |batches: &mut Batches| {
+            let start = range.start;
+            let place = |at: usize| {
+                let line = lines + line_of(&text, start + at);
+                format!("{}, line {line}", shape.file)
+            };
             let table = Table {
                 shape: &shape,
                 delimiter,
                 width,
                 places: &places,
                 nulls: Nulls::Empty(&nulls),
+                place: &place,
             };
             let (rows, broken) = match std::str::from_utf8(&text[range.clone()]) {
                 Ok(rows) => (rows, false),
@@ -762,7 +913,6 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                     false => Ok(()),
                 };
             };
-            let (file, line) = (&shape.file, line_of(&text, range.start + at));
             let what = match what {
                 What::Value(what) => what,
                 What::Width(found) => {
@@ -775,7 +925,7 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                     format!("the row has {found}, but the {first} has {width}")
                 }
             };
-            Err(Error::new(format!("{file}, line {line}: {what}")))
+            Err(Error::new(format!("{}: {what}", place(at))))
         };
         std::iter::once(reading(&source, &file, piece)).chain(open)
     });
@@ -787,11 +937,53 @@ mod tests {
     use biggo_plan::{ColType, DataType, Field};
 
     use super::*;
+    use crate::packed::tests::gzip;
 
     fn ranges(data: &[u8], target: usize, delimiter: u8) -> Vec<Range<usize>> {
         let text = Arc::new(Text::Held(data.to_vec()));
         let ranges = Ranges::new(text, 0, target, delimiter);
         ranges.map(|(range, _)| range).collect()
+    }
+
+    #[test]
+    fn a_packed_text_is_cut_where_the_text_is() {
+        let parts = [
+            "a",
+            "b",
+            ",",
+            "\"",
+            "\"",
+            "\n",
+            "\n",
+            "\r\n",
+            "\r",
+            "\"\"",
+            "some words",
+        ];
+        let mut below = chance();
+        for _ in 0..500 {
+            let count = below(60) + 1;
+            let text: String = (0..count).map(|_| parts[below(parts.len())]).collect();
+            let packed = Arc::new(Text::Held(gzip(text.as_bytes())));
+            for target in [1, 2, 3, 5, 8, 13, 40] {
+                let unpacked = Unpacked::new(&packed, Packing::Gzip, "x.csv.gz").unwrap();
+                let parts = Parts::new(unpacked, Vec::new(), 0, cutter(target, b','));
+                let (mut at, mut found) = (0, Vec::new());
+                for part in parts {
+                    let Part {
+                        text: part, lines, ..
+                    } = part.unwrap();
+                    assert_eq!(lines, line_of(text.as_bytes(), at) - 1, "{text:?}");
+                    assert_eq!(part[..], text.as_bytes()[at..at + part.len()]);
+                    found.push(at..at + part.len());
+                    at += part.len();
+                }
+                // The last range of a text that ends inside quotes leaves out its last row.
+                let mut known = ranges(text.as_bytes(), target, b',');
+                known.last_mut().unwrap().end = text.len();
+                assert_eq!(found, known, "{text:?} cut at {target}");
+            }
+        }
     }
 
     /// The rows of a text as the `csv` crate finds them, which knows the format well.
@@ -1015,6 +1207,7 @@ mod tests {
             width: 2,
             places: &[0, 1],
             nulls: Nulls::Only("\\N"),
+            place: &|_| String::new(),
         };
         let mut text = String::new();
         for id in 0..150_000 {
@@ -1024,7 +1217,7 @@ mod tests {
                 _ => "9,\"\"\n",
             };
         }
-        let mut batches = Vec::new();
+        let mut batches = Batches::default();
         let source = io::BufReader::with_capacity(1 << 16, Dripping(text.as_bytes(), 9_999));
         let read = table.receive(source, |err| Error::new(err.to_string()), &mut batches);
         read.unwrap();
@@ -1036,7 +1229,7 @@ mod tests {
             .sum();
         assert_eq!(missing, 50_000);
 
-        let mut batches = Vec::new();
+        let mut batches = Batches::default();
         let source = io::BufReader::new(&b"1,a\nx,b\n"[..]);
         let read = table.receive(source, |err| Error::new(err.to_string()), &mut batches);
         let message = read.unwrap_err().message;

@@ -18,6 +18,9 @@ const SECOND: i64 = 1_000_000;
 /// What the year 1 of the common era is in the Buddhist era, which Thai dates are written in.
 const BUDDHIST: i64 = 543;
 
+/// The century of a year of the Buddhist era that is written with two digits: 69 is 2569.
+const BUDDHIST_CENTURY: i32 = 2500;
+
 /// The message for a result that no date can hold.
 pub const OUT_OF_RANGE: &str = "the date is out of range";
 
@@ -258,6 +261,49 @@ impl Era {
     }
 }
 
+/// A part of a pattern that most dates are written in: a number of two digits, or of four for the
+/// year, or a mark between two of them.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Year,
+    /// The place of the number among the month, the day, the hour, the minute and the second.
+    Two(usize),
+    Mark(u8),
+}
+
+/// The steps of a pattern that has no other parts.
+fn steps(items: &[Item]) -> Option<Vec<Step>> {
+    let mut steps = Vec::new();
+    for item in items {
+        use Numeric::{Day, Hour, Minute, Month, Second, Year};
+        steps.push(match item {
+            Item::Numeric(Year, Pad::Zero) => Step::Year,
+            Item::Numeric(Month, Pad::Zero) => Step::Two(0),
+            Item::Numeric(Day, Pad::Zero) => Step::Two(1),
+            Item::Numeric(Hour, Pad::Zero) => Step::Two(2),
+            Item::Numeric(Minute, Pad::Zero) => Step::Two(3),
+            Item::Numeric(Second, Pad::Zero) => Step::Two(4),
+            Item::Literal(text) | Item::Space(text) if text.len() == 1 => {
+                Step::Mark(text.as_bytes()[0])
+            }
+            Item::OwnedLiteral(text) | Item::OwnedSpace(text) if text.len() == 1 => {
+                Step::Mark(text.as_bytes()[0])
+            }
+            _ => return None,
+        });
+    }
+    let years = steps.iter().filter(|step| matches!(step, Step::Year));
+    let mut twos: Vec<usize> = Vec::new();
+    twos.extend(steps.iter().filter_map(|step| match step {
+        Step::Two(place) => Some(place),
+        _ => None,
+    }));
+    twos.sort_unstable();
+    // A date, and all of a time of day down to the minutes or the seconds, or nothing of it.
+    let whole = matches!(twos[..], [0, 1] | [0, 1, 2, 3] | [0, 1, 2, 3, 4]);
+    (years.count() == 1 && whole).then_some(steps)
+}
+
 /// A pattern for writing and reading dates, such as `%d/%m/%Y`.
 #[derive(Clone, Debug)]
 pub struct Pattern {
@@ -266,7 +312,18 @@ pub struct Pattern {
     text: String,
     /// Whether it writes the same for all the moments of a day.
     whole_days: bool,
+    /// The parts of the pattern, if they are quick to read.
+    steps: Option<Vec<Step>>,
 }
+
+/// The rest of a pattern follows from its text.
+impl PartialEq for Pattern {
+    fn eq(&self, other: &Pattern) -> bool {
+        (&self.text, self.era) == (&other.text, other.era)
+    }
+}
+
+impl Eq for Pattern {}
 
 impl Pattern {
     /// Compiles a pattern. The error says what is wrong with it.
@@ -276,6 +333,7 @@ impl Pattern {
             .parse_to_owned()
             .map_err(|_| wrong())?;
         let mut pattern = Pattern {
+            steps: steps(&items),
             items,
             era,
             text: text.to_string(),
@@ -299,8 +357,40 @@ impl Pattern {
         }
     }
 
+    /// An error if no text can be read by the pattern: as a date, or as a moment if it is to give
+    /// the `time` as well. A pattern that writes dates may leave a part of them out.
+    pub fn reads(&self, time: bool) -> Result<(), String> {
+        // Two moments, for digits that run into each other can be read at some and not at others.
+        let samples = [[2010, 11, 12, 10, 11, 12], [2001, 2, 3, 4, 5, 6]];
+        let mut samples = samples.iter().filter_map(|sample| make_datetime(*sample));
+        let read = samples.any(|moment| {
+            let text = self.format(moment).unwrap_or_default();
+            match time {
+                true => self.parse_datetime(&text).is_some(),
+                false => self.parse_date(&text).is_some(),
+            }
+        });
+        match read {
+            true => Ok(()),
+            false if time && self.reads(false).is_ok() => Err(format!(
+                "no time can be read by `{}`: it lacks the hour, or whether that is before noon; \
+                 `%H:%M` and `%I:%M %p` tell the time",
+                self.text
+            )),
+            false => Err(format!(
+                "no date can be read by `{}`: it has to have the day, the month and the year, as \
+                 `%d/%m/%Y` has",
+                self.text
+            )),
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    pub fn era(&self) -> Era {
+        self.era
     }
 
     /// Whether the pattern shows no part of the time of day.
@@ -356,20 +446,66 @@ impl Pattern {
             Era::Common => parsed.to_naive_date().ok(),
             // The year is another calendar's, so the date is put together here.
             Era::Buddhist => {
-                let year = i64::from(parsed.year()?) - BUDDHIST;
+                let year = match (parsed.year(), parsed.year_div_100()) {
+                    (None, None) => parsed.year_mod_100()? + BUDDHIST_CENTURY,
+                    (None, Some(century)) => century * 100 + parsed.year_mod_100()?,
+                    (year, _) => year?,
+                };
+                let year = i64::from(year) - BUDDHIST;
                 NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, parsed.month()?, parsed.day()?)
             }
         }
     }
 
+    /// The day that a text spells and the seconds since its start, if the pattern has quick steps
+    /// and every number in the text has all of its digits. `None` says nothing about any other
+    /// text: the library reads that.
+    fn quick(&self, text: &str) -> Option<(i32, i64)> {
+        let mut rest = text.as_bytes();
+        let mut year = 0;
+        let mut numbers = [0; 5];
+        let digit = |byte: u8| Some(i64::from(byte.wrapping_sub(b'0'))).filter(|digit| *digit < 10);
+        for step in self.steps.as_ref()? {
+            match (*step, rest) {
+                (Step::Year, [a, b, c, d, after @ ..]) => {
+                    let digits = [digit(*a)?, digit(*b)?, digit(*c)?, digit(*d)?];
+                    year = digits.iter().fold(0, |year, digit| year * 10 + digit);
+                    rest = after;
+                }
+                (Step::Two(place), [a, b, after @ ..]) => {
+                    numbers[place] = digit(*a)? * 10 + digit(*b)?;
+                    rest = after;
+                }
+                (Step::Mark(mark), [byte, after @ ..]) if *byte == mark => rest = after,
+                _ => return None,
+            }
+        }
+        let [month, day, hour, minute, second] = numbers;
+        if !rest.is_empty() || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        let year = match self.era {
+            Era::Common => year,
+            Era::Buddhist => year - BUDDHIST,
+        };
+        let day = make_date(year, month, day)?;
+        Some((day, hour * 3600 + minute * 60 + second))
+    }
+
     /// The date that `text` spells in this pattern, as days since 1970-01-01.
     pub fn parse_date(&self, text: &str) -> Option<i32> {
-        day_number(self.date_of(&self.parsed(text)?)?)
+        match self.quick(text) {
+            Some((day, _)) => Some(day),
+            None => day_number(self.date_of(&self.parsed(text)?)?),
+        }
     }
 
     /// The moment that `text` spells in this pattern. A pattern with no time of day gives
     /// the start of the day.
     pub fn parse_datetime(&self, text: &str) -> Option<i64> {
+        if let Some((day, seconds)) = self.quick(text) {
+            return Some(i64::from(day) * DAY + seconds * SECOND);
+        }
         let parsed = self.parsed(text)?;
         let days = day_number(self.date_of(&parsed)?)?;
         let timed = self.items.iter().any(|item| {
@@ -427,6 +563,75 @@ mod tests {
         ] {
             assert!(!whole_days(times), "{times}");
         }
+    }
+
+    #[test]
+    fn the_quick_way_to_read_a_date_is_that_of_the_library() {
+        let mut seed = 1u64;
+        let mut below = |limit: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % limit
+        };
+        let patterns = [
+            "%d/%m/%Y",
+            "%Y-%m-%d",
+            "%Y%m%d",
+            "%m.%d.%Y %H:%M",
+            "%d/%m/%Y %H:%M:%S",
+            "%Y-%m-%dT%H:%M",
+            "%d/%m/%Y %H",
+            "%M:%H %d/%m/%Y",
+            "%d/%m/%d/%Y",
+        ];
+        let mut quick = 0;
+        for pattern in patterns {
+            for era in [Era::Common, Era::Buddhist] {
+                let pattern = Pattern::new(pattern, era).unwrap();
+                let plain = Pattern {
+                    steps: None,
+                    ..pattern.clone()
+                };
+                for _ in 0..3000 {
+                    // Mostly texts that nearly are in the pattern.
+                    let year = [2026, 2569, 2024, 2567, 1, 10_000, 543][below(7)];
+                    let (month, day) = (below(14), below(33));
+                    let (hour, minute, second) = (below(26), below(62), below(62));
+                    let mut text = pattern
+                        .text()
+                        .replace("%Y", &format!("{year:04}"))
+                        .replace("%m", &format!("{month:02}"))
+                        .replace("%d", &format!("{day:02}"))
+                        .replace("%H", &format!("{hour:02}"))
+                        .replace("%M", &format!("{minute:02}"))
+                        .replace("%S", &format!("{second:02}"));
+                    if below(3) == 0 {
+                        let at = below(text.len());
+                        match below(3) {
+                            0 => drop(text.remove(at)),
+                            1 => text.insert(at, ['0', ' ', '/', 'x', '-'][below(5)]),
+                            _ => text.insert(at, '9'),
+                        }
+                    }
+                    quick += usize::from(pattern.quick(&text).is_some());
+                    let (date, moment) = (plain.parse_date(&text), plain.parse_datetime(&text));
+                    assert_eq!(
+                        pattern.parse_date(&text),
+                        date,
+                        "{text} in {}",
+                        pattern.text()
+                    );
+                    assert_eq!(
+                        pattern.parse_datetime(&text),
+                        moment,
+                        "{text} in {}",
+                        pattern.text()
+                    );
+                }
+            }
+        }
+        assert!(quick > 5000, "{quick}");
     }
 
     #[test]
@@ -580,9 +785,49 @@ mod tests {
         assert_eq!(thai.parse_date("29/02/2568"), None);
         let short = Pattern::new("%d/%m/%y", Era::Buddhist).unwrap();
         assert_eq!(short.format(at("2026-10-09T00:00")).unwrap(), "09/10/69");
-        assert_eq!(short.parse_date("09/10/69"), None);
+        assert_eq!(short.parse_date("09/10/69"), Some(day("2026-10-09")));
+        assert_eq!(short.parse_date("29/02/68"), None);
+        assert_eq!(short.parse_date("01/01/00"), Some(day("1957-01-01")));
         assert_eq!(Era::named("buddhist"), Ok(Era::Buddhist));
         assert!(Era::named("be").is_err());
+    }
+
+    #[test]
+    fn a_pattern_that_reads_has_every_part_of_a_date() {
+        let reads = |text: &str, era, time| Pattern::new(text, era).unwrap().reads(time);
+        for text in [
+            "%d/%m/%Y",
+            "%d/%m/%y",
+            "%F",
+            "%d %b %Y",
+            "%Y-%j",
+            "%G-W%V-%u",
+            "%-d%-m%Y",
+            "%C%y%m%d",
+        ] {
+            assert_eq!(reads(text, Era::Common, false), Ok(()), "{text}");
+            assert_eq!(reads(text, Era::Common, true), Ok(()), "{text}");
+        }
+        for text in ["%d/%m/%Y", "%d/%m/%y", "%-d %B %Y"] {
+            assert_eq!(reads(text, Era::Buddhist, false), Ok(()), "{text}");
+        }
+        for text in [
+            "%d/%m/%Y %H:%M",
+            "%d/%m/%Y %I:%M %p",
+            "%d/%m/%Y %H:%M:%S%.f",
+        ] {
+            assert_eq!(reads(text, Era::Common, true), Ok(()), "{text}");
+        }
+        for text in ["dd/mm/yyyy", "%d/%m", "%m/%Y", "%H:%M", "%A %d %B"] {
+            let error = reads(text, Era::Common, false).unwrap_err();
+            assert!(error.starts_with(&format!("no date can be read by `{text}`: ")));
+            assert_eq!(reads(text, Era::Common, true), Err(error));
+        }
+        for text in ["%d/%m/%Y %I:%M", "%d/%m/%Y %M:%S"] {
+            assert_eq!(reads(text, Era::Common, false), Ok(()), "{text}");
+            let error = reads(text, Era::Common, true).unwrap_err();
+            assert!(error.starts_with(&format!("no time can be read by `{text}`: ")));
+        }
     }
 
     #[test]

@@ -1,0 +1,67 @@
+(type Line {day: date, note: string?, amount: decimal})
+(let first: list<Line>
+  (list
+    (record (day: @2026-01-05) (note: "a, \"b\"") (amount: 1.5d))
+    (record (day: @2026-01-06) (note: null) (amount: 2.25d))))
+(let second: list<Line>
+  (list (record (day: @2026-01-07) (note: "ข\u{e49}อความ") (amount: 3d))))
+(fn both(read: fn() -> table<Line>) -> table<Line>
+  (block
+    (let found (call read))
+    (call assert_eq
+      (|> found (call collect))
+      (call union (call from_rows first) (call from_rows second)))
+    found))
+(call write_csv (call from_rows first) "out/adding/log.csv")
+(call write_csv (call from_rows second) "out/adding/log.csv" (append: true))
+(call print (call read_text "out/adding/log.csv"))
+(|>
+  (call both (lambda () (block (call read_csv <Line> "out/adding/log.csv"))))
+  (call print))
+(call write_json (call from_rows first) "out/adding/log.json")
+(call write_json (call from_rows second) "out/adding/log.json" (append: true))
+(call print (call read_text "out/adding/log.json"))
+(|>
+  (call both (lambda () (block (call read_json <Line> "out/adding/log.json"))))
+  (call count)
+  (call print))
+(call write_sql (call from_rows first) "out/adding/log.db" "log")
+(call write_sql
+  (call from_rows second)
+  "out/adding/log.db"
+  "log"
+  (append: true))
+(|>
+  (call both
+    (lambda ()
+      (block (call read_sql <Line> "out/adding/log.db" "select * from log"))))
+  (call count)
+  (call print))
+(call write_text "" "out/adding/new.csv")
+(call write_csv (call from_rows second) "out/adding/new.csv" (append: true))
+(call print (call read_text "out/adding/new.csv"))
+(call write_sql (call from_rows second) "out/adding/log.db" "other")
+(call write_sql
+  (call from_rows second)
+  "out/adding/log.db"
+  "other"
+  (append: false))
+(call print
+  (call read_sql <{n: int}> "out/adding/log.db" "select count(*) as n from other"))
+(call write_text "day,note,amount\n2026-01-01,x,1" "out/adding/hand.csv")
+(call write_csv (call from_rows second) "out/adding/hand.csv" (append: true))
+(call print (call read_text "out/adding/hand.csv"))
+(call write_csv
+  (call read_csv <Line> "out/adding/log.csv")
+  "out/adding/log.csv"
+  (append: true))
+(call print (|> (call read_csv <Line> "out/adding/log.csv") (call count)))
+(call write_sql
+  (|> (call from_rows second) (call select amount day))
+  "out/adding/log.db"
+  "log"
+  (append: true))
+(call print
+  (|>
+    (call read_sql <Line> "out/adding/log.db" "select * from log")
+    (call tail 1)))

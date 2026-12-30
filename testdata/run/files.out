@@ -1,0 +1,17 @@
+true true false
+["data/logs/2025-12.csv", "data/logs/2026-01.csv", "data/logs/2026-02.csv"]
+[] ["data/sales.csv"] []
+data/logs/2025-12.csv 1
+data/logs/2026-01.csv 2
+data/logs/2026-02.csv 1
+true
+["one", "two\r", "สาม", "four", ""]
+ราคา ฿5
+true true
+# Sales
+
+| region | units |
+| --- | ---: |
+| east | 7 |
+| north | 21 |
+| south | 17 |

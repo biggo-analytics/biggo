@@ -134,6 +134,7 @@ fn command(session: &mut Session<io::Stdout>, line: &str) -> bool {
 /// An entry is one line, or several when the line stops midway, as with an open `(` or `{`.
 /// A line that starts with `:` is a command to the REPL; `:help` lists them.
 pub fn repl() -> u8 {
+    biggo_exec::take_stdin("what is typed here comes from there");
     let mut input = match Input::new() {
         Ok(input) => input,
         Err(err) => {
@@ -192,7 +193,9 @@ pub fn repl() -> u8 {
             input.remember(&entry);
             biggo_exec::go_on();
             let run = || session.run(NAME, &entry, Outcome::Shown);
-            if let Ok(Err(failure)) = catch_unwind(AssertUnwindSafe(run)) {
+            let ran = catch_unwind(AssertUnwindSafe(run));
+            crate::print_notes(&session.vm().notes());
+            if let Ok(Err(failure)) = ran {
                 // Once standard output is gone there is no one left to talk to.
                 if failure.io().is_some() {
                     return 0;
