@@ -42,21 +42,19 @@ fn run(path: &Path, source: &str, explain: bool) -> String {
     // What is said of a file that is not there names this directory, which is elsewhere on
     // every machine.
     let shown = shown_path(folder.strip_prefix(&root).unwrap());
-    let output = output.replace(&shown_path(folder), &shown);
-    let machine = shown_path(root.parent().unwrap());
-    assert!(
-        !output.contains(&machine),
-        "{name} prints a path of this machine:\n{output}"
-    );
-    output
+    output.replace(&shown_path(folder), &shown)
 }
 
 /// Compares `actual` with the snapshot file, or rewrites the file when `BIGGO_BLESS` is set.
 fn snapshot(path: &Path, actual: &str, failures: &mut Vec<String>) {
-    if std::env::var_os("BIGGO_BLESS").is_some() {
+    let root = testdata();
+    let name = shown_path(path.strip_prefix(&root).unwrap());
+    let machine = shown_path(root.parent().unwrap());
+    if actual.contains(&machine) {
+        failures.push(format!("{name} has a path of this machine:\n{actual}"));
+    } else if std::env::var_os("BIGGO_BLESS").is_some() {
         fs::write(path, actual).unwrap();
     } else if fs::read_to_string(path).ok().as_deref() != Some(actual) {
-        let name = shown_path(path.strip_prefix(testdata()).unwrap());
         failures.push(format!("{name} does not match; got:\n{actual}"));
     }
 }

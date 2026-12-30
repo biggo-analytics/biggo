@@ -559,7 +559,10 @@ fn imports_use_the_open_text_of_a_file() {
             vec!["there is no file `/work/nowhere.bgo`"],
         ),
     ];
-    assert_eq!(reports(&replies), expected);
+    // The errors of `main` are told twice if they are found before its next text comes.
+    let mut reports = reports(&replies);
+    reports.dedup();
+    assert_eq!(reports, expected);
     let in_main = replies.iter().rfind(|reply| reply["params"]["uri"] == main);
     let error = &in_main.unwrap()["params"]["diagnostics"][0];
     assert_eq!(error["range"]["start"]["line"], 2);
