@@ -122,6 +122,8 @@ through a new variant. It says nothing about these:
   VS Code grammar, the table "Keywords and operators" of docs/06, and docs/02 and docs/10. A new way to
   write a chain that gets no deeper brackets has to count its links (`MAX_LINKS`), which the stacks of
   all threads (`WORKER_STACK`) are sized for.
+- **A new place where a name is declared or used** has to note it (`note_declared` and `note_name`
+  in `uses.rs`), or an editor shows nothing there.
 - **`Expr::error` in the checker** must come with a diagnostic, or the bytecode compiler panics.
 
 A pipeline means what it gives when every step is collected. The optimizer may leave out an error, but

@@ -49,9 +49,9 @@ read_csv<Sale>("docs/data/sales.csv")
   and where it is behind). It computes column by column on Apache Arrow, has an optimizer, and
   runs every stage in parallel.
 - **Reproducible results.** The result is identical bit for bit, however many threads are used.
-- **A small but complete language.** Functions, lambdas, `match`, records, maps, lists, `import`,
-  `decimal` for money, `datetime` and `duration` for time, regular expressions, and program
-  arguments.
+- **A small but complete language.** Functions, also for values of any type or for any table,
+  lambdas, `match`, records, maps, lists, `import`, `decimal` for money, `datetime` and `duration`
+  for time, regular expressions, and program arguments.
 - **Reads and writes several formats.** CSV (any delimiter, encodings such as TIS-620, files
   with titles or without a header, numbers and dates such as `1.234,50` and `31/12/2569`), Excel,
   Parquet, JSON, SQLite, PostgreSQL and MySQL, many files at once by a pattern, files packed with
@@ -87,14 +87,15 @@ Read on: [Getting started](docs/01-getting-started.md)
 
 ## The language at a glance
 
-Ordinary code: functions, lambdas, `match`, records and maps:
+Ordinary code: functions, lambdas, `match`, records and strings with values in them:
 
 ```biggo
 fn tier(score: int?) -> string {
   match score {
     null => "no score"
     100 => "full marks"
-    _ => if (score ?? 0) >= 50 { "pass" } else { "fail" }
+    >= 50 => "pass"
+    _ => "fail"
   }
 }
 
@@ -103,16 +104,16 @@ let students = [
   { name: "Bo", score: 45 },
   { name: "Cy", score: null },
 ]
-each(students, fn(s) { print(s.name, tier(s.score)) })
+each(students, fn(s) { print(f"{s.name}: {tier(s.score)}") })
 
 let passed = filter(students, fn(s) { (s.score ?? 0) >= 50 })
 print(map(passed, fn(s) { s.name }), len(passed))
 ```
 
 ```text output
-Ann full marks
-Bo fail
-Cy no score
+Ann: full marks
+Bo: fail
+Cy: no score
 ["Ann"] 1
 ```
 
@@ -315,8 +316,6 @@ python3 bench/run.py           # benchmarks (build with --release and generate t
   the query. Of the database servers, PostgreSQL, MySQL and MariaDB can be read and written.
 - There are no `for` or `while` loops (use `map`, `filter`, `fold`, `each`, or recursion), and a
   variable cannot be assigned a new value.
-- A function cannot pass through columns of a table that it does not name, and there are no
-  generic functions.
 - The language server has no go-to-definition or rename yet. The VS Code extension has been
   packaged and its grammar tested, but it has not been run inside VS Code.
 - The tests run on macOS, Linux and Windows on every change. On Windows nothing more than the
@@ -329,9 +328,9 @@ every function and feature that is planned, with its priority.
 
 | Goal | Built | Still to come |
 | --- | --- | --- |
-| 0.2: the standard library | Math, safe conversion, dates, aggregates with totals, window functions, joins with the nearest row, checks of a table, sampling, lists, labels for codes and ranges, number formatting; CI and prebuilt executables | Values written inside strings |
+| 0.2: the standard library | Math, safe conversion, dates, aggregates with totals, window functions, joins with the nearest row, checks of a table, sampling, lists, labels for codes and ranges, number formatting, strings with values in them; CI and prebuilt executables | |
 | 0.3: data in and out | `biggo infer`, Excel, many files by a pattern, PostgreSQL and MySQL, time zones, numbers and dates in the form a file has them, packed files, appending, standard input and output, Markdown and HTML output | `where` as a part of the SQL, fields inside JSON objects |
-| 0.4: a language with more reuse | Functions of the program on columns, and over any table that has the columns they name; defaults for parameters | Generic functions, `import ... as`, a fuller `match` |
+| 0.4: a language with more reuse | Functions of the program on columns, over any table that has the columns they name, and for values of any type; defaults for parameters; a name for an imported file; a `match` with ranges, records and conditions; comments that an editor shows | |
 | 0.5: a faster engine, and data larger than memory | Readers of its own for CSV and JSON, faster keys for `group` and `join`, results made a batch at a time | Queries that run as pipelines, a parallel `join`, a memory limit, spilling to disk |
 | 1.0: stable | | A frozen language, fuzzing, random queries compared with DuckDB |
 

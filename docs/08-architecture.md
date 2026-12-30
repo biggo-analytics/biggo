@@ -39,14 +39,14 @@ bytecode ── VM ──► values (int, string, list, record, closure, ...)
 
 | Crate | Role | Approximate size |
 | --- | --- | --- |
-| `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 4,200 lines |
-| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 9,700 |
-| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 6,400 |
-| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 18,300 |
-| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 4,800 |
-| `biggo-fmt` | formatter | 850 |
-| `biggo-lsp` | language server | 700 |
-| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,800 |
+| `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 5,400 lines |
+| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 14,300 |
+| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 7,100 |
+| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 19,600 |
+| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 5,600 |
+| `biggo-fmt` | formatter | 1,000 |
+| `biggo-lsp` | language server | 900 |
+| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,900 |
 
 Dependencies go one way: `syntax` ← `plan` ← `types` ← `eval` → `exec`.
 `biggo-types` knows nothing about the engine (only the shape of a plan), and `biggo-exec` knows
