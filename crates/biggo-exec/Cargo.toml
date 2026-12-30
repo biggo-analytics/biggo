@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 arrow = { version = "60.0.0", default-features = false, features = ["csv", "json"] }
 biggo-plan.workspace = true
+bytes = "1"
 calamine = { version = "0.41.0", features = ["dates"] }
 encoding_rs = "0.8.42"
 glob = "0.3.4"

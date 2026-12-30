@@ -17,7 +17,12 @@ pub(crate) struct Mapped {
     file: File,
     /// What the system said of the file when it was mapped.
     before: Metadata,
+    /// What stood at its end then.
+    end: Vec<u8>,
 }
+
+/// How much of the end of a file is looked at to tell whether lines were added after it.
+const END_BYTES: usize = 4096;
 
 impl Mapped {
     /// Maps a file that is not empty. `None` when so many are mapped that this one could not
@@ -30,30 +35,36 @@ impl Mapped {
         let Some(watch) = Watch::over(&bytes) else {
             return Ok(None);
         };
+        let end = bytes[bytes.len().saturating_sub(END_BYTES)..].to_vec();
         Ok(Some(Mapped {
             watch,
             bytes,
             file,
             before,
+            end,
         }))
     }
 
-    /// Whether another program wrote to the file since it was mapped. A file that only became
-    /// longer is one that is added to, such as a log. What was there at first is read then.
+    /// Whether another program wrote to the file since it was mapped. One that became longer
+    /// may be one that lines are added to, such as a log. What was there at first is read then.
+    /// But if something else stands now where it ended, a longer text was written over it. And
+    /// if it ended within a line, that line was not whole yet.
     pub(crate) fn changed(&self) -> bool {
-        if self.watch.cut() {
-            return true;
-        }
-        let Ok(now) = self.file.metadata() else {
-            return true;
+        let longer = |now: &Metadata| now.len() > self.before.len();
+        let added = || self.end.ends_with(b"\n") && self.bytes.ends_with(&self.end);
+        let changed = match self.file.metadata() {
+            Ok(now) if longer(&now) => !added(),
+            Ok(now) => written_between(&self.before, &now),
+            Err(_) => true,
         };
-        let written = || now.modified().ok() != self.before.modified().ok();
-        match now.len().cmp(&self.before.len()) {
-            std::cmp::Ordering::Less => true,
-            std::cmp::Ordering::Equal => written(),
-            std::cmp::Ordering::Greater => false,
-        }
+        changed || self.watch.cut()
     }
+}
+
+/// Whether a file was written to between the times when the system said the one and the other
+/// of it.
+pub(crate) fn written_between(before: &Metadata, now: &Metadata) -> bool {
+    before.len() != now.len() || before.modified().ok() != now.modified().ok()
 }
 
 impl Deref for Mapped {
@@ -273,6 +284,16 @@ mod tests {
         added.write_all(b"two\n").unwrap();
         assert!(!file.changed());
         assert_eq!(&*file, b"one\n");
+        // A longer text over what was there. Windows does not let it be cut off before.
+        let mut over = File::options().write(true).open(&path).unwrap();
+        over.write_all(b"zero\none\ntwo\n").unwrap();
+        assert!(file.changed());
+        drop(file);
+        // A line that was not whole yet.
+        std::fs::write(&path, "one\ntw").unwrap();
+        let file = mapped(&path);
+        added.write_all(b"o\n").unwrap();
+        assert!(file.changed());
         drop(file);
         let file = mapped(&path);
         // The length is the same, but the time is not.

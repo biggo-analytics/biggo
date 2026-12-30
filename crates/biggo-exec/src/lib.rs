@@ -29,6 +29,7 @@ mod report;
 mod row_groups;
 mod rows;
 mod scan;
+mod shared;
 mod stop;
 mod text;
 mod window;

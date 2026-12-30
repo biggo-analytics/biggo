@@ -2,7 +2,7 @@
 //! in two steps where that saves work: first the columns that the conditions of the query look
 //! at, and then the others, of the rows that have passed.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BooleanArray, BooleanBufferBuilder, Int64Array, RecordBatch};
@@ -17,7 +17,8 @@ use parquet::basic::Type;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::RowGroupMetaData;
 
-use crate::scan::{BATCH_ROWS, Piece, Pieces, Shape, declared, open};
+use crate::scan::{BATCH_ROWS, Piece, Pieces, Shape, changed, declared, watched};
+use crate::shared::Shared;
 use crate::{Error, Result, row_groups};
 
 /// About how many bytes a part takes once it is decoded, unless a batch takes more. A part of a
@@ -32,29 +33,42 @@ const RARE: usize = 16;
 type Decoded = (Vec<ArrayRef>, usize);
 
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
+    pieces_of(&scan.path, shape)
+}
+
+fn pieces_of(path: &Path, shape: &Arc<Shape>) -> Result<Pieces> {
+    let source = Shared::open(path, &shape.file)?;
     // The footer describes the whole file. It is read once and shared by the pieces.
-    let metadata = ArrowReaderMetadata::load(&open(scan)?, ArrowReaderOptions::new())
-        .map_err(unreadable(&shape.file))?;
+    let metadata = ArrowReaderMetadata::load(&source, ArrowReaderOptions::new());
+    if source.changed() {
+        return Err(changed(&shape.file));
+    }
+    let metadata = metadata.map_err(unreadable(&shape.file))?;
     let fields = metadata.schema().fields().iter();
     let available: Vec<String> = fields.map(|field| field.name().clone()).collect();
     shape.places(&available)?;
     let wanted = row_groups::wanted(&metadata, shape);
     let row_groups = (0..wanted.len()).filter(move |&row_group| wanted[row_group]);
-    let (path, shape) = (scan.path.clone(), shape.clone());
+    let shape = shape.clone();
     let pieces = row_groups.flat_map(move |row_group| {
-        let (path, shape, metadata) = (path.clone(), shape.clone(), metadata.clone());
+        let (source, shape, metadata) = (source.clone(), shape.clone(), metadata.clone());
         let group = metadata.metadata().row_group(row_group);
         let (rows, length) = (group.num_rows() as usize, part_rows(group, &shape));
         (0..rows).step_by(length).map(move |start| {
             let part = Part {
-                path: path.clone(),
+                source: source.clone(),
                 shape: shape.clone(),
                 metadata: metadata.clone(),
                 row_group,
                 start,
                 rows: length.min(rows - start),
             };
-            Box::new(move |batches: &mut Vec<RecordBatch>| part.decode(batches)) as Piece
+            Box::new(move |batches: &mut Vec<RecordBatch>| {
+                let written = || part.source.changed();
+                watched(&part.shape.file, written, batches, |batches| {
+                    part.decode(batches)
+                })
+            }) as Piece
         })
     });
     Ok(Box::new(pieces))
@@ -88,7 +102,7 @@ fn part_rows(group: &RowGroupMetaData, shape: &Shape) -> usize {
 
 /// Some rows of a row group.
 struct Part {
-    path: PathBuf,
+    source: Shared,
     shape: Arc<Shape>,
     metadata: ArrowReaderMetadata,
     row_group: usize,
@@ -234,8 +248,7 @@ impl Part {
     ) -> Result<impl Iterator<Item = Result<Decoded>> + use<'a>> {
         let shape = &*self.shape;
         let file = &shape.file;
-        let source = crate::open(&self.path, file)?;
-        let metadata = self.metadata.clone();
+        let (source, metadata) = (self.source.clone(), self.metadata.clone());
         let builder = ParquetRecordBatchReaderBuilder::new_with_metadata(source, metadata);
         let columns = fields.iter().map(|field| &*field.name);
         let mask = ProjectionMask::columns(builder.parquet_schema(), columns);
@@ -278,6 +291,7 @@ mod tests {
     use super::*;
 
     use std::fs::File;
+    use std::path::PathBuf;
 
     use arrow::array::{AsArray, StringArray};
     use arrow::compute::concat_batches;
@@ -311,7 +325,7 @@ mod tests {
     }
 
     /// Reads the file in parts of `length` rows, as far as the first error.
-    fn read(path: &PathBuf, filters: &[Expr], length: usize) -> (Vec<RecordBatch>, Result<()>) {
+    fn read(path: &Path, filters: &[Expr], length: usize) -> (Vec<RecordBatch>, Result<()>) {
         let fields = [
             ("name", DataType::Str),
             ("id", DataType::Int),
@@ -321,12 +335,12 @@ mod tests {
         let mut shape = Shape::plain("x.parquet", fields.to_vec());
         shape.filters = filters.to_vec();
         let shape = Arc::new(shape);
-        let source = File::open(path).unwrap();
+        let source = Shared::open(path, "x.parquet").unwrap();
         let metadata = ArrowReaderMetadata::load(&source, ArrowReaderOptions::new()).unwrap();
         let mut batches = Vec::new();
         for start in (0..ROWS).step_by(length) {
             let part = Part {
-                path: path.clone(),
+                source: source.clone(),
                 shape: shape.clone(),
                 metadata: metadata.clone(),
                 row_group: 0,
@@ -392,6 +406,49 @@ mod tests {
                 assert_eq!(parts, whole);
             }
         }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// What another program does to a file must not mix its new rows with the old ones.
+    #[test]
+    fn a_file_that_changes_is_not_mixed_with_what_it_was() {
+        let path = file("changes", None);
+        let shape = Shape::plain(
+            "x.parquet",
+            vec![Field::new("id", ColType::required(DataType::Int))],
+        );
+        let shape = Arc::new(shape);
+        let sum = |pieces: Pieces| -> Result<i64> {
+            let mut batches = Vec::new();
+            for piece in pieces {
+                piece(&mut batches)?;
+            }
+            let ids = batches.iter().map(|batch| batch.column(0));
+            let ids = ids.flat_map(|ids| ids.as_primitive::<Int64Type>().values().to_vec());
+            Ok(ids.sum())
+        };
+        let all = (0..ROWS as i64).sum();
+        assert_eq!(sum(pieces_of(&path, &shape).unwrap()), Ok(all));
+
+        // Another file in its place: the query reads the one that it opened.
+        let begun = pieces_of(&path, &shape).unwrap();
+        let other = file("other", None);
+        let bytes = std::fs::read(&other).unwrap();
+        std::fs::write(&other, &bytes[..bytes.len() / 2]).unwrap();
+        // Windows does not let a file be replaced while it is open.
+        if std::fs::rename(&other, &path).is_ok() {
+            assert_eq!(sum(begun), Ok(all));
+        }
+
+        // The file itself, written again.
+        std::fs::write(&path, &bytes).unwrap();
+        let begun = pieces_of(&path, &shape).unwrap();
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+        let message = sum(begun).unwrap_err().to_string();
+        assert_eq!(
+            message,
+            "another program changed x.parquet while it was being read"
+        );
         std::fs::remove_file(path).unwrap();
     }
 

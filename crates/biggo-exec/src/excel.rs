@@ -21,7 +21,8 @@ use crate::draft::{Draft, Target};
 use crate::expr::to_strings;
 use crate::fields::checked;
 use crate::guard::guarded_write;
-use crate::scan::{Gathered, Piece, Pieces, Shape};
+use crate::scan::{Gathered, Piece, Pieces, Shape, watched};
+use crate::shared::Shared;
 use crate::{Error, Result, execute, optimize};
 
 /// The rows of a sheet, and so the rows of a table that fits in one with its header.
@@ -489,7 +490,15 @@ fn read(scan: &Scan, shape: &Shape, batches: &mut Vec<RecordBatch>) -> Result<()
 
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let (scan, shape) = (scan.clone(), shape.clone());
-    let piece = move |batches: &mut Vec<RecordBatch>| read(&scan, &shape, batches);
+    let piece = move |batches: &mut Vec<RecordBatch>| {
+        let source = Shared::open(&scan.path, &shape.file)?;
+        watched(
+            &shape.file,
+            || source.changed(),
+            batches,
+            |batches| read(&scan, &shape, batches),
+        )
+    };
     Ok(Box::new(std::iter::once(Box::new(piece) as Piece)))
 }
 

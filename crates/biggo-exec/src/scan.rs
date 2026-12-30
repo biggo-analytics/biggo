@@ -585,36 +585,50 @@ impl Text {
     /// changes meanwhile, that is worth nothing, and so is an error about what is in it.
     pub(crate) fn read<T>(&self, shown: &str, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
         let made = guarded(shown, || read(self));
-        self.unchanged(shown)?;
-        made
+        match self.changed() {
+            true => Err(changed(shown)),
+            false => made,
+        }
     }
 
-    /// An error if another program changed the file since it was opened.
-    fn unchanged(&self, shown: &str) -> Result<()> {
-        match self {
-            Text::Mapped(data) if data.changed() => Err(Error::new(format!(
-                "another program changed {shown} while it was being read"
-            ))),
-            _ => Ok(()),
-        }
+    /// Whether another program wrote to the file since it was opened.
+    fn changed(&self) -> bool {
+        matches!(self, Text::Mapped(data) if data.changed())
     }
 }
 
-/// A piece that reads `text`, the text of `file`. What it made of it only counts if the file
-/// has not changed since.
+/// What to say of a file that another program wrote to while it was read.
+pub(crate) fn changed(shown: &str) -> Error {
+    Error::new(format!(
+        "another program changed {shown} while it was being read"
+    ))
+}
+
+/// A piece that reads `text`, the text of `file`.
 pub(crate) fn reading(
     text: &Arc<Text>,
     file: &str,
     piece: impl FnOnce(&mut Vec<RecordBatch>) -> Result<()> + Send + 'static,
 ) -> Piece {
     let (text, file) = (text.clone(), file.to_string());
-    Box::new(move |batches| {
-        let before = batches.len();
-        let done = guarded(&file, || piece(batches));
-        text.unchanged(&file)
-            .inspect_err(|_| batches.truncate(before))?;
-        done
-    })
+    Box::new(move |batches| watched(&file, || text.changed(), batches, piece))
+}
+
+/// Runs `piece`, which reads a part of `file`. What it makes of it only counts if `written`
+/// does not say afterwards that another program wrote to the file meanwhile.
+pub(crate) fn watched(
+    file: &str,
+    written: impl FnOnce() -> bool,
+    batches: &mut Vec<RecordBatch>,
+    piece: impl FnOnce(&mut Vec<RecordBatch>) -> Result<()>,
+) -> Result<()> {
+    let before = batches.len();
+    let done = guarded(file, || piece(batches));
+    if written() {
+        batches.truncate(before);
+        return Err(changed(file));
+    }
+    done
 }
 
 impl Deref for Text {

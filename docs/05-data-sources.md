@@ -19,8 +19,8 @@ them follow the same principles:
 - If another program changes a file while a query reads it, the query stops with
   `another program changed ... while it was being read`, rather than give a result that mixes the old
   rows with the new. Two ways to change a file do not disturb the query, which reads what was there when
-  it opened the file: to add lines at the end, as to a log, and to put a new file in its place, as biggo
-  itself does when it writes.
+  it opened the file: to add whole lines at the end of a text file, as to a log, and to put a new file in
+  its place, as biggo itself does when it writes.
 
 | Format | Read | Write | Reads in parallel on multiple cores | Skips unused columns |
 | --- | --- | --- | --- | --- |
@@ -836,7 +836,7 @@ Connect to it with `ssl-mode=REQUIRED`, or name the file with the certificate of
 
 | Message | Cause |
 | --- | --- |
-| `cannot open x.csv: there is no such file` | Wrong path: paths are relative to the folder of the program file |
+| `cannot open x.csv: there is no such file in ..., the folder of the program` | Wrong path: paths are relative to the folder of the program file |
 | `x.csv has no column `c`; its columns are a, b` | The column name does not match the header (upper and lower case are treated as different) |
 | `x.csv, line 12: column `c` has no value, but is declared `int`; declare it `int?`` | A value is missing in a column that is not declared nullable. In a CSV file an empty text is one too |
 | `x.csv, line 12: cannot read 'abc' as an int for column `c`` | The value on that line is not of the declared type |
@@ -850,7 +850,7 @@ Connect to it with `ssl-mode=REQUIRED`, or name the file with the certificate of
 | `x.json, line 12: every line must be one JSON object, but this one is 5` | A line (or, in an array, an item) is a number, a string or a list instead of an object |
 | `no object of x.json has a field `totl`; did you mean `total`?` | The name in the row type is not the one in the file |
 | `x.json starts a JSON array with `[`, but does not end with `]`` | The file is cut short, or has something after the array |
-| `no file matches logs/*.csv` | A pattern that matches nothing: check the folder, which is relative to the program |
+| `no file matches logs/*.csv in ..., the folder of the program` | A pattern that matches nothing: check the folder, which is relative to the program |
 | `x.csv has 3 columns, but its row type has 5` | With `header = false`, the file has fewer columns than the row type declares |
 | `x.csv has nothing after the 9 lines that `skip` passes over` | `skip` is larger than the file |
 | `x.xlsx has no sheet "2026"; its sheets are Sales, Targets` | The name of the sheet is not exact: upper and lower case, and spaces, matter |

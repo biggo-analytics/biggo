@@ -243,9 +243,11 @@ once it is decoded, and always whole batches, so that how a row group is divided
 batches. Of a part, the columns that the filter reads are decoded first. If no row passes, that is
 all; if few do, only their values are decoded in the other columns. A `count` decodes no column.
 
-A local file is mapped into memory (`mapped.rs`), which survives that another program cuts the file
-off meanwhile. The libraries for Parquet and Excel can panic at a damaged file, and `guard.rs` makes an
-error of that. A file is written under another name and gets its own once it is whole (`draft.rs`).
+A text file is mapped into memory (`mapped.rs`), which survives that another program cuts the file
+off meanwhile. A Parquet file is opened once for all of its pieces (`shared.rs`). After each piece the
+reader asks whether another program wrote to the file. The libraries for Parquet and Excel can panic at
+a damaged file, and `guard.rs` makes an error of that. A file is written under another name and gets
+its own once it is whole (`draft.rs`).
 
 **Keys** (`keys.rs`), by which rows are grouped or joined, have one of three forms: a number or a date
 is a word of 8 bytes, a single text is its bytes, and anything else is encoded as bytes in Arrow's row
@@ -320,10 +322,10 @@ branches are evaluated and then one is selected, which is faster.
   line. Comments are put back using their position in the source.
 - The **language server** (`biggo-lsp`) keeps the text of the open files, re-analyzes the whole file
   on every change (the checker is fast enough: several hundred thousand lines per second, and a
-  version that a newer one has overtaken is skipped), and
-  answers hover requests from the table of types per expression. For a completion the text
-  usually does not parse, so the server analyzes a copy of it: a name stands at the cursor, and
-  the brackets and statements that are open there are closed. The checker runs on that copy
+  version that a newer one has overtaken is skipped), and answers hover requests from the table of
+  types per expression, which `Checker::types_in` also makes for a file with errors. For a completion
+  the text usually does not parse, so the server analyzes a copy of it: a name stands at the cursor,
+  and the brackets and statements that are open there are closed. The checker runs on that copy
   (`Checker::names_at`) and, when it comes to the name at the cursor, notes what it would resolve
   a name against there: the columns of the table operation it is checking, the variables of the
   enclosing blocks and functions, or the fields of the record before a `.`.
