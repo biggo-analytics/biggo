@@ -1,0 +1,10 @@
+# For `cargo deny check advisories`, which CI runs with every change and once a week: it stops at
+# the libraries in Cargo.lock that have a known hole, as the RustSec database lists them.
+
+[advisories]
+# Nobody looks after these any more, and nothing can take their place yet. That is no hole. An
+# entry goes when biggo does without the library.
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono: the dates of Arrow are built on it" },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz: the time zones that go with chrono" },
+]

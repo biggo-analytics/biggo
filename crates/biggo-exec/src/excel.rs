@@ -573,11 +573,16 @@ impl Book<'_> {
         let refuse = |err: XlsxError| target.refuse(err);
         let mut workbook = Workbook::new();
         let folder = std::env::temp_dir();
-        workbook.set_tempdir(&folder).map_err(|err| {
+        let no_file = |err: XlsxError| {
             let folder = shown_path(&folder);
-            target.refuse(format!("no temporary file can be made in {folder}: {err}"))
-        })?;
-        let page = workbook.add_worksheet_with_low_memory();
+            let why = match err {
+                XlsxError::TempFileError(_, why) => why.to_string(),
+                err => err.to_string(),
+            };
+            target.refuse(format!("no temporary file can be made in {folder}: {why}"))
+        };
+        workbook.set_tempdir(&folder).map_err(no_file)?;
+        let page = workbook.add_worksheet_with_low_memory().map_err(no_file)?;
         page.set_name(sheet).map_err(|_| {
             Error::new(format!(
                 "a sheet cannot be named {}: a name has 1 to 31 characters, \
