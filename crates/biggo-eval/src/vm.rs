@@ -181,16 +181,15 @@ impl<W: Write> Vm<W> {
         self.explain = explain;
     }
 
-    /// Compiles and runs a checked module, and returns the value of its last statement. The
-    /// globals it defines stay available to later modules, even if it fails midway.
-    pub fn run(&mut self, program: &Program, module: &Rc<Module>) -> Result<Value> {
+    /// Compiles a checked module, whose functions and globals join the session, and returns
+    /// what `execute` takes to run it. The globals have no values until it has run.
+    pub(crate) fn load(&mut self, program: &Program, module: &Rc<Module>) -> Rc<Proto> {
         self.protos.truncate(program.first_function as usize);
         for function in &program.functions {
             self.protos.push(Rc::new(compile(function, module)));
         }
         self.globals.resize(program.globals as usize, None);
-        let main = Rc::new(compile(&program.main, module));
-        self.execute(main)
+        Rc::new(compile(&program.main, module))
     }
 
     fn fail<T>(&self, frame: &Frame, message: impl Into<String>) -> Result<T> {
@@ -213,7 +212,9 @@ impl<W: Write> Vm<W> {
         self.stack.split_off(self.stack.len() - count as usize)
     }
 
-    fn execute(&mut self, main: Rc<Proto>) -> Result<Value> {
+    /// Runs the statements of a loaded module and returns the value of the last one. The
+    /// globals it defines stay available to later modules, even if it fails midway.
+    pub(crate) fn execute(&mut self, main: Rc<Proto>) -> Result<Value> {
         // An earlier run that ended in an error leaves its frames behind.
         self.stack.clear();
         self.frames.clear();

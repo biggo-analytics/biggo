@@ -1,0 +1,71 @@
+error: the values of `pivot` become columns, so they have to be known before the program runs: write them out as a list, here or in a `let` at the top of the file
+ --> check/pivot.bgo:9:30
+  |
+9 | print(sales |> pivot(region, more, sum(qty)))
+  |                              ^^^^
+
+error: the values of `pivot` become columns, so they have to be known before the program runs: write them out as a list, here or in a `let` at the top of the file
+  --> check/pivot.bgo:10:30
+   |
+10 | print(sales |> pivot(region, none, sum(qty)))
+   |                              ^^^^
+
+error: `pivot` needs at least one value
+  --> check/pivot.bgo:11:30
+   |
+11 | print(sales |> pivot(region, [], sum(qty)))
+   |                              ^^
+
+error: the values of `pivot` become columns, so they have to be known before the program runs: write them out as a list, here or in a `let` at the top of the file
+  --> check/pivot.bgo:12:30
+   |
+12 | print(sales |> pivot(region, args(), sum(qty)))
+   |                              ^^^^^^
+
+error: undefined name `missing`
+  --> check/pivot.bgo:13:30
+   |
+13 | print(sales |> pivot(region, missing, sum(qty)))
+   |                              ^^^^^^^
+
+error: cannot apply `==` to int and string; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
+  --> check/pivot.bgo:14:27
+   |
+14 | print(sales |> pivot(qty, regions, sum(qty)))
+   |                           ^^^^^^^
+
+error: "region" is a string, the same for every row; for the column write `region`, without quotes
+  --> check/pivot.bgo:15:22
+   |
+15 | print(sales |> pivot("region", regions, sum(qty)))
+   |                      ^^^^^^^^
+
+error: the result would have two columns called `north`
+  --> check/pivot.bgo:16:7
+   |
+16 | print(sales |> pivot(region, regions, sum(qty), others = "north"))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `others` takes the name of the column for all other values, as in `others = "other"`, or `null` to leave their rows out
+  --> check/pivot.bgo:17:58
+   |
+17 | print(sales |> pivot(region, regions, sum(qty), others = rest))
+   |                                                          ^^^^
+
+error: `pivot` takes a column, the list of its values that become columns, and an aggregate, as in `pivot(region, ["north", "south"], sum(amount))`
+  --> check/pivot.bgo:18:7
+   |
+18 | print(sales |> pivot(region, regions, others = null))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the values of `pivot` become columns, so they have to be known before the program runs: write them out as a list, here or in a `let` at the top of the file
+  --> check/pivot.bgo:19:68
+   |
+19 | fn wide(t: table<Sale>, values: list<string>) { t |> pivot(region, values, sum(qty)) }
+   |                                                                    ^^^^^^
+
+error: the table has no column `others`; its columns are north_total, south_total, other_total
+  --> check/pivot.bgo:21:56
+   |
+21 | print(known(sales) |> select(north_total, other_total, others))
+   |                                                        ^^^^^^

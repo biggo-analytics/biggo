@@ -3,6 +3,7 @@
 pub mod ast;
 mod diag;
 mod dump;
+pub mod foreign;
 mod intern;
 mod lexer;
 mod parser;

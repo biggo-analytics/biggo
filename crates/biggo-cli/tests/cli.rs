@@ -207,7 +207,7 @@ sales |> count()
 "
     );
     assert!(
-        stderr.starts_with("error: cannot apply `>` to int and string\n"),
+        stderr.starts_with("error: cannot apply `>` to int and string; "),
         "{stderr}"
     );
     assert_eq!(code, Some(0));
@@ -251,7 +251,7 @@ fn fmt_rewrites_files_and_check_lists_them() {
     // A file with syntax errors is reported and left alone.
     let (_, stderr, code) = biggo(&["fmt", broken], "");
     assert!(
-        stderr.starts_with("error: expected an expression, found end of file"),
+        stderr.starts_with("error: this `(` is never closed"),
         "{stderr}"
     );
     assert_eq!(code, Some(1));
@@ -863,7 +863,7 @@ fn files_that_do_not_fit_their_options_are_explained() {
         ),
         (
             "write_excel(from_rows([{ a: 1 }]), \"target/never.xlsx\", sheet = \"a/b\")".to_string(),
-            "error: a sheet cannot be named \"a/b\": a name has 1 to 31 characters, and none of [ ] : * ? / \\"
+            "error: a sheet cannot be named \"a/b\": a name has 1 to 31 characters, none of them [ ] : * ? / \\, and no ' at either end"
                 .to_string(),
         ),
     ];
@@ -1072,6 +1072,100 @@ fn what_infer_writes_runs() {
     );
 }
 
+/// The names in a data file are written by whoever made the file. However odd they are, the
+/// program that `infer` prints reads the file, and holds nothing that the file wrote as code.
+#[test]
+fn what_infer_writes_holds_no_code_of_the_file() {
+    let dir = scratch("infer-names");
+    let names = [
+        "x`: int }\nprint(\"code from the header\")\ntype Z = { `y",
+        "in",
+        "type",
+        "2nd half",
+        "ยอดขายที่ปิด",
+        "a\\b",
+        "say \"hi\"",
+        "tab\there",
+        "// not a comment",
+        "\u{202e}reversed",
+    ];
+    let quoted = |text: &str| format!("\"{}\"", text.replace('"', "\"\""));
+    let header: Vec<String> = names.iter().map(|name| quoted(name)).collect();
+    let values: Vec<String> = (1..=names.len()).map(|value| value.to_string()).collect();
+    let csv = format!("{}\n{}\n", header.join(","), values.join(","));
+    std::fs::write(dir.join("ที่ มา.csv"), csv).unwrap();
+    let json = |text: &str| {
+        let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+        text.replace('\n', "\\n").replace('\t', "\\t")
+    };
+    let entries = names.iter().zip(&values);
+    let entries: Vec<String> = entries
+        .map(|(name, value)| format!("\"{}\": {value}", json(name)))
+        .collect();
+    // A value that has no type in the language is told of in a comment, by its name.
+    let list = "x\nprint(\"from a comment\")\n//";
+    let object = format!("[{{{}, \"{}\": [1]}}]", entries.join(", "), json(list));
+    std::fs::write(dir.join("in.json"), object).unwrap();
+
+    let run = |args: &[&str], stdin: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_biggo"))
+            .args(args)
+            .current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        input.write_all(stdin.as_bytes()).unwrap();
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    // The same table in the other kinds of file, under names that need care too.
+    let (program, complaint) = run(&["infer", "ที่ มา.csv"], "");
+    assert_eq!(complaint, "");
+    let table = program.lines().last().unwrap().split(' ').nth(1).unwrap();
+    let write = format!(
+        "{program}write_parquet({table}, \"ที่ มา.parquet\")\n\
+         write_excel({table}, \"let.xlsx\", sheet = \"ที่ 'หนึ่ง' ก\")\n\
+         write_sql({table}, \"order.db\", \"order\")\n\
+         write_sql({table}, \"order.db\", \"my \\\"orders\\\"\")\n"
+    );
+    assert_eq!(run(&["run", "-"], &write), (String::new(), String::new()));
+
+    let sources: [&[&str]; 6] = [
+        &["ที่ มา.csv"],
+        &["in.json"],
+        &["ที่ มา.parquet"],
+        &["let.xlsx"],
+        &["order.db", "order"],
+        &["order.db", "my \"orders\""],
+    ];
+    for source in sources {
+        let (program, complaint) = run(&[&["infer"], source].concat(), "");
+        assert_eq!(complaint, "", "{source:?}");
+        let table = program.lines().last().unwrap().split(' ').nth(1).unwrap();
+        let program = format!(
+            "{program}let row = to_rows({table})[0]\n\
+             print(row.`2nd half`, row.`ยอดขายที่ปิด`, row.`in`, row.`type`)\n"
+        );
+        let shown = run(&["run", "-"], &program);
+        assert_eq!(
+            shown,
+            ("4 5 2 3\n".to_string(), String::new()),
+            "{source:?}:\n{program}"
+        );
+        // Formatting leaves the names as they are.
+        let (formatted, complaint) = run(&["fmt", "-"], &program);
+        assert_eq!(complaint, "", "{source:?}");
+        assert_eq!(run(&["run", "-"], &formatted), shown, "{formatted}");
+    }
+}
+
 /// Needs a PostgreSQL server: set `BIGGO_TEST_POSTGRES` to the address of a database that
 /// can be written to, such as `postgres://app:password@localhost:5432/shop`. Without it the
 /// test passes without having tried anything.
@@ -1098,7 +1192,7 @@ print(back |> where(ok) |> select(id, name, paid, note, maybe))
 print(read_sql<Person>(db, "select * from biggo_test_people order by id desc;") |> select(id, at) |> take(1))
 print(read_sql<Person>(db, "select * from biggo_test_people where id = 1 -- the first") |> select(id) |> count())
 type Made = { n: int, label: string, big: decimal, moment: datetime, flag: bool? }
-print(read_sql<Made>(db, "select count(*) as n, 'x' || 'y' as label, 12345678901234567890.123456::numeric as big, timestamptz '2026-01-05 09:30:00+07' as moment, null::boolean as flag from biggo_test_people"))
+print(read_sql<Made>(db, "select count(*) as n, 'x' || 'y' as label, 12345678901234567890.123456::numeric as big, timestamptz '2026-01-05 09:30:00+07' as moment, null::boolean as flag from biggo_test_people", zone = "Asia/Bangkok"))
 
 // A table is replaced whole, and one that is read can be the one that is written.
 write_sql(back |> where(id > 1), db, "public.biggo_test_people")
@@ -1126,7 +1220,7 @@ print(read_sql<{ nope: int }>(db, "select id from biggo_test_people"))
 +---+-------+-----------------------------+---------------------+------+
 | n | label | big                         | moment              | flag |
 +---+-------+-----------------------------+---------------------+------+
-| 2 | xy    | 12345678901234567890.123456 | 2026-01-05T02:30:00 | null |
+| 2 | xy    | 12345678901234567890.123456 | 2026-01-05T09:30:00 | null |
 +---+-------+-----------------------------+---------------------+------+
 1
 ";

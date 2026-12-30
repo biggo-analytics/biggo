@@ -121,7 +121,7 @@ print(sales |> where(quantity > 0))
 ```
 
 ```text output
-error: undefined name `quantity`; the table has columns date, region, product, qty, price
+error: there is no column or variable `quantity`; the table has date, region, product, qty, price
  --> example.bgo:3:22
   |
 3 | print(sales |> where(quantity > 0))

@@ -694,7 +694,7 @@ print(wide)
 // several aggregates must be named; the column name is value_name
 sales
   |> group(month = month(date))
-  |> pivot(product, ["widget", "gadget"], orders = count(), best = max(price))
+  |> pivot(product, ["widget", "gadget"], orders = count(), best = max(price), others = null)
   |> sort(month)
   |> print()
 ```
@@ -718,9 +718,43 @@ sales
 ```
 
 You have to list the values that become columns yourself, because the type of the table (its list of
-columns) must be known at compile time. A value that is not in the list is skipped. A value that is
-in the list but has no data gives null (or `0` for `count`). You can find the list of values with
-`distinct(region)`. `first` and `last` cannot be used in `pivot`.
+columns) must be known at compile time. The list is written in the call, or in a `let` at the top of
+the file. You can find the values with `distinct(region)`. A value that is in the list but has no
+data gives null (or `0` for `count`). `first` and `last` cannot be used in `pivot`.
+
+A value that is **not** in the list stops the program with a message that names it, because its rows
+would be missing from every total. The argument `others` says what to do with such rows instead:
+
+- `others = "other"` puts all of them in one more column, called `other`. A null counts as a value
+  that is not in the list
+- `others = null` leaves them out
+
+```biggo
+let main = ["widget", "gadget"]
+print(sales |> group(region) |> pivot(product, main, sum(qty), others = "other") |> sort(region))
+```
+
+```text output
++--------+--------+--------+-------+
+| region | widget | gadget | other |
++--------+--------+--------+-------+
+| east   | 4      | 1      | 2     |
+| north  | 17     | 3      | 1     |
+| south  | 12     | 5      | null  |
++--------+--------+--------+-------+
+```
+
+```biggo error
+print(sales |> pivot(region, ["north", "south"], sum(qty)))
+```
+
+```text output
+error: `pivot` has no column for the value "east" of `region`; add to its list what is missing, or give all other rows one column with `others = "other"`, or leave them out with `others = null`
+ --> example.bgo:1:1
+  |
+1 | print(sales |> pivot(region, ["north", "south"], sum(qty)))
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
 
 ### unpivot: columns → rows
 
@@ -728,7 +762,7 @@ in the list but has no data gives null (or `0` for `count`). You can find the li
 You get two new columns: the name of the original column, and its value.
 
 ```biggo
-let wide = sales |> group(product) |> pivot(region, ["north", "south"], sum(qty))
+let wide = sales |> group(product) |> pivot(region, ["north", "south"], sum(qty), others = null)
 print(wide |> unpivot(north, south, names = "region", values = "qty") |> sort(product, region))
 ```
 

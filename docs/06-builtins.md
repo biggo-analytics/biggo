@@ -634,7 +634,7 @@ noted).
 | `union(a, b, ...)` | Appends the rows of several tables; columns go by name |
 | `intersect(a, b)` | The distinct rows of `a` that are also rows of `b` |
 | `except(a, b)` | The distinct rows of `a` that are not rows of `b` |
-| `pivot(t, column, [values], aggregate)` | The values of `column` become columns |
+| `pivot(t, column, [values], aggregate, others = "other")` | The values of `column` become columns. `others` names a column for the rows with any other value, or is `null` to leave them out; without it such a row stops the program |
 | `unpivot(t, a, b, names = "name", values = "value")` | Columns become rows |
 | `explode(t, column)`, `explode(t, column, sep)` | Splits a string that holds several values into several rows |
 | `collect(t)` | Runs the query and keeps the result in memory |

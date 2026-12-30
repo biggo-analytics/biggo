@@ -16,7 +16,7 @@ error: the time zone must be string, found int
 6 | read_sql<Payment>("p.db", "select * from p", zone = 7)
   |                                                     ^
 
-error: `read_parquet` has no argument `timezone`; it takes `zone` and `file_name`
+error: `read_parquet` has no argument `timezone`; it takes zone, file_name
  --> check/zones.bgo:7:36
   |
 7 | read_parquet<Payment>("p.parquet", timezone = "UTC")

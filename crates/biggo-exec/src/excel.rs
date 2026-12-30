@@ -530,7 +530,7 @@ pub fn write_excel(plan: &Arc<Plan>, target: &Target, sheet: &str) -> Result<()>
     page.set_name(sheet).map_err(|_| {
         Error(format!(
             "a sheet cannot be named {}: a name has 1 to 31 characters, \
-             and none of [ ] : * ? / \\",
+             none of them [ ] : * ? / \\, and no ' at either end",
             Quoted(sheet)
         ))
     })?;

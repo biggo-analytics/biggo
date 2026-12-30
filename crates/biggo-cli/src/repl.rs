@@ -1,7 +1,7 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 
-use biggo_eval::Session;
+use biggo_eval::{Outcome, Session};
 use rustyline::DefaultEditor;
 use rustyline::error::ReadlineError;
 
@@ -164,7 +164,7 @@ pub fn repl() -> u8 {
                 continue;
             }
             input.remember(&entry);
-            if let Err(failure) = session.run(NAME, &entry, true) {
+            if let Err(failure) = session.run(NAME, &entry, Outcome::Shown) {
                 // Once standard output is gone there is no one left to talk to.
                 if failure.io().is_some() {
                     break 0;

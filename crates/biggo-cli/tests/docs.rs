@@ -19,7 +19,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use biggo_eval::Session;
+use biggo_eval::{Outcome, Session};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -90,7 +90,7 @@ fn check_document(path: &Path) -> (Vec<String>, String) {
             (false, _) => {
                 let mut session = session(dir, has("explain"));
                 if let Some(prelude) = prelude
-                    && let Err(failure) = session.run("prelude.bgo", prelude, false)
+                    && let Err(failure) = session.run("prelude.bgo", prelude, Outcome::Unused)
                 {
                     failures.push(format!("{at}: the prelude fails:\n{}", failure.render()));
                 }
@@ -107,7 +107,7 @@ fn check_document(path: &Path) -> (Vec<String>, String) {
                 .err()
                 .map(|e| e.render()),
             false => session
-                .run("example.bgo", &block.text, false)
+                .run("example.bgo", &block.text, Outcome::Unused)
                 .err()
                 .map(|f| f.render()),
         };

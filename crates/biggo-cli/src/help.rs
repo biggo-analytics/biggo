@@ -92,6 +92,9 @@ pub fn entry(name: &str) -> Option<String> {
 
 /// What to say when `name` is not a built-in function: the names that are close to it.
 pub fn unknown(name: &str) -> String {
+    if let Some(advice) = biggo_syntax::foreign::function(name) {
+        return format!("there is no built-in function `{name}`; {advice}");
+    }
     let mut close: Vec<String> = Vec::new();
     for (_, _, row) in rows() {
         for found in names(&row[0]) {
@@ -155,6 +158,11 @@ mod tests {
     #[test]
     fn an_unknown_name_gets_the_names_close_to_it() {
         assert!(unknown("substr").contains("substring"));
+        assert!(unknown("months").contains("close to it: add_months, "));
+        assert_eq!(
+            unknown("group_by"),
+            "there is no built-in function `group_by`; `group(x)` groups the rows"
+        );
         assert_eq!(unknown("zzzz"), "there is no built-in function `zzzz`");
     }
 }

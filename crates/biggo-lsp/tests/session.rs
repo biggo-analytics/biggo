@@ -111,9 +111,10 @@ fn reports_errors_as_the_text_changes() {
         json!({ "triggerCharacters": ["."] })
     );
     let diagnostics = &replies[1]["params"]["diagnostics"];
-    assert_eq!(
-        diagnostics[0]["message"],
-        "cannot apply `+` to int and string"
+    let message = diagnostics[0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("cannot apply `+` to int and string"),
+        "{message}"
     );
     // Columns count UTF-16 units: the Thai name is three of them, though nine bytes.
     let range =
@@ -447,7 +448,7 @@ fn completion_offers_the_keywords_and_types_of_the_language() {
     assert_eq!(replies.len(), 14 + 11);
     for reply in &replies[..14] {
         let message = reply["params"]["diagnostics"][0]["message"].as_str();
-        assert!(message.unwrap().starts_with("expected a variable name"));
+        assert!(message.unwrap().contains("is a word of the language"));
     }
     for reply in &replies[14..] {
         let message = reply["params"]["diagnostics"][0]["message"].as_str();

@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use biggo_eval::Session;
+use biggo_eval::{Outcome, Session};
 use biggo_syntax::Interner;
 use biggo_syntax::ast::StmtKind;
 use biggo_syntax::shown_path;
@@ -123,7 +123,7 @@ fn run_file(path: &Path, totals: &mut Totals) {
         .vm()
         .set_base_dir(path.parent().unwrap_or(Path::new("")));
     // The file itself runs first: it defines the tests, and may check things on its own.
-    if let Err(failure) = session.run(&name, &source, false) {
+    if let Err(failure) = session.run(&name, &source, Outcome::Unused) {
         report(&name, &failure.render(), session.vm().output());
         totals.failed += 1;
         return;
@@ -141,7 +141,7 @@ fn run_file(path: &Path, totals: &mut Totals) {
             continue;
         }
         session.vm().output().clear();
-        match session.run("<test>", &format!("{test}()"), false) {
+        match session.run("<test>", &format!("{test}()"), Outcome::Unused) {
             Ok(_) => {
                 println!("ok    {label}");
                 totals.passed += 1;

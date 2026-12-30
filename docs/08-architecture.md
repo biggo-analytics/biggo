@@ -105,7 +105,11 @@ expression into one of two things:
   plan is built, and the value is passed into the plan as a parameter.
 - If it contains a column → it becomes a `plan::Expr` that the engine evaluates over the whole column.
 
-This rule is why `where(qty > threshold())` calls `threshold()` once. A function you write
+This rule is why `where(qty > threshold())` calls `threshold()` once. In
+`where(since == "" or day >= to_date(since))` both `since == ""` and `to_date(since)` are such
+values, and the first one is there to keep the second from failing. So `guards.rs` makes the second
+one `if since == "" { null } else { to_date(since) }`: a value is computed only where the conditions
+before it ask for it, as far as those read no column themselves. A function you write
 yourself has no `plan::Expr` form, so a call of one with a column among its arguments is replaced,
 during `lower`, by the checked body of the function with the arguments in place of its
 parameters (`inline.rs`). What the engine receives is the body, written out.
@@ -119,7 +123,7 @@ into things that already exist:
 | --- | --- |
 | `match x { a => p, _ => q }` | `if x == a { p } else { q }` (the value of `x` is kept in a temporary variable) |
 | `distinct()` | `group` by every column, then an `agg` with no aggregates |
-| `pivot(c, [v1, v2], sum(x))` | `agg(v1 = sum(if c == v1 { x } else { null }), v2 = ...)` |
+| `pivot(c, [v1, v2], sum(x))` | `agg(v1 = sum(if c == v1 { x } else { null }), v2 = ...)`. Below it, unless the call has `others`, is a filter that calls `listed`, a function of the engine that no program can call: it stops at a value that is not in the list |
 | `linreg(t, y, x)` | `agg(slope(y, x), intercept(y, x), corr(y, x))` + `project` + taking the single row |
 | a `"right"` join | a `"left"` join with the sides swapped |
 

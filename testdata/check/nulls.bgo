@@ -1,0 +1,8 @@
+// What can only be meant otherwise when it is written with `null`, and lists of several types.
+print(null > 1)
+print(null == null)
+print(["one", null])
+print([@2026-10-08, "วันนี้"])
+let left: int? = 5
+print(if left > 1 { "many" } else { "one" })
+print(if (left > 1) ?? false { "many" } else { "one" })

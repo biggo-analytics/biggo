@@ -16,7 +16,7 @@ error: `count_by` names its result `count`; rename this column first
 8 | sales |> count_by(count)
   |                   ^^^^^
 
-error: `count_by` takes column names here; write `name = expression` to compute a column
+error: `count_by` takes column names here; compute the column with `derive` first
  --> check/tables_more.bgo:9:19
   |
 9 | sales |> count_by(qty + 1)
@@ -178,7 +178,7 @@ error: `nulls` must be "first" or "last"
 35 | sales |> sort(qty, nulls = "middle")
    |                            ^^^^^^^^
 
-error: `sort` has no argument `order`; it takes `nulls`
+error: `sort` has no argument `order`; `desc(...)` around a key puts the largest first, as in `sort(desc(qty))`
   --> check/tables_more.bgo:36:20
    |
 36 | sales |> sort(qty, order = "desc")

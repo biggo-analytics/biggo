@@ -1,0 +1,25 @@
+(type Sale {date: date, region: string, product: string, qty: int, price: float?})
+(let sales (call read_csv <Sale> "sales.csv"))
+(let regions (list "north" "south"))
+(let more (+ regions (list "east")))
+(let none: list<string> (list))
+(call print (|> sales (call pivot region regions (call sum qty))))
+(call print (|> sales (call pivot region more (call sum qty))))
+(call print (|> sales (call pivot region none (call sum qty))))
+(call print (|> sales (call pivot region (list) (call sum qty))))
+(call print (|> sales (call pivot region (call args) (call sum qty))))
+(call print (|> sales (call pivot region missing (call sum qty))))
+(call print (|> sales (call pivot qty regions (call sum qty))))
+(call print (|> sales (call pivot "region" regions (call sum qty))))
+(call print
+  (|> sales (call pivot region regions (call sum qty) (others: "north"))))
+(call print
+  (|> sales (call pivot region regions (call sum qty) (others: rest))))
+(call print (|> sales (call pivot region regions (others: null))))
+(fn wide(t: table<Sale>, values: list<string>)
+  (block (|> t (call pivot region values (call sum qty)))))
+(fn known(t: table<Sale>)
+  (block
+    (|> t (call pivot region regions (total: (call sum qty)) (others: "other")))))
+(call print
+  (|> (call known sales) (call select north_total other_total others)))

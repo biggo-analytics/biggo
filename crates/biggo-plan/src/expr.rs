@@ -150,13 +150,18 @@ impl Expr {
     }
 }
 
-/// Declares a set of functions: each variant with the name a program calls it by.
+/// Declares a set of functions: each variant with the name a program calls it by. A program
+/// cannot call the `hidden` ones, which the checker puts into a query, and may take their names.
 macro_rules! functions {
-    ($(#[$about:meta])* $set:ident { $($(#[$doc:meta])* $variant:ident => $name:literal,)* }) => {
+    (
+        $(#[$about:meta])* $set:ident { $($(#[$doc:meta])* $variant:ident => $name:literal,)* }
+        hidden { $($(#[$own_doc:meta])* $own:ident => $own_name:literal,)* }
+    ) => {
         $(#[$about])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum $set {
             $($(#[$doc])* $variant,)*
+            $($(#[$own_doc])* $own,)*
         }
 
         impl $set {
@@ -165,6 +170,7 @@ macro_rules! functions {
             pub fn name(self) -> &'static str {
                 match self {
                     $($set::$variant => $name,)*
+                    $($set::$own => $own_name,)*
                 }
             }
 
@@ -330,6 +336,11 @@ functions! {
     Sha256 => "sha256",
     Md5 => "md5",
     }
+    hidden {
+    /// Whether the value of a row, the second argument, is one that `pivot` has a column for,
+    /// which the first says. It stops the program where it is not. The third is the column.
+    Listed => "listed",
+    }
 }
 
 functions! {
@@ -368,6 +379,7 @@ functions! {
     ArgMax => "arg_max",
     ArgMin => "arg_min",
     }
+    hidden {}
 }
 
 impl ScalarFn {

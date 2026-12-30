@@ -10,7 +10,7 @@ error: the range must be string, found int
 6 | read_excel<Row>("a.xlsx", range = 5)
   |                                   ^
 
-error: `read_excel` has no argument `delimiter`; it takes `sheet`, `range`, `header`, `skip`, `nulls`, `zone` and `file_name`
+error: `read_excel` has no argument `delimiter`; it takes sheet, range, header, skip, nulls, zone, file_name
  --> check/excel.bgo:7:27
   |
 7 | read_excel<Row>("a.xlsx", delimiter = ";")
@@ -70,7 +70,7 @@ error: the name of the sheet must be string, found int
 16 | write_excel(t, "a.xlsx", sheet = 1)
    |                                  ^
 
-error: `write_excel` has no argument `range`; it takes `sheet`
+error: `write_excel` has no argument `range`; it takes sheet
   --> check/excel.bgo:17:26
    |
 17 | write_excel(t, "a.xlsx", range = "A1:B2")

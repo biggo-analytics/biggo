@@ -47,6 +47,37 @@ print(total, longer)
 The exceptions are `-`, `(` and `[`: at the start of a line they always begin a new statement,
 because each of the three can start an expression by itself (`-x`, `(a + b)`, `[1, 2]`).
 
+### A value that nothing uses
+
+A statement that only computes a value does nothing, so it is an error. Most often a `print` is
+missing, or the line was meant to go on:
+
+```biggo error
+let price = 100
+let fee = 5
+let total = price
+  - fee
+total == 95
+print(total)
+```
+
+```text output
+error: this value is not used, as a line that begins with `-` starts a new statement; to go on from the line above, put the whole expression in parentheses, or move the `-` to the end of the line above
+ --> example.bgo:4:3
+  |
+4 |   - fee
+  |   ^^^^^
+
+error: this comparison is not used; `==` compares, and `let name = value` gives a name a value
+ --> example.bgo:5:1
+  |
+5 | total == 95
+  | ^^^^^^^^^^^
+```
+
+The same goes for a statement inside a block, except the last one, whose value is that of the block.
+At the prompt of the REPL a value is shown, so it is used.
+
 ### comment
 
 `//` to the end of the line is a comment. There are no multi-line comments.
@@ -190,7 +221,7 @@ if n > 1 { print("big") }
 ```
 
 ```text output
-error: this condition can be null; say what null means, for example with `?? false`
+error: this condition can be null; say what null means, with the condition in parentheses, for example `(a > b) ?? false`
  --> example.bgo:2:4
   |
 2 | if n > 1 { print("big") }
@@ -198,7 +229,8 @@ error: this condition can be null; say what null means, for example with `?? fal
 ```
 
 The condition of an `if` must be a `bool` that is not null. The program has to say for itself what
-null means, for example `if n > 1 ?? false { ... }`.
+null means, for example `if (n > 1) ?? false { ... }`. The parentheses are needed, because `??`
+binds more tightly than a comparison.
 
 ```biggo error
 let n: int? = null
@@ -714,6 +746,8 @@ print(area(door), area(unit_square))
 - `import` must be at the top of the file, before any other statement.
 - An imported file is *run* once (its top-level statements really execute, including `print`),
   before the file that imports it. It runs only once, no matter how many places import it.
+- All the files are checked before the first of them runs, so an error in any of them stops the
+  program before it has done anything.
 - All names live in one place (there are no namespaces): names from an imported file, including
   names from the files that it imports in turn, can be used directly. A name that is declared again
   later shadows the earlier one.

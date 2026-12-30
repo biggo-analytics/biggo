@@ -118,19 +118,19 @@ error: `fill_backward` takes one column
 24 | log |> window(a = fill_backward(visits, 1))
    |                   ^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `diff` can only be used inside `agg` or `window`
+error: `diff` works on many rows, and is used in `window`
   --> check/windows.bgo:25:19
    |
 25 | log |> derive(a = diff(visits))
    |                   ^^^^^^^^^^^^
 
-error: `cum_max` can only be used inside `agg` or `window`
+error: `cum_max` works on many rows, and is used in `window`
   --> check/windows.bgo:26:16
    |
 26 | log |> agg(a = cum_max(visits))
    |                ^^^^^^^^^^^^^^^
 
-error: `diff` can only be used inside `agg` or `window`
+error: `diff` works on many rows, and is used in `window`
   --> check/windows.bgo:27:1
    |
 27 | diff(1)

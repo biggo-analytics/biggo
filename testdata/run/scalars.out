@@ -1,17 +1,10 @@
-error: comparing with `null` always gives null; use `is_null(...)` to test for null
-  --> run/scalars.bgo:10:17
-   |
-10 | print(null + 1, null > 1, null == null, null ?? 0, 5 ?? 0)
-   |                 ^^^^^^^^
-
-error: comparing with `null` always gives null; use `is_null(...)` to test for null
-  --> run/scalars.bgo:10:27
-   |
-10 | print(null + 1, null > 1, null == null, null ?? 0, 5 ?? 0)
-   |                           ^^^^^^^^^^^^
-
-error: the elements of a list must have one type, found date and string
-  --> run/scalars.bgo:16:29
-   |
-16 | print("ราคา", [@2026-10-08, "วันนี้"])
-   |                             ^^^^^^^^
+7 3 -1 14
+3.5 2.0 inf 2.5 4000.0
+true true true true false
+true true
+data analytics
+null null null 0 5
+false null true null null
+true false
+[10.5, 20.0, null] ["a", "b"] []
+ราคา [@2026-10-08, @2026-10-09]

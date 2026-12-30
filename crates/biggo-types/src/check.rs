@@ -8,7 +8,9 @@ use biggo_syntax::ast::{
 use biggo_syntax::{Diagnostic, Interner, Span, Symbol};
 
 use crate::hir::{Arg, Callee, Conversion, Expr, ExprKind, Function, Program, Stmt, TableExpr};
+use crate::names::instead;
 use crate::ty::{FnType, Param, Type};
+use crate::unused::{Unused, lost};
 use crate::verbs::{ColumnScope, Mode, is_builtin_name};
 
 /// Type-checks modules one after another. The names a module defines at its top level stay
@@ -16,14 +18,26 @@ use crate::verbs::{ColumnScope, Mode, is_builtin_name};
 #[derive(Default)]
 pub struct Checker {
     /// Top-level names in definition order; a later entry shadows an earlier one.
-    scope: Vec<(Symbol, Top)>,
+    pub(crate) scope: Vec<(Symbol, Top)>,
+    /// The items of each global whose value is a list that is written out, by its number.
+    /// They are the columns of a `pivot` that names the variable.
+    pub(crate) lists: Vec<(u32, Vec<Expr>)>,
     functions: Vec<Signature>,
     aliases: Vec<(Symbol, Type)>,
     globals: u32,
 }
 
+/// How much a session held at some moment.
+#[derive(Clone, Copy)]
+pub struct Mark {
+    scope: usize,
+    functions: usize,
+    aliases: usize,
+    globals: u32,
+}
+
 #[derive(Clone)]
-enum Top {
+pub(crate) enum Top {
     Global(u32, Type),
     Function(u32),
 }
@@ -106,32 +120,38 @@ impl Checker {
     }
 
     /// How much the session holds, to go back to when a module does not join it.
-    fn mark(&self) -> (usize, usize, usize, u32) {
-        (
-            self.scope.len(),
-            self.functions.len(),
-            self.aliases.len(),
-            self.globals,
-        )
+    pub fn mark(&self) -> Mark {
+        Mark {
+            scope: self.scope.len(),
+            functions: self.functions.len(),
+            aliases: self.aliases.len(),
+            globals: self.globals,
+        }
     }
 
-    fn rewind(&mut self, mark: (usize, usize, usize, u32)) {
-        self.scope.truncate(mark.0);
-        self.functions.truncate(mark.1);
-        self.aliases.truncate(mark.2);
-        self.globals = mark.3;
+    /// Forgets the modules that joined the session since `mark`.
+    pub fn rewind(&mut self, mark: Mark) {
+        self.scope.truncate(mark.scope);
+        self.functions.truncate(mark.functions);
+        self.aliases.truncate(mark.aliases);
+        self.lists.retain(|(global, _)| *global < mark.globals);
+        self.globals = mark.globals;
     }
 
     /// Checks `ast` and lowers it to HIR. On success its top-level definitions join the
-    /// session; on failure the checker is left exactly as it was.
+    /// session; on failure the checker is left exactly as it was. `value_used` says whether
+    /// the value of the last statement goes somewhere, as at a prompt. In a program it does
+    /// not, and a statement that only gives a value is then a mistake.
     pub fn check(
         &mut self,
         ast: &Ast,
         interner: &mut Interner,
+        value_used: bool,
     ) -> Result<Checked, Vec<Diagnostic>> {
         let saved = self.mark();
         let first_function = self.functions.len() as u32;
         let mut cx = Cx::new(self, ast, interner);
+        cx.value_used = value_used;
         let (main, result) = cx.module();
         let Cx {
             mut diags,
@@ -171,7 +191,7 @@ impl Checker {
             return Ok(None);
         };
         let saved = self.mark();
-        let checked = self.check(ast, interner);
+        let checked = self.check(ast, interner, true);
         self.rewind(saved);
         Ok(checked?.types[expr.index()].clone())
     }
@@ -191,15 +211,15 @@ impl Checker {
 
 /// What is known about a function while its body is being checked.
 #[derive(Default)]
-struct Frame {
+pub(crate) struct Frame {
     /// The variables of each enclosing block, innermost last.
-    scopes: Vec<Vec<(Symbol, u32, Type)>>,
+    pub(crate) scopes: Vec<Vec<(Symbol, u32, Type)>>,
     locals: u32,
     /// Variables of enclosing functions that the body uses, each with the expression that
     /// reads it where this function is created.
     captures: Vec<(Symbol, Expr)>,
     /// The name and id of a local function, which can call itself.
-    this: Option<(Symbol, u32)>,
+    pub(crate) this: Option<(Symbol, u32)>,
 }
 
 /// An argument of a call as written: `value` or `name = value`. The left side of a `|>` is the
@@ -219,13 +239,13 @@ pub(crate) struct Call<'c> {
 
 /// The state of checking one module.
 pub(crate) struct Cx<'a> {
-    checker: &'a mut Checker,
+    pub(crate) checker: &'a mut Checker,
     pub(crate) ast: &'a Ast,
     pub(crate) interner: &'a mut Interner,
     diags: Vec<Diagnostic>,
     functions: Vec<Option<Function>>,
     first_function: u32,
-    frames: Vec<Frame>,
+    pub(crate) frames: Vec<Frame>,
     /// The tables whose columns are in scope: one entry per enclosing table operation.
     pub(crate) columns: Vec<ColumnScope>,
     types: Vec<Option<Type>>,
@@ -235,6 +255,11 @@ pub(crate) struct Cx<'a> {
     /// The function whose body, written out for a call on columns, is being turned into a
     /// part of a query.
     pub(crate) inlined: Option<Arc<str>>,
+    /// The conditions under which the query needs the part of an expression that is being
+    /// turned into a part of it, the outer ones first: see `guards`.
+    pub(crate) guards: Vec<Expr>,
+    /// Whether something uses the value of the last statement of the module.
+    value_used: bool,
     /// The place whose names an editor asks for, as a byte offset.
     asked: Option<u32>,
     /// What can be written at that place, once the checker has come to it.
@@ -285,6 +310,12 @@ fn base_type(base: Base) -> Type {
         Base::Duration => Type::Duration,
         Base::Decimal => Type::Decimal,
     }
+}
+
+/// Whether an expression is a value written out, of a kind that `pivot` can make a column of.
+fn is_written(expr: &Expr) -> bool {
+    use ExprKind::{Bool, Date, Int, Str};
+    matches!(expr.kind, Str(_) | Int(_) | Bool(_) | Date(_))
 }
 
 /// Whether a list, a record, or a map can hold values of this type: they hold data, not
@@ -560,6 +591,8 @@ impl<'a> Cx<'a> {
             types: vec![None; ast.expr_count()],
             peeked: None,
             inlined: None,
+            guards: Vec::new(),
+            value_used: true,
             asked: None,
             names: None,
         }
@@ -704,6 +737,12 @@ impl<'a> Cx<'a> {
         Expr::error(span)
     }
 
+    /// Whether an error has been reported inside `span`.
+    pub(crate) fn reported_in(&self, span: Span) -> bool {
+        let inside = |other: Span| span.start <= other.start && other.end <= span.end;
+        self.diags.iter().any(|diag| inside(diag.span))
+    }
+
     pub(crate) fn text(&self, name: Symbol) -> Arc<str> {
         self.interner.resolve(name).into()
     }
@@ -720,7 +759,6 @@ impl<'a> Cx<'a> {
         local
     }
 
-    /// A variable of the function being checked that no name refers to.
     /// For a value that is read more than once: an expression that reads it, and the variable
     /// that it is computed into, once, which goes to `Expr::holding`. There is no variable
     /// when reading the value again costs nothing, or when it reads a column, which a variable
@@ -749,6 +787,7 @@ impl<'a> Cx<'a> {
         (Some((local, value)), read)
     }
 
+    /// A variable of the function being checked that no name refers to.
     fn fresh_local(&mut self) -> u32 {
         let frame = self.frame();
         frame.locals += 1;
@@ -867,6 +906,7 @@ impl<'a> Cx<'a> {
         self.frame().scopes.push(Vec::new());
         let mut stmts = Vec::new();
         let mut value = None;
+        let mut unused = Vec::new();
         let mut next_function = declared.iter();
         let mut imports_done = false;
         for (index, stmt) in ast.stmts.iter().enumerate() {
@@ -895,13 +935,23 @@ impl<'a> Cx<'a> {
                     let value = self.let_value(ty.as_ref(), *value);
                     let id = self.checker.globals;
                     self.checker.globals += 1;
+                    if let ExprKind::List(items) = &value.kind
+                        && !items.is_empty()
+                        && items.iter().all(is_written)
+                    {
+                        self.checker.lists.push((id, items.clone()));
+                    }
                     let top = Top::Global(id, value.ty.clone());
                     self.checker.scope.push((name.name, top));
                     stmts.push(Stmt::Global(id, value));
                 }
                 StmtKind::Expr(expr) => {
                     let expr = self.expr(*expr);
-                    if index + 1 == ast.stmts.len() {
+                    let last = index + 1 == ast.stmts.len();
+                    if !(last && self.value_used) {
+                        unused.extend(Unused::of(&expr, index));
+                    }
+                    if last {
                         value = Some(Box::new(expr));
                     } else {
                         stmts.push(Stmt::Expr(expr));
@@ -909,6 +959,7 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        self.report_unused(&ast.stmts, unused, false);
         let frame = self.frames.pop().expect("the module frame");
         let result = value.as_ref().map_or(Type::Unit, |value| value.ty.clone());
         let span = Span::new(0, 0);
@@ -1480,17 +1531,17 @@ impl<'a> Cx<'a> {
             Type::Error => return Expr::error(span),
             Type::Record(fields) => fields.clone(),
             _ => {
-                let message = format!("a value of type {} has no field `{text}`", base.ty);
+                let message = self.no_fields(&base.ty, &text);
                 return self.error(name.span, message);
             }
         };
         let Some(index) = fields.iter().position(|(field, _)| *field == text) else {
-            let names: Vec<&str> = fields.iter().map(|(field, _)| &**field).collect();
-            let message = format!(
-                "this record has no field `{text}`; its fields are {}",
-                names.join(", ")
+            let names = fields.iter().map(|(field, _)| &**field);
+            let instead = instead(&text, "its fields are", names);
+            return self.error(
+                name.span,
+                format!("this record has no field `{text}`{instead}"),
             );
-            return self.error(name.span, message);
         };
         // A field of a record that is null is null.
         let ty = fields[index].1.clone().with_null(nullable);
@@ -1803,7 +1854,14 @@ impl<'a> Cx<'a> {
         self.note_reach(span, Place::Expr);
         if let Some(column) = self.column(name) {
             let variable = self.resolve(name, None);
-            if variable.is_some_and(|(_, ty)| !matches!(ty, Type::Fn(_))) {
+            // A table or a function can only be meant where the name stands for one.
+            let value = |ty: &Type| {
+                !matches!(
+                    ty,
+                    Type::Fn(_) | Type::Table(_) | Type::Grouped(_) | Type::Unit | Type::Never
+                )
+            };
+            if variable.is_some_and(|(_, ty)| value(&ty)) {
                 let message = format!(
                     "`{}` is both a column of this table and a variable; rename the variable",
                     column.name
@@ -1815,22 +1873,7 @@ impl<'a> Cx<'a> {
         }
         match self.resolve(name, Some(span)) {
             Some((kind, ty)) => Expr::new(kind, ty, span),
-            None => {
-                let text = self.text(name);
-                if is_builtin_name(&text) {
-                    let message = format!(
-                        "`{text}` is a built-in function, which can only be called; \
-                         to pass it along, wrap it in a function: `fn(x) {{ {text}(x) }}`"
-                    );
-                    return self.error(span, message);
-                }
-                let mut message = format!("undefined name `{text}`");
-                if let Some(scope) = self.columns.last() {
-                    let names: Vec<String> = scope.schema.names().map(|n| n.to_string()).collect();
-                    message.push_str(&format!("; the table has columns {}", names.join(", ")));
-                }
-                self.error(span, message)
-            }
+            None => self.undefined_name(span, name),
         }
     }
 
@@ -1911,13 +1954,23 @@ impl<'a> Cx<'a> {
         }
         let mismatch = |cx: &mut Self| {
             let message = format!(
-                "cannot apply `{}` to {} and {}",
+                "cannot apply `{}` to {} and {}{}",
                 op.symbol(),
                 left.ty,
-                right.ty
+                right.ty,
+                cx.literal_hint(&left, &right)
             );
             cx.error(span, message)
         };
+        // `"region" == "north"`, where the one is a column.
+        if let (ExprKind::Str(_), ExprKind::Str(_)) = (&left.kind, &right.kind)
+            && op.is_comparison()
+            && let Some(message) = self
+                .quoted_column(&left)
+                .or_else(|| self.quoted_column(&right))
+        {
+            return self.error(span, message);
+        }
         // Two lists join end to end.
         if op == Add && matches!((&left.ty, &right.ty), (Type::List(_), Type::List(_))) {
             let Some(ty) = unify(&left.ty, &right.ty) else {
@@ -2122,8 +2175,17 @@ impl<'a> Cx<'a> {
         let cond = match &cond.ty {
             Type::Bool | Type::Error => cond,
             ty if base(ty).is_some_and(|(base, _)| matches!(base, Base::Bool | Base::Null)) => {
-                let message = "this condition can be null; say what null means, \
-                               for example with `?? false`";
+                // `??` binds tighter than the operators that make a condition.
+                let message = match cond.kind {
+                    ExprKind::Binary(..) | ExprKind::Not(_) => {
+                        "this condition can be null; say what null means, with the condition in \
+                         parentheses, for example `(a > b) ?? false`"
+                    }
+                    _ => {
+                        "this condition can be null; say what null means, for example with \
+                         `?? false`"
+                    }
+                };
                 self.error(cond.span, message)
             }
             ty => {
@@ -2133,6 +2195,10 @@ impl<'a> Cx<'a> {
         };
         let then = self.expr_hinted(then_branch, hint.clone());
         let Some(else_branch) = else_branch else {
+            if let Some(lost) = lost(&then) {
+                let message = "this value is not used, as an `if` without `else` gives none";
+                self.error(lost.span, message);
+            }
             let kind = ExprKind::If(Box::new(cond), Box::new(then), None);
             return Expr::new(kind, Type::Unit, span);
         };
@@ -2154,6 +2220,7 @@ impl<'a> Cx<'a> {
         self.frame().scopes.push(Vec::new());
         let mut checked = Vec::new();
         let mut value = None;
+        let mut unused = Vec::new();
         for (index, stmt) in stmts.iter().enumerate() {
             match &stmt.kind {
                 StmtKind::Expr(expr) => {
@@ -2161,7 +2228,9 @@ impl<'a> Cx<'a> {
                         let expr = self.expr_hinted(*expr, hint.take());
                         value = Some(Box::new(expr));
                     } else {
-                        checked.push(Stmt::Expr(self.expr(*expr)));
+                        let expr = self.expr(*expr);
+                        unused.extend(Unused::of(&expr, index));
+                        checked.push(Stmt::Expr(expr));
                     }
                 }
                 StmtKind::Let { name, ty, value } => {
@@ -2192,6 +2261,7 @@ impl<'a> Cx<'a> {
                 }
             }
         }
+        self.report_unused(stmts, unused, true);
         self.frame().scopes.pop();
         let ty = match &value {
             Some(value) => value.ty.clone(),
@@ -2252,7 +2322,7 @@ impl<'a> Cx<'a> {
                             Some((_, ty)) => {
                                 format!("`{text}` is not a function; it has type {ty}")
                             }
-                            None => format!("undefined function `{text}`"),
+                            None => self.undefined_function(&text),
                         };
                         return self.error(callee_span, message);
                     }
@@ -2336,7 +2406,9 @@ impl<'a> Cx<'a> {
                 (Some(arg_name), Some(index)) => (index, arg_name.span),
                 (Some(arg_name), None) => {
                     let text = self.text(arg_name.name);
-                    let message = format!("`{name}` has no parameter named `{text}`");
+                    let names: Vec<&str> = params.iter().map(|param| &*param.text).collect();
+                    let instead = instead(&text, "it takes", names.into_iter());
+                    let message = format!("`{name}` has no parameter named `{text}`{instead}");
                     self.error(arg_name.span, message);
                     failed = true;
                     continue;

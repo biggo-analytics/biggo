@@ -12,7 +12,9 @@ use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp, Date, ExprId};
 
 use crate::check::{ArgSrc, Call, Cx, FnHint, NameKind, Named, Place, coerce};
+use crate::guards::When;
 use crate::hir::{Builtin, Callee, Expr, ExprKind, TableExpr};
+use crate::names::{self, find_in_quotes, in_quotes, instead};
 use crate::ty::{Grouped, Type};
 
 /// A table whose columns can be named by the expression being checked.
@@ -212,6 +214,9 @@ struct FileOption {
     what: &'static str,
     ty: fn() -> Type,
 }
+
+/// The options that a call gives, by name.
+type Given = Vec<(&'static str, Expr)>;
 
 const fn text_option(name: &'static str, what: &'static str) -> FileOption {
     FileOption {
@@ -452,13 +457,30 @@ impl Cx<'_> {
                     }
                     (Some(Mode::Window), func) => self.window_call(func, call),
                     _ if name == "count" => self.table_builtin(call, Builtin::Count),
-                    _ => {
-                        let message = format!("`{name}` can only be used inside `agg` or `window`");
-                        self.error(call.span, message)
-                    }
+                    _ => self.no_rows_to_work_on(call),
                 }
             }
         })
+    }
+
+    /// Reports an aggregate or a window function where there are no rows for it.
+    fn no_rows_to_work_on(&mut self, call: &Call) -> Expr {
+        let name = call.name;
+        let mut scopes = self.columns.iter().rev().map(|scope| scope.mode);
+        let aggregate = matches!(WindowFn::from_name(name), None | Some(WindowFn::Agg(_)));
+        let message = match (scopes.next(), scopes.next()) {
+            (Some(Mode::Row), Some(Mode::Agg { .. } | Mode::Window)) => format!(
+                "`{name}` cannot be used inside another aggregate or window function; give it \
+                 a column of its own first, with a `window` before this step"
+            ),
+            (Some(Mode::Row), _) if aggregate => format!(
+                "`{name}` works on many rows: it is used in `agg`, or in `window` for a value \
+                 on each row"
+            ),
+            _ if aggregate => format!("`{name}` can only be used inside `agg` or `window`"),
+            _ => format!("`{name}` works on many rows, and is used in `window`"),
+        };
+        self.error(call.span, message)
     }
 
     pub(crate) fn table(
@@ -573,10 +595,21 @@ impl Cx<'_> {
     ) -> Option<Field> {
         let span = self.ast.span(value);
         let ast::Expr::Name(name) = self.ast.expr(value) else {
-            let message = format!(
-                "`{}` takes column names here; write `name = expression` to compute a column",
-                call.name
-            );
+            let verb = call.name;
+            let message = match self.ast.expr(value) {
+                ast::Expr::Str(text) if schema.field(text).is_some() => names::in_quotes(text),
+                ast::Expr::Str(text) => {
+                    let missing = names::no_column(text, schema);
+                    format!("`{verb}` takes column names without quotes, and {missing}")
+                }
+                _ if matches!(verb, "select" | "group") => format!(
+                    "`{verb}` takes column names here; write `name = expression` to compute a \
+                     column"
+                ),
+                _ => format!(
+                    "`{verb}` takes column names here; compute the column with `derive` first"
+                ),
+            };
             self.error(span, message);
             return None;
         };
@@ -599,12 +632,7 @@ impl Cx<'_> {
         let text = self.text(*name);
         let field = schema.field(&text).cloned();
         if field.is_none() {
-            let names: Vec<&str> = schema.names().map(|name| &**name).collect();
-            let message = format!(
-                "the table has no column `{text}`; its columns are {}",
-                names.join(", ")
-            );
-            self.error(span, message);
+            self.error(span, names::no_column(&text, schema));
         }
         field
     }
@@ -641,7 +669,7 @@ impl Cx<'_> {
             ExprKind::DateTime(value) => Scalar::DateTime(*value),
             ExprKind::Decimal(value) => Scalar::Decimal(*value),
             _ => {
-                params.push(expr);
+                params.push(self.guarded(expr, ExprKind::Null));
                 return Some(plan::Expr::new(plan::ExprKind::Param(params.len() - 1), ty));
             }
         };
@@ -658,15 +686,21 @@ impl Cx<'_> {
     }
 
     /// Lowers `operands`. If none of them reads a column they come back unchanged; otherwise
-    /// all of them become plan expressions.
+    /// all of them become plan expressions. `turns` says of the operands after the first when
+    /// they are needed; one that it does not name always is.
     fn lower_all(
         &mut self,
         operands: Vec<Expr>,
+        turns: &[When],
         params: &mut Vec<Expr>,
     ) -> Option<Result<Vec<Expr>, Vec<plan::Expr>>> {
-        let mut lowered = Vec::with_capacity(operands.len());
-        for operand in operands {
-            lowered.push(self.lower(operand, params)?);
+        let outer = self.guards.len();
+        let mut lowered: Vec<Lowered> = Vec::with_capacity(operands.len());
+        for (index, operand) in operands.into_iter().enumerate() {
+            self.guards.extend(self.guard(&lowered, turns, index));
+            let operand = self.lower(operand, params);
+            self.guards.truncate(outer);
+            lowered.push(operand?);
         }
         if lowered
             .iter()
@@ -678,15 +712,32 @@ impl Cx<'_> {
             });
             return Some(Ok(free.collect()));
         }
+        let guards: Vec<_> = (0..lowered.len())
+            .map(|index| self.guard(&lowered, turns, index))
+            .collect();
         let mut cols = Vec::with_capacity(lowered.len());
-        for operand in lowered {
-            cols.push(self.finish(operand, params)?);
+        for (operand, guard) in lowered.into_iter().zip(guards) {
+            self.guards.extend(guard);
+            let col = self.finish(operand, params);
+            self.guards.truncate(outer);
+            cols.push(col?);
         }
         Some(Err(cols))
     }
 
+    /// The condition under which the operand number `index` is needed, if the first one,
+    /// which is among those that are `lowered`, is a value of the program that decides it.
+    fn guard(&self, lowered: &[Lowered], turns: &[When], index: usize) -> Option<Expr> {
+        let when = turns.get(index.checked_sub(1)?)?;
+        match lowered.first()? {
+            Lowered::Free(first) if self.repeatable(first) => Some(when.condition(first)),
+            _ => None,
+        }
+    }
+
     fn lower(&mut self, expr: Expr, params: &mut Vec<Expr>) -> Option<Lowered> {
         let Expr { kind, ty, span } = expr;
+        let turns = When::of(&kind);
         // Each operator node is rebuilt from its lowered operands, as the same kind of node
         // it was or as the matching plan node.
         let (operands, free, col): (
@@ -736,7 +787,7 @@ impl Cx<'_> {
                     Type::List(item) => self.col_type(item, list.span)?,
                     other => unreachable!("the checker gives `in` a list, not {other}"),
                 };
-                params.push(*list);
+                params.push(self.guarded(*list, ExprKind::List(Vec::new())));
                 let list = plan::Expr::new(plan::ExprKind::Param(params.len() - 1), item);
                 let kind = plan::ExprKind::Binary(BinaryOp::In, Box::new(value), Box::new(list));
                 let col_ty = self.col_type(&ty, span)?;
@@ -753,7 +804,7 @@ impl Cx<'_> {
                 Box::new(|next| plan::ExprKind::If(next(), next(), next())),
             ),
             ExprKind::Scalar(func, args) => {
-                return match self.lower_all(args, params)? {
+                return match self.lower_all(args, turns, params)? {
                     Ok(args) => {
                         let kind = ExprKind::Scalar(func, args);
                         Some(Lowered::Free(Expr::new(kind, ty, span)))
@@ -851,7 +902,7 @@ impl Cx<'_> {
                 return None;
             }
         };
-        Some(match self.lower_all(operands, params)? {
+        Some(match self.lower_all(operands, turns, params)? {
             Ok(operands) => {
                 let mut operands = operands.into_iter();
                 let kind = free(&mut || Box::new(operands.next().expect("one per operand")));
@@ -1122,7 +1173,7 @@ impl Cx<'_> {
         call: &Call<'c>,
         takes: &[FileOption],
         writing: bool,
-    ) -> Option<(&'c [ArgSrc], Vec<(&'static str, Expr)>)> {
+    ) -> Option<(&'c [ArgSrc], Given)> {
         let args = call.args;
         if takes.is_empty() {
             return self
@@ -1131,7 +1182,7 @@ impl Cx<'_> {
         }
         let named = args.iter().position(|arg| arg.name.is_some());
         let (positional, options) = args.split_at(named.unwrap_or(args.len()));
-        let mut given: Vec<(&'static str, Expr)> = Vec::new();
+        let mut given = Given::new();
         for arg in options {
             let Some(name) = arg.name else {
                 let span = self.ast.span(arg.value);
@@ -1143,11 +1194,9 @@ impl Cx<'_> {
             };
             let written = self.text(name.name);
             let Some(option) = takes.iter().find(|option| option.name == &*written) else {
-                let message = format!(
-                    "`{}` has no argument `{written}`; it takes {}",
-                    call.name,
-                    option_names(takes)
-                );
+                let names: Vec<&str> = takes.iter().map(|option| option.name).collect();
+                let instead = instead(&written, "it takes", names.into_iter());
+                let message = format!("`{}` has no argument `{written}`{instead}", call.name);
                 self.error(name.span, message);
                 return None;
             };
@@ -1482,6 +1531,50 @@ impl Cx<'_> {
     /// `pivot(t, column, ["a", "b"], sum(x))`: one output column per listed value of
     /// `column`, holding the aggregate of the rows that have that value. Grouping the table
     /// first gives one row per group.
+    /// What `pivot(..., others = value)` does with the rows whose value is not in the list.
+    fn others(&mut self, value: ExprId) -> Option<Others> {
+        match self.ast.expr(value) {
+            ast::Expr::Null => Some(Others::Dropped),
+            ast::Expr::Str(name) => Some(Others::Column((&**name).into())),
+            _ => {
+                let message = "`others` takes the name of the column for all other values, as in \
+                               `others = \"other\"`, or `null` to leave their rows out";
+                self.error(self.ast.span(value), message);
+                None
+            }
+        }
+    }
+
+    /// The values that `pivot` makes columns of. The checker has to know them, so they are
+    /// written out, in the call or in a variable at the top of the file.
+    fn pivot_values(&mut self, value: ExprId) -> Option<Vec<Expr>> {
+        let span = self.ast.span(value);
+        if let ast::Expr::List(items) = self.ast.expr(value) {
+            if items.is_empty() {
+                self.error(span, "`pivot` needs at least one value");
+                return None;
+            }
+            return Some(items.iter().map(|item| self.plain(*item)).collect());
+        }
+        let global = match self.plain(value).kind {
+            ExprKind::Error => return None,
+            ExprKind::Global(global, _) => Some(global),
+            _ => None,
+        };
+        let mut lists = self.checker.lists.iter();
+        let Some((_, items)) = lists.find(|(id, _)| Some(*id) == global) else {
+            let message = "the values of `pivot` become columns, so they have to be known before \
+                           the program runs: write them out as a list, here or in a `let` at the \
+                           top of the file";
+            self.error(span, message);
+            return None;
+        };
+        // What is said of an item is said where the list is used.
+        let mut items = items.clone();
+        items.iter_mut().for_each(|item| item.span = span);
+        Some(items)
+    }
+
     fn verb_pivot(&mut self, call: &Call) -> Expr {
         let usage = "`pivot` takes a column, the list of its values that become columns, \
                      and an aggregate, as in `pivot(region, [\"north\", \"south\"], sum(amount))`";
@@ -1501,20 +1594,28 @@ impl Cx<'_> {
         let [_, column, values, outputs @ ..] = call.args else {
             return self.error(call.span, usage);
         };
-        if column.name.is_some() || values.name.is_some() || outputs.is_empty() {
+        let mut others = Others::Refused;
+        let mut wanted = Vec::with_capacity(outputs.len());
+        for output in outputs {
+            match output.name {
+                Some(name) if &*self.text(name.name) == "others" => {
+                    let Some(given) = self.others(output.value) else {
+                        return Expr::error(call.span);
+                    };
+                    others = given;
+                }
+                _ => wanted.push(output),
+            }
+        }
+        if column.name.is_some() || values.name.is_some() || wanted.is_empty() {
             return self.error(call.span, usage);
         }
         let Some(field) = self.column_name(call, &schema, column.value) else {
             return Expr::error(call.span);
         };
-        let ast::Expr::List(items) = self.ast.expr(values.value) else {
-            let span = self.ast.span(values.value);
-            return self.error(span, "the values of `pivot` must be written out as a list");
+        let Some(items) = self.pivot_values(values.value) else {
+            return Expr::error(call.span);
         };
-        if items.is_empty() {
-            let span = self.ast.span(values.value);
-            return self.error(span, "`pivot` needs at least one value");
-        }
 
         // Each listed value gives the name of its column and the test that picks its rows.
         let subject = Expr::new(
@@ -1522,9 +1623,8 @@ impl Cx<'_> {
             Type::from_col(field.ty),
             self.ast.span(column.value),
         );
-        let mut picks: Vec<(Arc<str>, Expr)> = Vec::with_capacity(items.len());
-        for item in items {
-            let value = self.plain(*item);
+        let mut picks: Vec<(Arc<str>, Expr)> = Vec::with_capacity(items.len() + 1);
+        for value in items.iter().cloned() {
             let text: Arc<str> = match &value.kind {
                 ExprKind::Str(text) => text.clone(),
                 ExprKind::Int(number) => number.to_string().into(),
@@ -1546,18 +1646,55 @@ impl Cx<'_> {
             picks.push((text, test));
         }
 
+        // A value that is not in the list is found by the query. Leaving its rows out, or
+        // putting them together, is for the program to say.
+        let listed = {
+            let span = self.ast.span(values.value);
+            let ty = Type::List(Box::new(items[0].ty.clone()));
+            let list = Expr::new(ExprKind::List(items), ty, span);
+            let found = self.binary(span, BinaryOp::In, subject.clone(), list);
+            match self.null_is_false(found) {
+                Some(listed) => listed,
+                None => return Expr::error(call.span),
+            }
+        };
+        let input = match others {
+            Others::Dropped => input,
+            Others::Column(name) => {
+                let span = listed.span;
+                let test = Expr::new(ExprKind::Not(Box::new(listed)), Type::Bool, span);
+                picks.push((name, test));
+                input
+            }
+            Others::Refused => {
+                let name = Expr::new(ExprKind::Str(field.name.clone()), Type::Str, listed.span);
+                let test = ExprKind::Scalar(ScalarFn::Listed, vec![listed, subject.clone(), name]);
+                let test = Expr::new(test, Type::Bool, subject.span);
+                let mut params = Vec::new();
+                let Some(predicate) = self.plan_expr(test, &mut params) else {
+                    return Expr::error(call.span);
+                };
+                let ty = input.ty.clone();
+                let op = TableOp::Filter { predicate };
+                let mut checked = self.table(call.span, op, vec![input], params, schema.clone());
+                // The rows of a grouped table stay grouped.
+                checked.ty = ty;
+                checked
+            }
+        };
+
         let mode = Mode::Agg {
             grouped: !keys.is_empty(),
         };
-        let unnamed = outputs.iter().filter(|arg| arg.name.is_none()).count();
-        if unnamed > 1 || (unnamed == 1 && outputs.len() > 1) {
+        let unnamed = wanted.iter().filter(|arg| arg.name.is_none()).count();
+        if unnamed > 1 || (unnamed == 1 && wanted.len() > 1) {
             let message = "with several aggregates, `pivot` needs a name for each, \
                            as in `total = sum(amount)`";
             return self.error(call.span, message);
         }
         let mut aggs: Vec<(Arc<str>, AggCall)> = Vec::new();
         let mut params = Vec::new();
-        for output in outputs {
+        for output in wanted {
             let Some(expr) = self.checked_in(&schema, mode, output.value) else {
                 return Expr::error(call.span);
             };
@@ -1648,14 +1785,31 @@ impl Cx<'_> {
         let Some((input, schema)) = self.table_arg(call, 0) else {
             return Expr::error(call.span);
         };
+        // `where(region = "north")`
+        if let Some(name) = call.args.iter().find_map(|arg| arg.name) {
+            let text = self.text(name.name);
+            let message = format!(
+                "`where` takes a condition, and `==` compares, as in `where({text} == ...)`"
+            );
+            return self.error(name.span, message);
+        }
         let [_, condition] = call.args else {
-            return self.error(call.span, "`where` takes one condition");
+            let message = "`where` takes one condition; `and` joins several, as in \
+                           `where(a > 1 and b > 2)`";
+            return self.error(call.span, message);
         };
-        if !self.all_positional(call, call.args) {
+        let Some(checked) = self.checked_in(&schema, Mode::Row, condition.value) else {
             return Expr::error(call.span);
+        };
+        // A condition that is the same for every row may be a switch of the program, but not
+        // when it is about the name of a column.
+        if checked.find_column_use().is_none()
+            && let Some((name, span)) = find_in_quotes(&checked, &schema)
+        {
+            return self.error(span, in_quotes(&name));
         }
         let mut params = Vec::new();
-        let Some(predicate) = self.column_expr(&schema, condition.value, &mut params) else {
+        let Some(predicate) = self.plan_expr(checked, &mut params) else {
             return Expr::error(call.span);
         };
         if predicate.ty.dtype != DataType::Bool {
@@ -1838,6 +1992,21 @@ impl Cx<'_> {
         columns
     }
 
+    /// Checks an expression that the rows are ordered or split up by, which has to read a
+    /// column.
+    fn key_expr(
+        &mut self,
+        schema: &Arc<Schema>,
+        value: ExprId,
+        params: &mut Vec<Expr>,
+    ) -> Option<plan::Expr> {
+        let key = self.checked_in(schema, Mode::Row, value)?;
+        if !self.check_key(&key, schema) {
+            return None;
+        }
+        self.plan_expr(key, params)
+    }
+
     /// Checks a sort key: an expression, optionally wrapped in `desc(...)` or `asc(...)`.
     fn sort_key(
         &mut self,
@@ -1863,7 +2032,7 @@ impl Cx<'_> {
                 _ => {}
             }
         }
-        let expr = self.column_expr(schema, key.0, params)?;
+        let expr = self.key_expr(schema, key.0, params)?;
         Some(SortKey {
             expr,
             descending: key.1,
@@ -1883,7 +2052,15 @@ impl Cx<'_> {
             if let Some(name) = arg.name {
                 let option = self.text(name.name);
                 if &*option != "nulls" {
-                    let message = format!("`sort` has no argument `{option}`; it takes `nulls`");
+                    let instead = match &*option {
+                        "by" => "its keys come without a name, as in `sort(region, qty)`",
+                        "ascending" | "asc" | "descending" | "desc" | "reverse" | "order" => {
+                            "`desc(...)` around a key puts the largest first, as in \
+                             `sort(desc(qty))`"
+                        }
+                        _ => "it takes `nulls`",
+                    };
+                    let message = format!("`sort` has no argument `{option}`; {instead}");
                     return self.error(name.span, message);
                 }
                 nulls_first = match self.ast.expr(arg.value) {
@@ -1988,6 +2165,12 @@ impl Cx<'_> {
                 None => self
                     .column_name(call, &schema, arg.value)
                     .map(|f| pass_through(&f)),
+                Some(_)
+                    if let ast::Expr::Str(text) = self.ast.expr(arg.value)
+                        && schema.field(text).is_some() =>
+                {
+                    return self.error(self.ast.span(arg.value), in_quotes(text));
+                }
                 Some(name) => {
                     let expr = self.column_expr(&schema, arg.value, &mut params);
                     expr.map(|expr| (self.text(name.name), expr))
@@ -2079,6 +2262,31 @@ impl Cx<'_> {
                 failed = true;
                 continue;
             };
+            // An option of another library, which would be a column that is the same all over.
+            let option = matches!(
+                &*text,
+                "by" | "group"
+                    | "group_by"
+                    | "order"
+                    | "order_by"
+                    | "sort"
+                    | "totals"
+                    | "margins"
+                    | "dropna"
+                    | "as_index"
+                    | "having"
+                    | "filter"
+                    | "where"
+            );
+            if option && expr.find_column_use().is_none() {
+                let message = format!(
+                    "`agg` has no argument `{text}`; each one is a column of the result, and \
+                     this one would be the same in every row"
+                );
+                self.error(name.span, message);
+                failed = true;
+                continue;
+            }
             // The names that the aggregates in an expression get are not those of columns, so
             // a column is one that the program names, and has to be a group column.
             let grouped = |column: &str| keys.iter().any(|key| &*key.name == column);
@@ -2228,6 +2436,9 @@ impl Cx<'_> {
                 args.push(arg);
                 continue;
             }
+            if !self.check_aggregated(&arg, &schema, name) {
+                return Expr::error(call.span);
+            }
             let Some(ty) = self.col_type(&arg.ty, arg.span) else {
                 return Expr::error(call.span);
             };
@@ -2273,8 +2484,7 @@ impl Cx<'_> {
         let (name, span) = (call.name, call.span);
         let scope = self.columns.last().filter(|scope| scope.mode != Mode::Row);
         let Some(schema) = scope.map(|scope| scope.schema.clone()) else {
-            let message = format!("`{name}` can only be used inside `agg` or `window`");
-            return self.error(span, message);
+            return self.no_rows_to_work_on(call);
         };
         if !self.all_positional(call, call.args) {
             return Expr::error(span);
@@ -2291,8 +2501,8 @@ impl Cx<'_> {
         let mut args = Vec::with_capacity(wanted);
         for arg in call.args {
             match self.checked_in(&schema, Mode::Row, arg.value) {
-                Some(arg) => args.push(arg),
-                None => return Expr::error(span),
+                Some(arg) if self.check_aggregated(&arg, &schema, name) => args.push(arg),
+                _ => return Expr::error(span),
             }
         }
         let mut args = args.into_iter();
@@ -2434,8 +2644,8 @@ impl Cx<'_> {
         };
         let arg = match value {
             Some(value) => match self.checked_in(&schema, Mode::Row, value.value) {
-                Some(arg) => Some(arg),
-                None => return Expr::error(call.span),
+                Some(arg) if self.check_aggregated(&arg, &schema, name) => Some(arg),
+                _ => return Expr::error(call.span),
             },
             None => None,
         };
@@ -2468,14 +2678,13 @@ impl Cx<'_> {
             // The first rows of a partition have no earlier row to compare with.
             (Diff, Some(arg)) if numeric => Ok(ColType::nullable(arg.dtype)),
             // The time from one moment to the next, as subtracting them gives.
-            (Diff, Some(ColType { dtype, .. }))
-                if matches!(
-                    dtype,
-                    DataType::Date | DataType::DateTime | DataType::Duration
-                ) =>
-            {
-                Ok(ColType::nullable(DataType::Duration))
-            }
+            (
+                Diff,
+                Some(ColType {
+                    dtype: DataType::Date | DataType::DateTime | DataType::Duration,
+                    ..
+                }),
+            ) => Ok(ColType::nullable(DataType::Duration)),
             (PctChange, Some(_)) if numeric => Ok(ColType::nullable(DataType::Float)),
             (CumSum | MovingAvg | MovingSum | CumMean | Diff | PctChange, Some(arg)) => {
                 Err(format!("`{name}` needs numbers, found {arg}"))
@@ -2516,7 +2725,7 @@ impl Cx<'_> {
             match &*self.text(name.name) {
                 "by" => {
                     for value in self.one_or_many(arg.value) {
-                        match self.column_expr(&schema, value, &mut params) {
+                        match self.key_expr(&schema, value, &mut params) {
                             Some(expr) => partition.push(expr),
                             None => return Expr::error(call.span),
                         }
@@ -2550,6 +2759,21 @@ impl Cx<'_> {
             let Some(expr) = self.checked_in(&schema, Mode::Window, arg.value) else {
                 return Expr::error(call.span);
             };
+            if !calls_window(&expr) {
+                let message = match &*text {
+                    "partition_by" | "partition" | "over" | "group_by" | "group" | "per" => {
+                        format!("`window` has no argument `{text}`; `by` splits the rows up")
+                    }
+                    "order_by" | "orderby" | "sort_by" | "sort" => {
+                        format!("`window` has no argument `{text}`; `order` puts them in order")
+                    }
+                    _ => format!(
+                        "`{text}` has no window function, such as `row_number()` or \
+                         `cumsum(x)`; compute it with `derive`"
+                    ),
+                };
+                return self.error(name.span, message);
+            }
             let mut extract = Extract {
                 taken: &taken,
                 direct: matches!(expr.kind, ExprKind::Window(..)).then(|| text.clone()),
@@ -2878,12 +3102,18 @@ impl Cx<'_> {
     /// false: a null equals nothing.
     pub(crate) fn equals(&mut self, span: Span, subject: Expr, value: Expr) -> Option<Expr> {
         let equal = self.binary(span, BinaryOp::Eq, subject, value);
-        match &equal.ty {
-            Type::Bool => Some(equal),
+        self.null_is_false(equal)
+    }
+
+    /// A condition that is false where `test` is null. `None` if `test` is an error.
+    fn null_is_false(&mut self, test: Expr) -> Option<Expr> {
+        let span = test.span;
+        match &test.ty {
+            Type::Bool => Some(test),
             Type::Error => None,
             _ => {
                 let no = Expr::new(ExprKind::Bool(false), Type::Bool, span);
-                let kind = ExprKind::Binary(BinaryOp::Coalesce, Box::new(equal), Box::new(no));
+                let kind = ExprKind::Binary(BinaryOp::Coalesce, Box::new(test), Box::new(no));
                 Some(Expr::new(kind, Type::Bool, span))
             }
         }
@@ -2954,6 +3184,16 @@ impl Cx<'_> {
         if args.iter().any(|arg| arg.ty.is_error()) {
             return Expr::error(call.span);
         }
+        // `is_null("price")`: of literals alone nothing is computed that one would not write.
+        let literal = |arg: &Expr| matches!(arg.kind, ExprKind::Str(_) | ExprKind::Int(_));
+        if let Some(scope) = self.columns.last()
+            && let Some(first) = args.first()
+            && args.iter().all(literal)
+            && let ExprKind::Str(text) = &first.kind
+            && scope.schema.field(text).is_some()
+        {
+            return self.error(first.span, in_quotes(text));
+        }
         match func {
             ScalarFn::Greatest | ScalarFn::Least => {
                 return self.extreme(func, func.name(), call.span, args);
@@ -2980,6 +3220,7 @@ impl Cx<'_> {
             _ => {}
         }
         let wants: &[Want] = match func {
+            ScalarFn::Listed => unreachable!("a program cannot call it"),
             ScalarFn::ToDate
             | ScalarFn::ToDateTime
             | ScalarFn::TryToDate
@@ -3212,7 +3453,8 @@ impl Cx<'_> {
                         return self.error(arg.span, message);
                     }
                 };
-                let message = format!("`{name}` expects {expected}, found {}", arg.ty);
+                let hint = self.quoted_hint(arg);
+                let message = format!("`{name}` expects {expected}, found {}{hint}", arg.ty);
                 return self.error(arg.span, message);
             }
             let converted = match (want, ty.dtype) {
@@ -3312,7 +3554,8 @@ impl Cx<'_> {
             }
         }
         let dtype = match func {
-            ScalarFn::IsNull
+            ScalarFn::Listed
+            | ScalarFn::IsNull
             | ScalarFn::Contains
             | ScalarFn::StartsWith
             | ScalarFn::EndsWith
@@ -3543,6 +3786,22 @@ impl Cx<'_> {
             call.span,
         )
     }
+}
+
+/// What becomes of the rows whose value `pivot` has no column for.
+enum Others {
+    /// The program stops and names the value.
+    Refused,
+    Dropped,
+    /// They have a column of this name.
+    Column(Arc<str>),
+}
+
+/// Whether an expression has a window function in it.
+fn calls_window(expr: &Expr) -> bool {
+    let mut found = matches!(expr.kind, ExprKind::Window(..));
+    expr.for_each_child(&mut |child| found |= calls_window(child));
+    found
 }
 
 fn is_number(ty: ColType) -> bool {

@@ -7,7 +7,7 @@
 use std::fmt::Write;
 use std::path::Path;
 
-use biggo_eval::{Failure, Session};
+use biggo_eval::{Failure, Outcome, Session};
 
 /// Random numbers that are the same on every run (SplitMix64).
 struct Random(u64);
@@ -333,7 +333,7 @@ fn rows(folder: &Path, table: &str) -> Result<String, String> {
     let program = format!("{TABLES}let file = read_csv<A>(\"a.csv\")\nto_rows({table})");
     let mut session = Session::new(Vec::new());
     session.vm().set_base_dir(folder);
-    match session.run("pipeline.bgo", &program, false) {
+    match session.run("pipeline.bgo", &program, Outcome::Returned) {
         Ok(value) => Ok(value.repr().to_string()),
         Err(Failure::Runtime(error)) => Err(error.message.clone()),
         Err(failure) => panic!("{program}\n{}", failure.render()),

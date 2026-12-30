@@ -1,0 +1,9 @@
+(type Sale {date: date, region: string, product: string, qty: int, price: float?})
+(let sales (call read_csv <Sale> "data/sales.csv"))
+(let regions (list "north" "south"))
+(call print
+  (|> sales
+    (call where (!= region "east"))
+    (call pivot region regions (call sum qty))))
+(call print
+  (|> sales (call group product) (call pivot region regions (call sum qty))))

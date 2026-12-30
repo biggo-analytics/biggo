@@ -1,0 +1,10 @@
++-------+-------+
+| north | south |
++-------+-------+
+| 21    | 17    |
++-------+-------+
+error: `pivot` has no column for the value "east" of `region`; add to its list what is missing, or give all other rows one column with `others = "other"`, or leave them out with `others = null`
+ --> run/pivot_unlisted.bgo:9:1
+  |
+9 | print(sales |> group(product) |> pivot(region, regions, sum(qty)))
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

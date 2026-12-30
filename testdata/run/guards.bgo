@@ -1,0 +1,32 @@
+// What reads no column is computed once, before the query, but only where the program asks for
+// it: `to_date("")` and `10 % 0` would stop the program.
+type Sale = { date: date, region: string, product: string, qty: int, price: float? }
+let sales = read_csv<Sale>("data/sales.csv")
+
+let since = ""
+let until = "2026-01-31"
+let parts = 0
+let regions: list<string> = []
+let nothing: string? = null
+
+fn rows(t: table<Sale>) -> int { t |> count() }
+
+print("all", sales |> count())
+print("or", rows(sales |> where(since == "" or date >= to_date(since))))
+print("or", rows(sales |> where(until == "" or date <= to_date(until))))
+print("and", rows(sales |> where(since != "" and date >= to_date(since))))
+print("not", rows(sales |> where(not (since != "" and date < to_date(since)))))
+print("null", rows(sales |> where(is_null(nothing) or date == to_date(nothing ?? "none"))))
+print("in", rows(sales |> where(len(regions) == 0 or region in [regions[0], "north"])))
+print("inner", rows(sales |> where(qty > 2 and (since == "" or date >= to_date(since)))))
+print("if", rows(sales |> where(if parts != 0 { qty > 10 % parts } else { true })))
+print("else", rows(sales |> where(if parts == 0 { qty > 2 } else if 10 % parts == 1 { true } else { false })))
+
+// The same goes for the body of a function that is used on columns, and for a condition that
+// calls one.
+fn given(text: string) -> bool { text != "" }
+fn from(day: date, start: string) -> bool { not given(start) or day >= to_date(start) }
+print("function", rows(sales |> where(from(date, since))), rows(sales |> where(from(date, until))))
+
+let share = sales |> derive(part = if parts == 0 { 0 } else { qty % parts + 10 % parts }) |> select(part) |> distinct()
+print(share)

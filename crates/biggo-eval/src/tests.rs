@@ -1,4 +1,4 @@
-use crate::{Failure, Session};
+use crate::{Failure, Outcome, Session};
 
 struct Repl(Session<Vec<u8>>);
 
@@ -9,7 +9,7 @@ impl Repl {
 
     /// Runs `source`; returns the `repr` of its value, or the message of its first error.
     fn run(&mut self, source: &str) -> Result<String, String> {
-        match self.0.run("test.bgo", source, false) {
+        match self.0.run("test.bgo", source, Outcome::Returned) {
             Ok(value) => Ok(value.repr().to_string()),
             Err(Failure::Static(errors)) => Err(errors.diagnostics[0].message.clone()),
             Err(Failure::Runtime(error)) => Err(error.message.clone()),
@@ -93,8 +93,12 @@ fn strings_concatenate() {
 
 #[test]
 fn operators_reject_mismatched_types() {
-    assert_eq!(fails(r#"1 + "a""#), "cannot apply `+` to int and string");
-    assert_eq!(fails(r#"1 < "a""#), "cannot apply `<` to int and string");
+    assert_eq!(
+        fails(r#"1 + "a""#),
+        "cannot apply `+` to int and string; `to_int(s)` and `to_float(s)` make a number of a \
+         string, and `to_string(x)` a string of a number"
+    );
+    assert!(fails(r#"1 < "a""#).starts_with("cannot apply `<` to int and string; `to_int(s)`"));
     assert_eq!(fails("true < false"), "cannot apply `<` to bool and bool");
     assert_eq!(
         fails("[1] == [1]"),
@@ -175,8 +179,11 @@ fn right_operand_is_skipped_when_it_cannot_matter() {
 fn if_chooses_a_branch() {
     assert_eq!(eval(r#"if 1 < 2 { "yes" } else { "no" }"#), r#""yes""#);
     assert_eq!(eval("if false { 1 } else if false { 2 } else { 3 }"), "3");
-    assert_eq!(eval("if false { 1 }"), "()");
-    assert_eq!(eval("if true { 1 }"), "()");
+    assert_eq!(eval("if true { print(1) }"), "()");
+    assert_eq!(
+        fails("if true { 1 }"),
+        "this value is not used, as an `if` without `else` gives none"
+    );
     assert_eq!(fails("if 1 { 2 }"), "a condition must be a bool, found int");
     assert_eq!(
         fails("let c: bool? = null\nif c { 2 }"),
@@ -186,6 +193,89 @@ fn if_chooses_a_branch() {
         fails(r#"if true { 1 } else { "a" }"#),
         "the branches of an `if` must have one type, found int and string"
     );
+}
+
+#[test]
+fn a_value_that_nothing_uses_is_reported() {
+    let program = |source: &str| {
+        let mut session = Session::new(Vec::new());
+        match session.run("test.bgo", source, Outcome::Unused) {
+            Ok(_) => Vec::new(),
+            Err(Failure::Static(errors)) => {
+                let texts = errors.diagnostics.iter().map(|diagnostic| {
+                    let written = &source[diagnostic.span.range()];
+                    format!("{written}: {}", diagnostic.message)
+                });
+                texts.collect()
+            }
+            Err(Failure::Runtime(error)) => vec![format!("at run time: {}", error.message)],
+        }
+    };
+    // What a line does counts: a call of the program's own functions may do something.
+    for fine in [
+        "print(1)",
+        "fn f() -> int { 1 }\nf()",
+        "fn save(x: int) -> bool { x > 0 }\nlet ok = true\nok and save(1)",
+        "let x: int? = 1\nx ?? fail(\"no\")",
+        "each([1], fn(x) { x + 1 })",
+        "if 1 > 2 { print(1) } else { print(2) }",
+        "match 1 {\n  1 => print(1)\n  _ => print(2)\n}",
+        "assert_eq(1, 1)",
+    ] {
+        assert_eq!(program(fine), [""; 0], "{fine}");
+    }
+    let shown = "this value is not used; to show it, give it to `print`";
+    let block = "this value is not used; the value of a block is that of its last statement";
+    let table = "this table is not used; to show it, add `|> print()`";
+    for (source, said) in [
+        ("1 + 2", vec![format!("1 + 2: {shown}")]),
+        ("let x = 1\nx\nprint(x)", vec![format!("x: {shown}")]),
+        (
+            "let x = 1\nx == 2",
+            vec![
+                "x == 2: this comparison is not used; `==` compares, and `let name = value` \
+                 gives a name a value"
+                    .to_string(),
+            ],
+        ),
+        (
+            "let t = from_rows([{ a: 1 }])\nt |> where(a > 0)",
+            vec![format!("t |> where(a > 0): {table}")],
+        ),
+        (
+            "fn f(x: int) -> int {\n  x + 1\n  x * 2\n}",
+            vec![format!("x + 1: {block}")],
+        ),
+        (
+            "fn f() { print(1) }\nf",
+            vec!["f: this function is not called; a call has parentheses, as in `f()`".into()],
+        ),
+        (
+            "let a = 1\nif a > 1 { a } else { a + 1 }",
+            vec![format!("a: {shown}")],
+        ),
+        // Lines that were meant to be one expression are reported once.
+        (
+            "let a = 1\nlet b = a\n  + 2\n  - 3\n  - 4\nprint(b)",
+            vec![
+                "- 3: this value is not used, as a line that begins with `-` starts a new \
+                 statement; to go on from the line above, put the whole expression in \
+                 parentheses, or move the `-` to the end of the line above"
+                    .to_string(),
+            ],
+        ),
+        (
+            "fn net(gross: int, tax: int) -> int {\n  gross\n  - tax\n}",
+            vec![
+                "gross: this value is not used, as the next line begins with `-`, which starts a \
+                 new statement; put the whole expression in parentheses, or move the `-` to the \
+                 end of this line"
+                    .to_string(),
+            ],
+        ),
+    ] {
+        assert_eq!(program(source), said, "{source}");
+    }
 }
 
 #[test]
@@ -296,7 +386,7 @@ fn reports_bad_calls() {
     );
     assert_eq!(
         fails_with_f("f(1, c = 2)"),
-        "`f` has no parameter named `c`"
+        "`f` has no parameter named `c`; it takes a, b"
     );
     assert_eq!(
         fails_with_f("f(1, a = 2)"),
@@ -475,8 +565,8 @@ fn an_error_leaves_the_session_usable() {
     assert_eq!(repl.run("kept + 1"), ok("2"));
     // An entry that does not check defines nothing.
     assert_eq!(
-        repl.run("let fresh = 1\nlet bad = fresh + \"a\""),
-        Err("cannot apply `+` to int and string".to_string())
+        repl.run("let fresh = 1\nlet bad: string = fresh"),
+        Err("expected string, found int".to_string())
     );
     assert_eq!(repl.run("fresh"), Err("undefined name `fresh`".to_string()));
 }
@@ -485,7 +575,7 @@ fn an_error_leaves_the_session_usable() {
 fn errors_point_into_the_module_that_failed() {
     let mut repl = Repl::new();
     repl.run("fn bad(n: int) -> int {\n  n % 0\n}").unwrap();
-    let Err(failure) = repl.0.run("later.bgo", "bad(7)", false) else {
+    let Err(failure) = repl.0.run("later.bgo", "bad(7)", Outcome::Returned) else {
         panic!("expected a runtime error");
     };
     assert_eq!(
@@ -514,7 +604,7 @@ fn echo_prints_the_last_value() {
         "print(\"hi\")",
         "[1.5, 2.5]",
     ] {
-        repl.0.run("<repl>", entry, true).unwrap();
+        repl.0.run("<repl>", entry, Outcome::Shown).unwrap();
     }
     assert_eq!(repl.output(), "42\n\"hi\"\nhi\n[1.5, 2.5]\n");
 }
@@ -721,10 +811,11 @@ fn import_errors() {
     // The errors of an imported file are its own, and say where it was imported.
     provide(&mut repl, "lib/bad.bgo", "let x: int = \"text\"");
     provide(&mut repl, "via.bgo", "import \"lib/bad.bgo\"");
-    let Err(Failure::Static(errors)) =
-        repl.0
-            .run("main.bgo", "let z = 0\n\nimport \"via.bgo\"", false)
-    else {
+    let Err(Failure::Static(errors)) = repl.0.run(
+        "main.bgo",
+        "let z = 0\n\nimport \"via.bgo\"",
+        Outcome::Unused,
+    ) else {
         panic!("the import should fail");
     };
     assert_eq!(errors.name, "lib/bad.bgo");
@@ -1017,6 +1108,9 @@ fn scalar_functions_agree_with_the_engine() {
         "parse_number(\"abc\")",
         "parse_number(\"\")",
         "parse_number(s)",
+        "parse_number(\"1.234,50 €\", decimal = \",\")",
+        "parse_number(\"1,234.50\", decimal = \",\")",
+        "parse_number(\"฿12,34,567.5-\")",
         "between(5, 1, 10)",
         "between(1, 1, 10)",
         "between(11, 1, 10)",
@@ -1052,6 +1146,17 @@ fn scalar_functions_agree_with_the_engine() {
         "total_seconds(seconds(0.25))",
         "to_date(\"2026-03-04\")",
         "to_datetime(@2026-03-04)",
+        "to_datetime(\"2026-03-04T18:30:00Z\", \"Asia/Bangkok\")",
+        "to_date(\"2026-03-04T18:30:00Z\", \"Asia/Bangkok\")",
+        "try_to_datetime(\"2026-03-04T18:30:00Z\", \"Asia/Bangkok\")",
+        "try_to_datetime(\"2026-03-04T18:30:00Z\")",
+        "try_to_date(\"2026-03-04T18:30:00+07:00\", \"America/New_York\")",
+        "try_to_date(s, \"UTC\")",
+        "to_zone(@2026-07-01T12:00:00, \"America/New_York\")",
+        "to_utc(@2026-07-01T12:00:00, \"America/New_York\")",
+        "to_utc(@2026-03-08T02:30:00, \"America/New_York\")",
+        "try_to_decimal(\"0.1234560\")",
+        "try_to_decimal(\"0.1234567\")",
     ];
     for call in calls {
         let run = |own: bool| {

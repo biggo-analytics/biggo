@@ -68,6 +68,26 @@ impl Failure {
     }
 }
 
+/// What becomes of the value of the last statement of a source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nothing uses it, as in a program. A statement that only gives a value is then a
+    /// mistake, which the checker reports.
+    Unused,
+    /// The caller of `Session::run` does something with it.
+    Returned,
+    /// It is printed, as at a prompt.
+    Shown,
+}
+
+/// A checked source that has not run yet.
+struct Ready {
+    module: Rc<Module>,
+    program: Program,
+    /// The file it was imported from.
+    path: Option<PathBuf>,
+}
+
 /// A sequence of source texts that are checked and run one after another, each seeing the
 /// top-level definitions of those before it: the entries of a REPL, or a file and the files
 /// it imports. A session either only checks its sources or runs every one of them.
@@ -95,12 +115,20 @@ struct Source<'s> {
 }
 
 impl Source<'_> {
-    fn errors(&self, diagnostics: Vec<Diagnostic>) -> Failure {
-        Failure::Static(StaticErrors {
+    fn errors(&self, diagnostics: Vec<Diagnostic>) -> StaticErrors {
+        StaticErrors {
             name: self.name.to_string(),
             source: self.text.to_string(),
             diagnostics,
             import: self.import,
+        }
+    }
+
+    fn module(&self) -> Rc<Module> {
+        Rc::new(Module {
+            name: self.name.to_string(),
+            source: self.text.to_string(),
+            dir: self.dir.to_path_buf(),
         })
     }
 }
@@ -167,11 +195,7 @@ impl<W: Write> Session<W> {
             dir: &dir,
             import: None,
         };
-        match self.prepare(source, false) {
-            Ok(checked) => Ok(checked),
-            Err(Failure::Static(errors)) => Err(errors),
-            Err(Failure::Runtime(_)) => unreachable!("nothing runs while checking"),
-        }
+        self.prepare(source, Outcome::Unused, &mut Vec::new())
     }
 
     /// The type of `source`, written out, if it is one expression. Nothing runs, and nothing
@@ -206,16 +230,16 @@ impl<W: Write> Session<W> {
         let parsed = biggo_syntax::parse(source, &mut self.interner);
         for stmt in &parsed.ast.stmts {
             if let StmtKind::Import { path } = &stmt.kind {
-                self.import(from, path, stmt.span, false).ok();
+                self.import(from, path, stmt.span, &mut Vec::new()).ok();
             }
         }
         self.checker
             .names_at(&parsed.ast, &mut self.interner, offset)
     }
 
-    /// Checks and runs `source`, after the files it imports, and returns the value of its
-    /// last statement. With `echo`, that value is also printed the way a REPL shows a result.
-    pub fn run(&mut self, name: &str, source: &str, echo: bool) -> Result<Value, Failure> {
+    /// Checks `source` and the files it imports, then runs them, the imported files first.
+    /// Nothing runs unless all of them pass. Returns the value of the last statement.
+    pub fn run(&mut self, name: &str, source: &str, outcome: Outcome) -> Result<Value, Failure> {
         let dir = self.vm.base_dir().to_path_buf();
         let source = Source {
             name,
@@ -223,28 +247,80 @@ impl<W: Write> Session<W> {
             dir: &dir,
             import: None,
         };
-        let checked = self.prepare(source, true)?;
-        self.execute(source, checked.program, echo)
+        let mut ready = Vec::new();
+        let checked = self.prepare(source, outcome, &mut ready);
+        let mut program = checked.map_err(Failure::Static)?.program;
+        if outcome == Outcome::Shown {
+            show_value(&mut program);
+        }
+        ready.push(Ready {
+            module: source.module(),
+            program,
+            path: None,
+        });
+        // The definitions of every source are known to the checker by now, so the machine has
+        // to have them too, even if one of the sources fails before the others have run.
+        let mains: Vec<_> = ready
+            .iter()
+            .map(|ready| self.vm.load(&ready.program, &ready.module))
+            .collect();
+        let mut value = Value::Unit;
+        for (index, main) in mains.into_iter().enumerate() {
+            match self.vm.execute(main) {
+                Ok(result) => value = result,
+                Err(error) => {
+                    // The files that did not run to their end are not here to be used.
+                    for ready in &ready[index..] {
+                        ready.path.as_ref().map(|path| self.imported.remove(path));
+                    }
+                    return Err(Failure::Runtime(error));
+                }
+            }
+        }
+        Ok(value)
     }
 
-    /// Parses `source`, loads the files it imports, and checks it. With `run`, the imported
-    /// files are run as well, as they must be before `source` itself runs.
-    fn prepare(&mut self, source: Source, run: bool) -> Result<Checked, Failure> {
+    /// Parses `source`, loads the files it imports, and checks it. The imported files that the
+    /// session did not have yet are added to `ready`, in the order they have to run. If
+    /// anything is wrong the session is left as it was.
+    fn prepare(
+        &mut self,
+        source: Source,
+        outcome: Outcome,
+        ready: &mut Vec<Ready>,
+    ) -> Result<Checked, StaticErrors> {
         let parsed = biggo_syntax::parse(source.text, &mut self.interner);
         if !parsed.diagnostics.is_empty() {
             return Err(source.errors(parsed.diagnostics));
         }
-        for stmt in &parsed.ast.stmts {
-            if let StmtKind::Import { path } = &stmt.kind {
-                self.import(source, path, stmt.span, run)?;
+        let (mark, imported) = (self.checker.mark(), self.imported.clone());
+        let mut imports = || {
+            for stmt in &parsed.ast.stmts {
+                if let StmtKind::Import { path } = &stmt.kind {
+                    self.import(source, path, stmt.span, ready)?;
+                }
             }
+            let used = outcome != Outcome::Unused;
+            let checked = self.checker.check(&parsed.ast, &mut self.interner, used);
+            checked.map_err(|diagnostics| source.errors(diagnostics))
+        };
+        let checked = imports();
+        if checked.is_err() {
+            self.checker.rewind(mark);
+            self.imported = imported;
         }
-        let checked = self.checker.check(&parsed.ast, &mut self.interner);
-        checked.map_err(|diagnostics| source.errors(diagnostics))
+        checked
     }
 
-    /// Loads the file that `from` imports as `target`, unless the session has it already.
-    fn import(&mut self, from: Source, target: &str, span: Span, run: bool) -> Result<(), Failure> {
+    /// Loads the file that `from` imports as `target`, unless the session has it already, and
+    /// adds it to `ready`, after the files that it imports itself.
+    fn import(
+        &mut self,
+        from: Source,
+        target: &str,
+        span: Span,
+        ready: &mut Vec<Ready>,
+    ) -> Result<(), StaticErrors> {
         let path = normalize(&from.dir.join(target));
         if self.imported.contains(&path) {
             return Ok(());
@@ -275,36 +351,26 @@ impl<W: Write> Session<W> {
             import: from.import.or(Some(span)),
         };
         self.importing.push(path.clone());
-        let loaded = self.prepare(source, run).and_then(|checked| match run {
-            true => self.execute(source, checked.program, false).map(drop),
-            false => Ok(()),
-        });
+        let checked = self.prepare(source, Outcome::Unused, ready);
         self.importing.pop();
-        loaded?;
+        ready.push(Ready {
+            module: source.module(),
+            program: checked?.program,
+            path: Some(path.clone()),
+        });
         self.imported.insert(path);
         Ok(())
     }
+}
 
-    fn execute(
-        &mut self,
-        source: Source,
-        mut program: Program,
-        echo: bool,
-    ) -> Result<Value, Failure> {
-        if echo
-            && program.result != Type::Unit
-            && let ExprKind::Block(_, value) = &mut program.main.body.kind
-            && let Some(result) = value.take()
-        {
-            let span = result.span;
-            let kind = ExprKind::Builtin(Builtin::Echo, vec![*result]);
-            *value = Some(Box::new(Expr::new(kind, Type::Unit, span)));
-        }
-        let module = Rc::new(Module {
-            name: source.name.to_string(),
-            source: source.text.to_string(),
-            dir: source.dir.to_path_buf(),
-        });
-        self.vm.run(&program, &module).map_err(Failure::Runtime)
+/// Makes a program print the value of its last statement, the way a prompt shows a result.
+fn show_value(program: &mut Program) {
+    if program.result != Type::Unit
+        && let ExprKind::Block(_, value) = &mut program.main.body.kind
+        && let Some(result) = value.take()
+    {
+        let span = result.span;
+        let kind = ExprKind::Builtin(Builtin::Echo, vec![*result]);
+        *value = Some(Box::new(Expr::new(kind, Type::Unit, span)));
     }
 }

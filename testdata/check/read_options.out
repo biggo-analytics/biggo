@@ -52,7 +52,7 @@ error: `header` is given twice
 13 | read_csv<Row>("a.csv", header = false, header = true)
    |                                        ^^^^^^
 
-error: `read_csv` has no argument `sheet`; it takes `delimiter`, `encoding`, `header`, `skip`, `nulls`, `zone` and `file_name`
+error: `read_csv` has no argument `sheet`; it takes delimiter, encoding, header, skip, nulls, zone, file_name
   --> check/read_options.bgo:14:24
    |
 14 | read_csv<Row>("a.csv", sheet = 2)
@@ -64,7 +64,7 @@ error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `he
 15 | read_csv<Row>("a.csv", "b.csv")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `read_json` has no argument `header`; it takes `zone` and `file_name`
+error: `read_json` has no argument `header`; it takes zone, file_name
   --> check/read_options.bgo:16:26
    |
 16 | read_json<Row>("a.json", header = false)
@@ -76,7 +76,7 @@ error: column `id` takes the file name, so it must be `string`, not `int`
 17 | read_json<Row>("a.json", file_name = "id")
    |                                      ^^^^
 
-error: `read_parquet` has no argument `skip`; it takes `zone` and `file_name`
+error: `read_parquet` has no argument `skip`; it takes zone, file_name
   --> check/read_options.bgo:18:32
    |
 18 | read_parquet<Row>("a.parquet", skip = 1)
@@ -88,7 +88,7 @@ error: `read_parquet` takes the file path, and can take `zone` and `file_name` b
 19 | read_parquet<Row>()
    | ^^^^^^^^^^^^^^^^^^^
 
-error: `read_sql` has no argument `file_name`; it takes `zone`
+error: `read_sql` has no argument `file_name`; it takes zone
   --> check/read_options.bgo:20:35
    |
 20 | read_sql<Row>("a.db", "select 1", file_name = "name")
@@ -100,7 +100,7 @@ error: column `file` takes the file name, so the row type needs a column that is
 21 | read_csv<{ file: string }>("a.csv", file_name = "file")
    |                                                 ^^^^^^
 
-error: `write_csv` has no argument `header`; it takes `delimiter` and `encoding`
+error: `write_csv` has no argument `header`; it takes delimiter, encoding
   --> check/read_options.bgo:22:45
    |
 22 | write_csv(from_rows([{ a: 1 }]), "out.csv", header = false)

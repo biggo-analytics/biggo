@@ -6,6 +6,7 @@ use crate::ast::{
     Pattern, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp,
 };
 use crate::diag::Diagnostic;
+use crate::foreign;
 use crate::intern::{Interner, Symbol};
 use crate::lexer::{Lexed, lex};
 use crate::quote::unescape;
@@ -220,22 +221,123 @@ impl<'a> Parser<'a> {
         match tok.kind {
             // The lexer has already reported this token.
             TokenKind::Error => ParseError,
-            // When the line or file ran out, point at where it stopped, not at whatever follows.
-            kind if kind == TokenKind::Eof || (tok.newline_before && self.pos > 0) => {
+            TokenKind::Eof => {
+                self.hit_eof = true;
+                // The end of the file is seldom the place to look at.
+                if let Some(open) = self.unclosed() {
+                    let message = format!("this `{}` is never closed", self.text(open));
+                    return self.error(open, message);
+                }
                 let end = self.prev_end();
-                let found = if kind == TokenKind::Eof {
-                    self.hit_eof = true;
-                    "file"
-                } else {
-                    "line"
-                };
-                let message = format!("expected {what}, found end of {found}");
+                let message = format!("expected {what}, found end of file");
+                self.error(Span::new(end, end), message)
+            }
+            // When the line ran out, point at where it stopped, not at whatever follows.
+            _ if tok.newline_before && self.pos > 0 => {
+                let end = self.prev_end();
+                let message = format!("expected {what}, found end of line");
                 self.error(Span::new(end, end), message)
             }
             _ => {
-                let message = format!("expected {what}, found `{}`", self.text(tok.span));
+                let mut message = format!("expected {what}, found `{}`", self.text(tok.span));
+                if let Some(advice) = self.advice(what) {
+                    message.push_str("; ");
+                    message.push_str(&advice);
+                }
                 self.error(tok.span, message)
             }
+        }
+    }
+
+    /// The bracket that is still open when the file ends.
+    fn unclosed(&self) -> Option<Span> {
+        use TokenKind::*;
+        let mut open = Vec::new();
+        for token in &self.tokens {
+            match token.kind {
+                LParen | LBracket | LBrace => open.push(token.span),
+                RParen | RBracket | RBrace => drop(open.pop()),
+                _ => {}
+            }
+        }
+        open.pop()
+    }
+
+    /// What to write in place of the current token, which stands where `what` is expected,
+    /// when another language has it there.
+    fn advice(&self, what: &str) -> Option<String> {
+        use TokenKind::*;
+        let tok = self.peek();
+        let before = self.tokens[self.pos.checked_sub(1)?];
+        let text = self.text(tok.span);
+        let after_value = matches!(
+            before.kind,
+            Ident | Int | Float | Str | Decimal | Date | True | False | Null | RParen | RBracket
+        );
+        let advice = match tok.kind {
+            // `map(xs, lambda x: x + 1)`
+            _ if before.kind == Ident && foreign::first(self.text(before.span)).is_some() => {
+                foreign::first(self.text(before.span))?
+            }
+            Ident | If | In | Not | And | Or if after_value => foreign::after_value(text)?,
+            // `rename("New name" = old)`
+            Eq if before.kind == Str => {
+                let name = self.text(before.span).trim_matches('"');
+                return Some(format!(
+                    "a name with a space in it is in backticks: `{name}`"
+                ));
+            }
+            Eq if after_value => "`==` compares, and `let x = 1` gives a name its value",
+            Bar if after_value => "`or` joins conditions, and `|>` goes on with a pipeline",
+            Question if after_value => "`if a { b } else { c }` chooses a value",
+            FatArrow | Arrow if after_value => "a function is written as in `fn(x) { x + 1 }`",
+            Colon if what.contains('{') => "a block is written in braces, as in `if a { b }`",
+            Colon if what.contains(')') && before.kind == Ident => {
+                let name = self.text(before.span);
+                return Some(format!(
+                    "an argument gets its name with `=`, as in `{name} = 1`"
+                ));
+            }
+            Gt if before.kind == Percent => "a pipeline is written with `|>`",
+            Str if before.kind == Ident && before.span.end == tok.span.start => {
+                "texts are put together with `+` or with `concat(a, b)`"
+            }
+            Eq if matches!(before.kind, Plus | Minus | Star | Slash) => {
+                "a variable does not change; `let x = x + 1` makes a new one of that name"
+            }
+            Star if before.kind == LParen => {
+                "`count()` counts rows, and a table has all of its columns without a `*`"
+            }
+            _ => return None,
+        };
+        Some(advice.to_string())
+    }
+
+    /// Whether the current token is a word of the language that can only have been meant as a
+    /// name, where a name can be.
+    fn at_keyword_as_name(&self) -> bool {
+        let tok = self.peek();
+        let keyword =
+            tok.kind != TokenKind::Ident && TokenKind::of_word(self.text(tok.span)) == tok.kind;
+        // At the start of a line, `let x` is a statement that something unfinished ran into.
+        let second = self.peek_second().kind;
+        let declares = tok.newline_before && matches!(second, TokenKind::Ident | TokenKind::Str);
+        keyword && !declares && !self.speculating
+    }
+
+    /// Reports a word of the language that stands where a name is wanted, and takes it for
+    /// the name, so that one slip has one message.
+    fn keyword_as_name(&mut self) -> Ident {
+        let tok = self.bump();
+        let word = self.text(tok.span);
+        let message = format!(
+            "`{word}` is a word of the language; a column, a field or a variable of that name is \
+             written in backticks: `{word}`"
+        );
+        self.error(tok.span, message);
+        Ident {
+            name: self.interner.intern(word),
+            span: tok.span,
         }
     }
 
@@ -248,6 +350,9 @@ impl<'a> Parser<'a> {
     }
 
     fn ident(&mut self, what: &str) -> PResult<Ident> {
+        if self.at_keyword_as_name() {
+            return Ok(self.keyword_as_name());
+        }
         let tok = self.expect(TokenKind::Ident, what)?;
         Ok(Ident {
             name: self.name(tok.span),
@@ -356,8 +461,8 @@ impl<'a> Parser<'a> {
     }
 
     fn stmt(&mut self) -> PResult<Stmt> {
-        let start = self.peek().span.start;
-        let kind = match self.peek().kind {
+        let first = self.peek();
+        let kind = match first.kind {
             TokenKind::Let => self.let_stmt()?,
             TokenKind::Type => self.type_stmt()?,
             // `fn (` starts a lambda, which is an expression.
@@ -371,12 +476,55 @@ impl<'a> Parser<'a> {
             }
             _ => StmtKind::Expr(self.expr()?),
         };
-        let span = Span::new(start, self.prev_end());
+        let span = Span::new(first.span.start, self.prev_end());
         let next = self.peek();
         if !next.newline_before && !matches!(next.kind, TokenKind::Eof | TokenKind::RBrace) {
+            if let StmtKind::Expr(expr) = kind
+                && let Some(error) = self.foreign_statement(first, expr)
+            {
+                return Err(error);
+            }
             return Err(self.expected("end of line"));
         }
-        Ok(Stmt { kind, span })
+        Ok(Stmt {
+            kind,
+            span,
+            first: first.kind,
+        })
+    }
+
+    /// Reports a statement that is not finished where the parser stopped, if it begins as one
+    /// of another language does. `first` is its first token, and `expr` what was read of it.
+    fn foreign_statement(&mut self, first: Token, expr: ExprId) -> Option<ParseError> {
+        use TokenKind::*;
+        let word = self.text(first.span);
+        let next = self.peek();
+        let only_a_name =
+            matches!(self.ast.expr(expr), Expr::Name(_)) && self.ast.span(expr) == first.span;
+        // `def f(x)`, and `while (x) {`, whose start looks like a call.
+        if (only_a_name || next.kind == LBrace)
+            && !matches!(next.kind, Error | Eq)
+            && let Some(advice) = foreign::first(word)
+        {
+            let message = format!("`{word}` does not begin a statement here; {advice}");
+            return Some(self.error(first.span, message));
+        }
+        let assigned = next.kind == Eq || (next.kind == Colon && self.peek_second().kind == Eq);
+        if !only_a_name || !assigned {
+            return None;
+        }
+        let begins_block = self.pos >= 2 && self.tokens[self.pos - 2].kind == LBrace;
+        let message = match begins_block {
+            true => format!(
+                "the fields of a record are written with a colon, as in `{{ {word}: 1 }}`, and a \
+                 variable gets its value as in `let {word} = 1`"
+            ),
+            false => format!(
+                "a variable gets its value as in `let {word} = 1`; it does not change, and \
+                 another `let` makes a new one of that name"
+            ),
+        };
+        Some(self.error(next.span, message))
     }
 
     fn let_stmt(&mut self) -> PResult<StmtKind> {
@@ -631,7 +779,8 @@ impl<'a> Parser<'a> {
     }
 
     fn arg(&mut self) -> PResult<Arg> {
-        let name = if self.at(TokenKind::Ident) && self.peek_second().kind == TokenKind::Eq {
+        let named = self.at(TokenKind::Ident) || self.at_keyword_as_name();
+        let name = if named && self.peek_second().kind == TokenKind::Eq {
             let name = self.ident("an argument name")?;
             self.bump();
             Some(name)
@@ -679,6 +828,13 @@ impl<'a> Parser<'a> {
             TokenKind::If => return self.if_expr(),
             TokenKind::Match => return self.match_expr(),
             TokenKind::Fn => return self.lambda(),
+            // A column may be called so.
+            TokenKind::Type | TokenKind::Import | TokenKind::Let | TokenKind::In
+                if self.at_keyword_as_name() =>
+            {
+                let name = self.keyword_as_name();
+                return Ok(self.ast.alloc(Expr::Name(name.name), name.span));
+            }
             _ => return Err(self.expected("an expression")),
         };
         self.bump();
@@ -731,7 +887,10 @@ impl<'a> Parser<'a> {
             use TokenKind::*;
             matches!(kind, Str | Int | Float | Decimal | Date | True | False)
         };
-        let expr = if first == TokenKind::Ident {
+        self.pos += 1;
+        let named = first == TokenKind::Ident || (!literal(first) && self.at_keyword_as_name());
+        self.pos -= 1;
+        let expr = if named {
             self.bump();
             self.depth += 1;
             let fields = self.comma_list(TokenKind::RBrace, "`}`", |parser| {
@@ -1043,10 +1202,15 @@ mod tests {
 
     #[test]
     fn reports_syntax_errors() {
-        assert_eq!(
-            errors("let x = (1 + 2"),
-            ["expected `)`, found end of file"]
+        assert_eq!(errors("let x = (1 + 2"), ["this `(` is never closed"]);
+        // What is reported is the bracket that has no other.
+        let parsed = parse(
+            "fn f() {\n  g({ a: 1 })\n\nlet y = [1]\n",
+            &mut Interner::new(),
         );
+        let expected = Diagnostic::new(Span::new(7, 8), "this `{` is never closed");
+        assert_eq!(parsed.diagnostics, [expected]);
+        assert!(parsed.incomplete);
         assert_eq!(errors("f(a b)"), ["expected `,` or `)`, found `b`"]);
         assert_eq!(errors("a b"), ["expected end of line, found `b`"]);
         assert_eq!(errors("let = 1"), ["expected a variable name, found `=`"]);

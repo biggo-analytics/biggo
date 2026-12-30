@@ -118,7 +118,7 @@ error: the arms of a `match` must have one type, found string and int
 25 | match 1 { 1 => "a", _ => 2 }
    |                          ^
 
-error: cannot apply `==` to int and string
+error: cannot apply `==` to int and string; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
   --> check/values.bgo:26:11
    |
 26 | match 1 { "a" => 1, _ => 2 }
@@ -244,7 +244,7 @@ error: expected list<{a: int}>, found list<{a: string}>
 49 | from_rows<{ a: int }>([{ a: "x" }])
    |                       ^^^^^^^^^^^^
 
-error: cannot apply `+` to decimal and string
+error: cannot apply `+` to decimal and string; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
   --> check/values.bgo:51:1
    |
 51 | 1.5d + "a"
@@ -310,13 +310,13 @@ error: `pivot` takes aggregates such as `sum(amount)`
 64 | sales |> pivot(region, ["north"], qty)
    |                                   ^^^
 
-error: the values of `pivot` must be written out as a list
+error: the values of `pivot` become columns, so they have to be known before the program runs: write them out as a list, here or in a `let` at the top of the file
   --> check/values.bgo:65:24
    |
 65 | sales |> pivot(region, "north", sum(qty))
    |                        ^^^^^^^
 
-error: cannot apply `==` to string and int
+error: cannot apply `==` to string and int; `to_int(s)` and `to_float(s)` make a number of a string, and `to_string(x)` a string of a number
   --> check/values.bgo:66:25
    |
 66 | sales |> pivot(region, [1], sum(qty))

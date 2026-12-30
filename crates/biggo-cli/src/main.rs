@@ -8,7 +8,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use biggo_eval::{Failure, Session, StaticErrors};
+use biggo_eval::{Failure, Outcome, Session, StaticErrors};
 use biggo_exec::{Target, write_file};
 use biggo_syntax::{Interner, SourceFile, shown_path};
 
@@ -292,7 +292,7 @@ fn run_source(
     for (path, source) in bundled {
         session.provide(&base_dir.join(path), source.to_string());
     }
-    let result = session.run(name, source, false);
+    let result = session.run(name, source, Outcome::Unused);
     let flushed = session.vm().output().flush();
     match result {
         Ok(_) if flushed.is_ok() => 0,

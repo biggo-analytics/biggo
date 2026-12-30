@@ -16,7 +16,7 @@ use arrow::datatypes::{
 };
 use arrow::error::ArrowError;
 use biggo_plan::read::Unread;
-use biggo_plan::{BinaryOp, DataType, Expr, ExprKind, ScalarFn, Zone, scalar};
+use biggo_plan::{BinaryOp, DataType, Expr, ExprKind, Quoted, ScalarFn, Zone, scalar};
 
 use crate::convert::{arrow_type, decimals, scalar_array};
 use crate::{Error, Result, fields};
@@ -529,6 +529,46 @@ pub fn to_strings(array: &ArrayRef) -> Result<ArrayRef> {
     Ok(Arc::new(strings))
 }
 
+/// Stops the program if `pivot` has no column for some of the `values` of `column`, and names
+/// the first few of them.
+fn check_listed(listed: &BooleanArray, values: &ArrayRef, column: &str) -> Result<()> {
+    /// How many values the message names at most.
+    const NAMED: usize = 5;
+    if listed.true_count() == listed.len() {
+        return Ok(());
+    }
+    let texts = to_strings(values)?;
+    let texts = texts.as_string::<i32>();
+    let mut missing: Vec<String> = Vec::new();
+    for row in (0..listed.len()).filter(|&row| !listed.value(row)) {
+        let text = match (texts.is_valid(row), values.data_type()) {
+            (false, _) => "null".to_string(),
+            (true, ArrowType::Utf8) => Quoted(texts.value(row)).to_string(),
+            (true, _) => texts.value(row).to_string(),
+        };
+        if missing.contains(&text) {
+            continue;
+        }
+        if missing.len() == NAMED {
+            missing.push("others".into());
+            break;
+        }
+        missing.push(text);
+    }
+    let last = missing.pop().unwrap_or_default();
+    let found = match missing.is_empty() {
+        true => format!("no column for the value {last}"),
+        false => format!(
+            "no columns for the values {} and {last}",
+            missing.join(", ")
+        ),
+    };
+    Err(Error(format!(
+        "`pivot` has {found} of `{column}`; add to its list what is missing, or give all other \
+         rows one column with `others = \"other\"`, or leave them out with `others = null`"
+    )))
+}
+
 fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Result<Col> {
     let first = args.remove(0);
     let part = |part| {
@@ -537,6 +577,16 @@ fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Res
             .map(|array| cast(&temporal::date_part(array, part)?, &ArrowType::Int64))
     };
     match func {
+        ScalarFn::Listed => {
+            let listed = first.into_array(rows)?;
+            let values = args.remove(0).into_array(rows)?;
+            let column = match args.first() {
+                Some(Col::Scalar(name)) => name.as_string::<i32>().value(0),
+                _ => "",
+            };
+            check_listed(listed.as_boolean(), &values, column)?;
+            Ok(Col::Array(listed))
+        }
         ScalarFn::IsNull => first.map(|array| Ok(Arc::new(boolean::is_null(array)?))),
         ScalarFn::Abs => first.map(|array| match array.data_type() {
             ArrowType::Int64 => {

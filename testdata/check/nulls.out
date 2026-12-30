@@ -1,0 +1,23 @@
+error: comparing with `null` always gives null; use `is_null(...)` to test for null
+ --> check/nulls.bgo:2:7
+  |
+2 | print(null > 1)
+  |       ^^^^^^^^
+
+error: comparing with `null` always gives null; use `is_null(...)` to test for null
+ --> check/nulls.bgo:3:7
+  |
+3 | print(null == null)
+  |       ^^^^^^^^^^^^
+
+error: the elements of a list must have one type, found date and string
+ --> check/nulls.bgo:5:21
+  |
+5 | print([@2026-10-08, "วันนี้"])
+  |                     ^^^^^^^^
+
+error: this condition can be null; say what null means, with the condition in parentheses, for example `(a > b) ?? false`
+ --> check/nulls.bgo:7:10
+  |
+7 | print(if left > 1 { "many" } else { "one" })
+  |          ^^^^^^^^

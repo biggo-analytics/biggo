@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use biggo_eval::Session;
+use biggo_eval::{Outcome, Session};
 use biggo_syntax::shown_path;
 
 fn testdata() -> PathBuf {
@@ -30,7 +30,7 @@ fn run(path: &Path, source: &str, explain: bool) -> String {
     // Paths in a program are relative to the program's own directory.
     session.vm().set_base_dir(path.parent().unwrap());
     session.vm().set_explain(explain);
-    let result = session.run(&name, source, false);
+    let result = session.run(&name, source, Outcome::Unused);
     let mut output = String::from_utf8(std::mem::take(session.vm().output())).unwrap();
     if let Err(failure) = result {
         output.push_str(&failure.render());

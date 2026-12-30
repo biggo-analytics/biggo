@@ -210,6 +210,31 @@ pub enum Builtin {
     List(ListOp),
 }
 
+impl Builtin {
+    /// Whether a program calls the function for what it does. The others only give a value.
+    pub fn acts(self) -> bool {
+        use Builtin::*;
+        matches!(
+            self,
+            Print
+                | PrintRows
+                | Echo
+                | Explain
+                | WriteCsv
+                | WriteParquet
+                | WriteJson
+                | WriteExcel
+                | WriteMarkdown
+                | WriteHtml
+                | WriteSqlite
+                | Each
+                | Fail
+                | Assert
+                | AssertEq
+        )
+    }
+}
+
 /// The functions of lists and maps that the virtual machine computes from their arguments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListOp {

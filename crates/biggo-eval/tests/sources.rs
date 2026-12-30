@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use biggo_eval::{Failure, Session};
+use biggo_eval::{Failure, Outcome, Session};
 
 /// Texts as files hold them. None is empty: that is a missing value in a CSV file, and an
 /// empty text elsewhere.
@@ -89,7 +89,7 @@ const FILES: [(&str, &str, &str); 5] = [
 ];
 
 fn run(session: &mut Session<Vec<u8>>, program: &str) -> Result<String, String> {
-    match session.run("sources.bgo", program, false) {
+    match session.run("sources.bgo", program, Outcome::Returned) {
         Ok(value) => Ok(value.repr().to_string()),
         Err(Failure::Runtime(error)) => Err(error.message.clone()),
         Err(failure) => panic!("{program}\n{}", failure.render()),

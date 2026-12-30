@@ -1,0 +1,16 @@
+all 10
+or 10
+or 4
+and 0
+not 10
+null 10
+in 10
+inner 6
+if 10
+else 6
+function 10 6
++------+
+| part |
++------+
+| 0    |
++------+

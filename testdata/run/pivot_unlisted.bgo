@@ -1,0 +1,9 @@
+// The rows of a region that has no column would be missing from every total, so the program
+// stops and names it.
+type Sale = { date: date, region: string, product: string, qty: int, price: float? }
+let sales = read_csv<Sale>("data/sales.csv")
+
+let regions = ["north", "south"]
+// Rows that another step leaves out are not asked about.
+print(sales |> where(region != "east") |> pivot(region, regions, sum(qty)))
+print(sales |> group(product) |> pivot(region, regions, sum(qty)))

@@ -419,10 +419,25 @@ impl TableOp {
                     limit: None,
                 })
             }
-            TableOp::Filter { predicate } => Plan::Filter {
-                input: input(),
-                predicate: bind(predicate),
-            },
+            TableOp::Filter { predicate } => {
+                let predicate = bind(predicate);
+                let source = input();
+                match &*source {
+                    // The rows of the groups, of which none is left empty: `pivot` asks for
+                    // it, and stops at a row that it has no column for.
+                    Plan::Group { input, keys } => Plan::Group {
+                        input: Arc::new(Plan::Filter {
+                            input: input.clone(),
+                            predicate,
+                        }),
+                        keys: keys.clone(),
+                    },
+                    _ => Plan::Filter {
+                        input: source,
+                        predicate,
+                    },
+                }
+            }
             TableOp::Project { columns, schema } => Plan::Project {
                 input: input(),
                 columns: bind_named(columns),
