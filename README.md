@@ -37,7 +37,7 @@ read_csv<Sale>("docs/data/sales.csv")
 - **Errors are caught before the program runs.** The whole language is statically typed: a
   misspelled column name, a mismatched type, or a null you forgot to handle is a compile error
   with a location and a hint, before a single row of data is read.
-- **Fast.** A query over a 5-million-row CSV file takes about 0.2 seconds on an 8-core laptop,
+- **Fast.** A query over a 5-million-row CSV file takes about 0.15 seconds on an 8-core laptop,
   in the same range as DuckDB and Polars ([Performance](#performance) shows where it is ahead
   and where it is behind). It computes column by column on Apache Arrow, has an optimizer, and
   runs every stage in parallel.
@@ -212,13 +212,13 @@ ok
 | --- | --- |
 | `biggo run file.bgo` | Runs a program; `biggo run -e '...'` runs one given on the command line |
 | `biggo repl` | Interactive mode, with line editing, history, `:type` and `:help` |
-| `biggo check file.bgo` | Reports syntax and type errors without running the program |
+| `biggo check files` | Reports syntax and type errors without running the programs |
 | `biggo explain file.bgo` | Shows each query's plan before and after optimization, in place of its result |
 | `biggo test [path]` | Runs the tests in `*_test.bgo` files |
 | `biggo fmt [--check] files` | Formats code |
 | `biggo build file.bgo -o app` | Builds a standalone executable |
 | `biggo infer data.csv` | Prints the row type of a data file, so that it need not be typed |
-| `biggo help substring` | What a built-in function does; `biggo help --list` names them all |
+| `biggo help substring` | What a function, a keyword or an operator does; `biggo help --list` names them all |
 | `biggo lsp` | Language server for editors (errors as you type, hover, completion, formatting) |
 
 The VS Code extension is in [`editors/vscode`](editors/vscode).
@@ -230,16 +230,20 @@ start-up; the others' do not.
 
 | Query | biggo | DuckDB 1.5.6 | Polars 2.0.0 |
 | --- | --- | --- | --- |
-| Filter + group (CSV) | 0.21 | 0.27 | 0.15 |
-| Group into 1 million groups (CSV) | 0.38 | 0.29 | 0.14 |
-| Join + group (CSV) | 0.24 | 0.27 | 0.13 |
-| Top 5 by a computed value (CSV) | 0.24 | 0.27 | 0.14 |
+| Filter + group (CSV) | 0.14 | 0.26 | 0.14 |
+| Group into 1 million groups (CSV) | 0.25 | 0.29 | 0.13 |
+| Join + group (CSV) | 0.14 | 0.26 | 0.12 |
+| Top 5 by a computed value (CSV) | 0.13 | 0.26 | 0.13 |
 | Filter + group (Parquet) | 0.06 | 0.02 | 0.02 |
-| Pivot (CSV) | 0.24 | 0.27 | 0.15 |
-| Window over 1 million partitions (CSV) | 0.47 | 0.47 | 0.45 |
-| Filter + group (JSON Lines) | 0.43 | 0.19 | 0.56 |
-| Count distinct (CSV) | 0.22 | 0.30 | 0.19 |
-| Decimal sum (CSV) | 0.18 | 0.25 | 0.14 |
+| Pivot (CSV) | 0.19 | 0.26 | 0.12 |
+| Window over 1 million partitions (CSV) | 0.38 | 0.44 | 0.46 |
+| Filter + group (JSON Lines) | 0.35 | 0.18 | 0.54 |
+| Count distinct (CSV) | 0.15 | 0.28 | 0.18 |
+| Decimal sum (CSV) | 0.12 | 0.24 | 0.13 |
+
+These are the times of the code in this repository on 30 December 2026, which is faster than the release
+0.2.0. In the 22 queries of TPC-H, which join up to eight tables, biggo gives the same answers as DuckDB
+and takes about twice as long.
 
 The method, the detailed results, scaling with thread count, the speed of the VM, and the slow
 spots are in [Performance](docs/09-performance.md).
@@ -259,6 +263,7 @@ spots are in [Performance](docs/09-performance.md).
 | [Performance](docs/09-performance.md) | Benchmarks, method, limitations |
 | [Grammar](docs/10-grammar.md) | The formal grammar |
 | [Roadmap](ROADMAP.md) | What comes next |
+| [Changes](CHANGELOG.md) | What is new, and what programs written for an older version may need |
 
 Every example program in the documentation is run by `cargo test`, and the output shown is
 compared with the real output.
@@ -276,6 +281,7 @@ crates/
   biggo-lsp/      language server
   biggo-cli/      the biggo command
 ROADMAP.md        what comes next
+CHANGELOG.md      what is new in each version
 docs/             documentation and sample data
 editors/vscode/   VS Code extension
 bench/            benchmarks, and scripts that compare with DuckDB / Polars / CPython
@@ -294,8 +300,8 @@ python3 bench/run.py           # benchmarks (build with --release and generate t
 
 ## Known limitations
 
-- The data of a query that sorts a whole table, uses `window`, is the right side of a `join`, or
-  groups into many groups has to fit in RAM (nothing spills to disk yet).
+- The data of a query that sorts a whole table, uses `window`, joins two large tables, or groups
+  into many groups has to fit in RAM (nothing spills to disk yet).
 - A `where` in biggo is not made part of the SQL that a database runs: filter a large table in
   the query. Of the database servers, PostgreSQL, MySQL and MariaDB can be read and written.
 - There are no `for` or `while` loops (use `map`, `filter`, `fold`, `each`, or recursion), and a
@@ -317,7 +323,7 @@ every function and feature that is planned, with its priority.
 | 0.2 | The standard library | `in`, math, safe conversion, date functions, quantiles and other aggregates, more window functions, `count_by`, sampling, list functions, number formatting; CI and prebuilt binaries |
 | 0.3 | Data in and out | `biggo infer`, Excel, files without a header, many files with `*`, PostgreSQL and MySQL, Markdown and HTML output |
 | 0.4 | A language with more reuse | User-defined functions on columns, functions that accept more than one table shape, generics, `import ... as` |
-| 0.5 | A faster engine, and data larger than memory | Parquet row-group skipping, grouping into many groups, parallel `join`, spilling to disk |
+| 0.5 | A faster engine, and data larger than memory | Queries that run as pipelines, a parallel `join`, a memory limit, spilling to disk |
 | 1.0 | Stable | A frozen language, fuzzing, checking results against DuckDB |
 
 Found a bug, or want to propose a feature? Open an issue at

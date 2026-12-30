@@ -7,7 +7,10 @@ fn tier(score: int) -> string {
   }
 }
 
-let people = map(range(300000), fn(id) { { id: id, name: "user" + to_string(id), score: id * 7 % 100 } })
+let people = map(
+  range(300000),
+  fn(id) { { id: id, name: "user" + to_string(id), score: id * 7 % 100 } },
+)
 let empty: map<string, int> = {}
 let tiers = fold(people, empty, fn(seen, person) {
   let name = tier(person.score)
