@@ -138,13 +138,36 @@ impl Pipeline<'_> {
         let small = self.random.below(5);
         let (int, other) = (self.of(Type::Int), self.of(Type::Int));
         let text = self.of(Type::Str);
-        match (self.random.below(6), int, other, text) {
+        match (self.random.below(7), int, other, text) {
+            (6, Some(int), _, Some(text)) => format!(
+                "recode({}, {{ \"p\": 1, \"12\": 2 }}, {})",
+                text.name, int.name
+            ),
             (0, Some(int), _, _) => format!("(12 % {})", int.name),
             (1, Some(int), Some(other), _) => format!("({} + {})", int.name, other.name),
             (2, _, _, Some(text)) => format!("to_int({})", text.name),
             (3, _, _, Some(text)) => format!("length({})", text.name),
             (_, Some(int), _, _) => int.name,
             _ => small.to_string(),
+        }
+    }
+
+    /// A string computed from the columns, which may be null and may stop the program.
+    fn text(&mut self) -> String {
+        let (int, text) = (self.of(Type::Int), self.of(Type::Str));
+        match (self.random.below(4), int, text) {
+            (0, Some(int), _) => format!("cut({}, [0, 2, 7])", int.name),
+            // An edge that depends on the data may come before the one below it.
+            (1, Some(int), _) => format!(
+                "cut({}, [{}, scalar(b |> agg(m = max(m))) ?? 0])",
+                int.name,
+                self.random.below(7)
+            ),
+            (2, _, Some(text)) => format!("json_get({}, \"a\") ?? \"none\"", text.name),
+            (_, _, Some(text)) => {
+                format!("recode({}, {{ \"p\": \"q\", \"q\": \"p\" }})", text.name)
+            }
+            _ => "\"p\"".to_string(),
         }
     }
 
@@ -210,7 +233,8 @@ impl Pipeline<'_> {
             let name = self.new_name();
             let int = self.of(Type::Int);
             let source = self.any();
-            let (call, ty, nullable) = match (self.random.below(7), int) {
+            let (call, ty, nullable) = match (self.random.below(8), int) {
+                (7, _) => (format!("mode({})", source.name), source.ty, true),
                 (0, Some(int)) => (format!("sum({})", int.name), Type::Int, int.nullable),
                 (1, Some(int)) => (format!("max({})", int.name), Type::Int, true),
                 (2, _) => (format!("first({})", source.name), source.ty, true),
@@ -230,9 +254,10 @@ impl Pipeline<'_> {
             0..=4 => format!("where({})", self.condition(2)),
             5 | 6 => {
                 let name = self.new_name();
-                let made = match self.random.chance(50) {
-                    true => (format!("{name} = {}", self.int()), Type::Int),
-                    false => (format!("{name} = {}", self.condition(1)), Type::Bool),
+                let made = match self.random.below(3) {
+                    0 => (format!("{name} = {}", self.int()), Type::Int),
+                    1 => (format!("{name} = {}", self.text()), Type::Str),
+                    _ => (format!("{name} = {}", self.condition(1)), Type::Bool),
                 };
                 self.columns.push(column(&name, made.1, true));
                 format!("derive({})", made.0)
@@ -281,8 +306,10 @@ impl Pipeline<'_> {
             13 => {
                 let (by, order) = (self.any(), self.order());
                 let name = self.new_name();
-                let call = match (self.random.below(3), self.of(Type::Int)) {
+                let call = match (self.random.below(5), self.of(Type::Int)) {
                     (0, Some(int)) => format!("sum({})", int.name),
+                    (2, Some(int)) => format!("moving_max({}, 2)", int.name),
+                    (3, _) => format!("moving_count({}, 3)", by.name),
                     (1, Some(int)) => format!("lag({})", int.name),
                     _ => "row_number()".to_string(),
                 };

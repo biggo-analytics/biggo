@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use biggo_plan::{
-    self as plan, AggCall, AggFn, ColType, DataType, Field, JoinColumn, JoinKind, Origin, Scalar,
-    ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, dates::Every,
+    self as plan, AggCall, AggFn, ColType, DataType, Field, JoinColumn, JoinKind, Origin, Reach,
+    Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, dates::Every,
 };
 use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp};
@@ -328,7 +328,7 @@ impl Cx<'_> {
         let row_number = WindowCall {
             func: WindowFn::RowNumber,
             arg: None,
-            offset: 1,
+            reach: Reach::Rows(1),
             ty: number.ty,
             origin: Origin::default(),
         };

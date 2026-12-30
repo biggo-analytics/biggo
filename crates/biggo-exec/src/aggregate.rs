@@ -13,7 +13,7 @@ use arrow::row::{RowConverter, SortField};
 use biggo_plan::{
     AggCall, AggFn, ColType, DataType, Expr, ExprKind, Extra, Origin, Scalar, Schema, scalar,
 };
-use hashbrown::{DefaultHashBuilder, HashSet};
+use hashbrown::{DefaultHashBuilder, HashMap, HashSet};
 use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch, decimals, scalar_at, scalars_to_array};
@@ -130,6 +130,12 @@ pub enum Acc {
     /// the end. Gathering them costs less than keeping a set per group, and the counting
     /// then runs on all cores.
     DistinctFixed(Vec<Vec<i64>>),
+    /// The values of each group, of which the most frequent is found at the end: as whole
+    /// numbers in the order of the values, as `ordered_keys` gives them, or as decimals.
+    ModeFixed(Vec<Vec<i64>>),
+    ModeDecimal(Vec<Vec<i128>>),
+    /// How often each text occurs in a group.
+    ModeStr(Vec<HashMap<String, u64>>),
 }
 
 /// Whether the values of a type can be told apart by a whole number each.
@@ -158,6 +164,53 @@ fn distinct_keys(values: &ArrayRef) -> Result<ArrayRef> {
         }
         _ => cast(values, &ArrowType::Int64)?,
     })
+}
+
+/// Turns the bits of a float into a whole number that compares as floats do, with "not a
+/// number" as the largest, and such a number back into the bits.
+fn ordered(bits: i64) -> i64 {
+    // Of the negative ones, those with more bits set are the smaller.
+    bits ^ ((bits >> 63).cast_unsigned() >> 1).cast_signed()
+}
+
+/// A whole number for each value of a type of fixed width, in the order of the values.
+fn ordered_keys(values: &ArrayRef) -> Result<ArrayRef> {
+    Ok(match values.data_type() {
+        ArrowType::Float64 => {
+            let floats = values.as_primitive::<Float64Type>();
+            let key = |value| ordered(scalar::float_key(value).to_bits().cast_signed());
+            Arc::new(floats.unary::<_, Int64Type>(key))
+        }
+        _ => cast(values, &ArrowType::Int64)?,
+    })
+}
+
+/// The values that belong to such keys, in a column of the type `dtype`.
+fn from_ordered_keys(keys: Int64Array, dtype: DataType) -> Result<ArrayRef> {
+    Ok(match dtype {
+        DataType::Float => {
+            let floats: Float64Array =
+                keys.unary(|key| f64::from_bits(ordered(key).cast_unsigned()));
+            Arc::new(floats)
+        }
+        DataType::Date => {
+            let days: Date32Array = keys.unary(|days| days as i32);
+            Arc::new(days)
+        }
+        dtype => cast(&keys, &arrow_type(dtype))?,
+    })
+}
+
+/// The value that occurs most often, and of several such the smallest.
+fn most_frequent<T: Ord + Copy>(mut values: Vec<T>) -> Option<T> {
+    values.sort_unstable();
+    let mut best: Option<(usize, T)> = None;
+    for run in values.chunk_by(|a, b| a == b) {
+        if best.is_none_or(|(most, _)| run.len() > most) {
+            best = Some((run.len(), run[0]));
+        }
+    }
+    best.map(|(_, value)| value)
 }
 
 fn overflow() -> Error {
@@ -319,6 +372,9 @@ impl Acc {
             (AggFn::CountDistinct, Some(dtype)) if fixed_width(dtype) => {
                 Acc::DistinctFixed(Vec::new())
             }
+            (AggFn::Mode, Some(DataType::Decimal)) => Acc::ModeDecimal(Vec::new()),
+            (AggFn::Mode, Some(DataType::Str)) => Acc::ModeStr(Vec::new()),
+            (AggFn::Mode, Some(_)) => Acc::ModeFixed(Vec::new()),
             (AggFn::CountDistinct, Some(dtype)) => {
                 let field = SortField::new(arrow_type(dtype));
                 Acc::Distinct {
@@ -416,7 +472,9 @@ impl Acc {
                 }
             }
             Acc::Distinct { sets, .. } => sets.resize(groups, HashSet::new()),
-            Acc::DistinctFixed(all) => all.resize(groups, Vec::new()),
+            Acc::DistinctFixed(all) | Acc::ModeFixed(all) => all.resize(groups, Vec::new()),
+            Acc::ModeDecimal(all) => all.resize(groups, Vec::new()),
+            Acc::ModeStr(counts) => counts.resize(groups, HashMap::new()),
         }
     }
 
@@ -672,6 +730,25 @@ impl Acc {
                 each_valid(keys.as_primitive::<Int64Type>(), groups, |group, key| {
                     all[group].push(key);
                 });
+            }
+            Acc::ModeFixed(all) => {
+                let keys = ordered_keys(values)?;
+                each_valid(keys.as_primitive::<Int64Type>(), groups, |group, key| {
+                    all[group].push(key);
+                });
+            }
+            Acc::ModeDecimal(all) => {
+                let decimals = values.as_primitive::<Decimal128Type>();
+                each_valid(decimals, groups, |group, value| all[group].push(value));
+            }
+            Acc::ModeStr(counts) => {
+                let strings = values.as_string::<i32>();
+                for (row, &group) in groups.iter().enumerate() {
+                    if strings.is_valid(row) {
+                        let counts = &mut counts[group as usize];
+                        *counts.entry_ref(strings.value(row)).or_insert(0) += 1;
+                    }
+                }
             }
             Acc::Distinct { sets, converter } => {
                 let rows = converter.convert_columns(std::slice::from_ref(values))?;
@@ -998,8 +1075,19 @@ impl Acc {
             (Acc::Distinct { sets, .. }, Acc::Distinct { sets: other, .. }) => {
                 pairs().for_each(|(from, to)| sets[to].extend(other[from].iter().cloned()));
             }
-            (Acc::DistinctFixed(all), Acc::DistinctFixed(other)) => {
+            (Acc::DistinctFixed(all), Acc::DistinctFixed(other))
+            | (Acc::ModeFixed(all), Acc::ModeFixed(other)) => {
                 pairs().for_each(|(from, to)| all[to].extend_from_slice(&other[from]));
+            }
+            (Acc::ModeDecimal(all), Acc::ModeDecimal(other)) => {
+                pairs().for_each(|(from, to)| all[to].extend_from_slice(&other[from]));
+            }
+            (Acc::ModeStr(counts), Acc::ModeStr(other)) => {
+                for (from, to) in pairs() {
+                    for (text, count) in &other[from] {
+                        *counts[to].entry_ref(text.as_str()).or_insert(0) += count;
+                    }
+                }
             }
             (
                 Acc::SumDecimal { sums, seen },
@@ -1253,6 +1341,24 @@ impl Acc {
                 };
                 let counts: Vec<i64> = all.into_par_iter().map(distinct).collect();
                 Arc::new(Int64Array::from(counts))
+            }
+            Acc::ModeFixed(all) => {
+                let modes: Vec<Option<i64>> = all.into_par_iter().map(most_frequent).collect();
+                from_ordered_keys(Int64Array::from(modes), ty.dtype)?
+            }
+            Acc::ModeDecimal(all) => {
+                let modes: Vec<Option<i128>> = all.into_par_iter().map(most_frequent).collect();
+                decimals(Decimal128Array::from(modes))?
+            }
+            Acc::ModeStr(counts) => {
+                let modes = counts.iter().map(|counts| {
+                    let best = counts.iter().reduce(|best, next| {
+                        let better = next.1 > best.1 || (next.1 == best.1 && next.0 < best.0);
+                        if better { next } else { best }
+                    });
+                    best.map(|(text, _)| text.as_str())
+                });
+                Arc::new(modes.collect::<StringArray>())
             }
         })
     }

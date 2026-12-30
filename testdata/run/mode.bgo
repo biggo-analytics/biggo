@@ -1,0 +1,22 @@
+// The value that occurs most often. Of several that are as frequent it is the smallest.
+
+let sales = from_rows([
+  { shop: "a", item: "tea", n: 2, price: 1.5, exact: 1.50d, day: @2026-01-02, card: true },
+  { shop: "a", item: "tea", n: -5, price: -0.0, exact: 2d, day: @2026-01-01, card: false },
+  { shop: "a", item: "milk", n: -5, price: 0.0, exact: 2d, day: @2026-01-01, card: false },
+  { shop: "a", item: null, n: 2, price: 1.5, exact: null, day: @2026-01-03, card: true },
+  { shop: "a", item: null, n: 9, price: -7.25, exact: null, day: @2026-01-03, card: true },
+  { shop: "b", item: null, n: 1, price: 0.0 / 0.0, exact: null, day: @2026-01-04, card: false },
+  { shop: "b", item: null, n: 1, price: 0.0 / 0.0, exact: null, day: @2026-01-04, card: true },
+  { shop: "b", item: null, n: 0, price: 3.0, exact: null, day: @2026-01-05, card: true },
+])
+let modes = sales
+|> group(shop)
+|> agg(item = mode(item), n = mode(n), price = mode(price), exact = mode(exact), day = mode(day), card = mode(card))
+print(modes)
+print(modes |> columns())
+sales |> agg(item = mode(item), n = mode(n), time = mode(to_datetime(day)), wait = mode(day - @2026-01-01)) |> print()
+sales |> where(n > 100) |> agg(n = mode(n)) |> print()
+// Beside each row, and for every region of the totals.
+sales |> window(by = shop, usual = mode(n)) |> select(shop, n, usual) |> print()
+sales |> group(shop) |> agg(n = mode(n), totals = true) |> print()

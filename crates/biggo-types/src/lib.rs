@@ -9,6 +9,7 @@ pub mod hir;
 mod inline;
 mod joins;
 mod lists;
+mod lookups;
 mod names;
 mod tables;
 mod ty;

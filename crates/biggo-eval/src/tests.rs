@@ -411,8 +411,7 @@ fn reports_bad_calls() {
     assert_eq!(fails("nope(1)"), "undefined function `nope`");
     assert_eq!(
         fails("print(x = 1)"),
-        "the only named argument of `print` is `rows`, the number of rows to show of a table, \
-         and it comes last"
+        "`print` has no argument `x`; it takes rows, decimals"
     );
     assert_eq!(
         fails("fn none() {}\n1 |> none()"),
@@ -1053,6 +1052,17 @@ fn values_are_three_words_wide() {
 fn scalar_functions_agree_with_the_engine() {
     let prelude = "let n: int? = null\nlet s: string? = null\nlet x: float? = null\n";
     let calls = [
+        "recode(\"a\", { \"a\": 1, \"b\": 2 })",
+        "recode(\"c\", { \"a\": 1, \"b\": 2 })",
+        "recode(\"c\", { \"a\": 1, \"b\": 2 }, 3)",
+        "recode(\"c\", { \"a\": 1, \"b\": 2 }, 0.5)",
+        "recode(\"a\", { \"a\": 1 }, n)",
+        "recode(\"b\", { \"a\": 1 }, n)",
+        "recode(\"a\", { \"a\": n }, 3)",
+        "recode(s, { \"a\": 1 }, 3)",
+        "recode(2, { 1: @2026-01-01, 2: @2026-02-01 })",
+        "recode(1 == 1, { true: 1.5d, false: 0d })",
+        "recode(@2026-01-01, { @2026-01-01: \"new year\" }, \"another day\")",
         "is_null(1)",
         "is_null(n)",
         "is_null(s)",
@@ -1571,6 +1581,11 @@ const AGGREGATES: &[&str] = &[
     "arg_min(n, y)",
     "count_distinct(s)",
     "count_distinct(t)",
+    "mode(s)",
+    "mode(n)",
+    "mode(x)",
+    "mode(d)",
+    "mode(t)",
     "corr(y, n)",
     "cov(y, n)",
     "slope(y, n)",
@@ -1586,6 +1601,28 @@ fn no_aggregate_is_forgotten() {
         let listed = AGGREGATES.iter().any(|agg| agg.starts_with(&call));
         assert!(listed, "`{}` is not in AGGREGATES", func.name());
     }
+}
+
+#[test]
+fn a_plan_shows_the_first_of_a_long_list() {
+    let mut repl = Repl::new();
+    repl.run(
+        "let none: map<int, string> = {}\n\
+         let names = fold(range(1000), none, fn(all, i) { put(all, i, \"n\" + to_string(i)) })\n\
+         explain(from_rows([{ id: 1 }]) |> where(id in range(20)) |> where(id in range(21)) \
+         |> derive(name = names[id]))",
+    )
+    .unwrap();
+    let plan = repl.output();
+    assert!(plan.contains("17, 18, 19]"), "{plan}");
+    assert!(
+        plan.contains("[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, ... 11 more]"),
+        "{plan}"
+    );
+    assert!(
+        plan.contains("8: \"n8\", 9: \"n9\", ... 990 more})"),
+        "{plan}"
+    );
 }
 
 /// What a query over `PARTS` gives.

@@ -3,7 +3,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use biggo_plan::{Plan, Quoted, Scalar, scalar};
+use biggo_plan::{Plan, Quoted, Scalar, scalar, text};
 use biggo_syntax::ast::Date;
 
 /// A runtime value. Cloning is cheap: everything bigger than a number is reference-counted.
@@ -133,7 +133,19 @@ impl Value {
     /// Formats the value as it would be written in source code, where it has a literal form:
     /// strings are quoted and dates start with `@`.
     pub fn repr(&self) -> Repr<'_> {
-        Repr(self)
+        Repr {
+            value: self,
+            decimals: None,
+        }
+    }
+
+    /// The value for output, as `Display` formats it, with as many `decimals` as are asked for
+    /// in numbers with a fraction.
+    pub(crate) fn shown(&self, decimals: Option<i64>) -> Shown<'_> {
+        Shown(Repr {
+            value: self,
+            decimals,
+        })
     }
 
     pub(crate) fn from_scalar(scalar: Scalar) -> Value {
@@ -149,6 +161,16 @@ impl Value {
             Scalar::Decimal(value) => Value::Decimal(Decimal::new(value)),
             Scalar::List(items) => {
                 Value::List(items.iter().cloned().map(Value::from_scalar).collect())
+            }
+            Scalar::Map(entries) => {
+                let mut map = Map::default();
+                for (key, value) in entries.iter().cloned() {
+                    // Only a key that a map can have was ever in one.
+                    if let Some(key) = Key::from_value(&Value::from_scalar(key)) {
+                        map.insert(key, Value::from_scalar(value));
+                    }
+                }
+                Value::Map(Rc::new(map))
             }
         }
     }
@@ -167,6 +189,13 @@ impl Value {
             Value::List(items) => {
                 let items: Option<Vec<Scalar>> = items.iter().map(Value::to_scalar).collect();
                 Scalar::List(items?.into())
+            }
+            Value::Map(map) => {
+                let entries = map.entries().iter();
+                let entries: Option<Vec<(Scalar, Scalar)>> = entries
+                    .map(|(key, value)| Some((key.to_value().to_scalar()?, value.to_scalar()?)))
+                    .collect();
+                Scalar::Map(entries?.into())
             }
             _ => return None,
         })
@@ -214,27 +243,62 @@ fn write_date(f: &mut fmt::Formatter<'_>, days: i32) -> fmt::Result {
 /// without the marks that set its literal apart: a string bare, a date without its `@`.
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+        self.shown(None).fmt(f)
+    }
+}
+
+/// A value on its own, as it is printed.
+pub(crate) struct Shown<'a>(Repr<'a>);
+
+impl fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0.value {
             Value::Str(text) => f.write_str(text),
             Value::Date(days) => write_date(f, *days),
             Value::DateTime(micros) => f.write_str(&scalar::format_datetime(*micros)),
-            Value::Decimal(value) => f.write_str(&scalar::format_decimal(value.scaled())),
-            other => other.repr().fmt(f),
+            Value::Decimal(value) => f.write_str(&self.0.decimal(*value)),
+            _ => self.0.fmt(f),
         }
     }
 }
 
-pub struct Repr<'a>(&'a Value);
+pub struct Repr<'a> {
+    value: &'a Value,
+    /// How many digits numbers with a fraction have after the point, if not those they need.
+    decimals: Option<i64>,
+}
+
+impl<'a> Repr<'a> {
+    /// A value inside of this one.
+    fn part(&self, value: &'a Value) -> Repr<'a> {
+        Repr {
+            value,
+            decimals: self.decimals,
+        }
+    }
+
+    fn decimal(&self, value: Decimal) -> String {
+        match self.decimals {
+            Some(decimals) => {
+                text::format_exact(value.scaled(), scalar::DECIMAL_SCALE, decimals, "")
+            }
+            None => scalar::format_decimal(value.scaled()),
+        }
+    }
+}
 
 impl fmt::Display for Repr<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.0 {
+        match self.value {
             Value::Unit => f.write_str("()"),
             Value::Null => f.write_str("null"),
             Value::Bool(value) => write!(f, "{value}"),
             Value::Int(value) => write!(f, "{value}"),
             // `{:?}` keeps the `.0` on whole numbers, so floats stay distinct from ints.
-            Value::Float(value) => write!(f, "{value:?}"),
+            Value::Float(value) => match self.decimals {
+                Some(decimals) => f.write_str(&text::format_float(*value, decimals, "")),
+                None => write!(f, "{value:?}"),
+            },
             Value::Str(text) => write!(f, "{}", Quoted(text)),
             Value::Date(days) => {
                 f.write_str("@")?;
@@ -242,14 +306,14 @@ impl fmt::Display for Repr<'_> {
             }
             Value::DateTime(micros) => write!(f, "@{}", scalar::format_datetime(*micros)),
             Value::Duration(micros) => f.write_str(&scalar::format_duration(*micros)),
-            Value::Decimal(value) => write!(f, "{}d", scalar::format_decimal(value.scaled())),
+            Value::Decimal(value) => write!(f, "{}d", self.decimal(*value)),
             Value::List(items) => {
                 f.write_str("[")?;
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    item.repr().fmt(f)?;
+                    self.part(item).fmt(f)?;
                 }
                 f.write_str("]")
             }
@@ -259,7 +323,7 @@ impl fmt::Display for Repr<'_> {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{}: {}", biggo_plan::Name(name), value.repr())?;
+                    write!(f, "{}: {}", biggo_plan::Name(name), self.part(value))?;
                 }
                 f.write_str("}")
             }
@@ -269,7 +333,7 @@ impl fmt::Display for Repr<'_> {
                     if i > 0 {
                         f.write_str(", ")?;
                     }
-                    write!(f, "{}: {}", key.to_value().repr(), value.repr())?;
+                    write!(f, "{}: {}", key.to_value().repr(), self.part(value))?;
                 }
                 f.write_str("}")
             }

@@ -767,7 +767,8 @@ print(read_json<{ id: int, day: date, cost: decimal? }>("out/ok.json"))
 - An empty text `""` is a value of a `string`, and null in a column of another type.
 - Fields that are not declared are skipped. Blank lines are skipped.
 - Values must be scalar values: a field that is a nested object or array cannot be read as a column.
-  Nor are the objects found that stand in a list inside another object, as in
+  If a file or a database has JSON as a text, [`json_get`](#json-inside-a-column) reads it. Nor are
+  the objects found that stand in a list inside another object, as in
   `{"page": 1, "data": [{...}, {...}]}`: write that list to a file of its own first.
 - `write_json` writes one object per line. Fields that are null are omitted.
 
@@ -798,6 +799,48 @@ print(read_json<Person>("data/people.json") |> where(score > 5.0))
 An array is cut into pieces between its objects and read on every core, like a file of lines. The
 places to cut are found by going through the text on one core, which a file of lines does not need,
 so a large array takes longer to read than the same objects with one on each line.
+
+### JSON inside a column
+
+A table often has JSON in a column of strings: what a web service was sent, or a column of the type
+`json` in a database. `json_get` takes a value out of it by its path:
+
+```biggo
+type Order = { id: int, body: string? }
+let orders = read_csv<Order>("data/orders_json.csv")
+
+orders
+  |> derive(
+    customer = json_get(body, "customer.name"),
+    first_item = json_get(body, "items[0].sku"),
+    total = to_decimal(json_get(body, "total")),
+    items = json_get(body, "items"),
+  )
+  |> drop(body)
+  |> print()
+```
+
+```text output
++----+----------+------------+-------+--------------------------------------------------+
+| id | customer | first_item | total | items                                            |
++----+----------+------------+-------+--------------------------------------------------+
+|  1 | Ann      | tea        | 12.5  | [{"sku": "tea", "n": 2}, {"sku": "cup", "n": 1}] |
+|  2 | Bo       | null       |  0    | []                                               |
+|  3 | null     | null       |  null | null                                             |
+|  4 | null     | milk       |  3.25 | [{"sku": "milk", "n": 1}]                        |
++----+----------+------------+-------+--------------------------------------------------+
+```
+
+- `json_get` gives text: a string without its quotes, and any other value as it is written. A
+  conversion such as `to_decimal` or `to_date` makes a value of another type of it.
+- Where nothing stands at the path, or `null`, the result is null.
+- A text that is not JSON stops the program and is shown. `try_json_get` gives null for it.
+- A path is made of names with points between them, and of places in a list, counted from 0:
+  `items[0].price`. A name that has a point or a bracket in it is written `["first.name"]`, and the
+  path may begin with `$`, as other programs write it.
+- Each call reads the text once more. To take many values out of large texts, take the object that
+  they are in first:
+  `derive(customer = json_get(body, "customer")) |> derive(name = json_get(customer, "name"))`.
 
 ## Excel
 

@@ -1,0 +1,43 @@
+// Mistakes in `recode`, `cut` and `json_get`, all found before the program runs.
+
+let t = from_rows([{ code: "a", n: 1, x: 0.5, d: 1.5d, day: @2026-01-01 }])
+let m = { "a": 1 }
+
+t |> derive(y = recode(code)) |> print()
+t |> derive(y = recode(code, { a: 1 })) |> print()
+t |> derive(y = recode(code, ["a"])) |> print()
+t |> derive(y = recode(n, m)) |> print()
+t |> derive(y = recode("code", m)) |> print()
+t |> derive(y = recode(code, m, "none")) |> print()
+t |> derive(y = recode(code, m, 0.5)) |> print()
+t |> derive(y = recode(code, { "a": code })) |> print()
+t |> derive(y = recode(code, m, default = 0)) |> print()
+print(recode("a", m, "none"), recode(1, m))
+let missing: int = recode("b", m)
+
+t |> derive(y = cut(n)) |> print()
+t |> derive(y = cut(code, [1])) |> print()
+t |> derive(y = cut(n, 5)) |> print()
+t |> derive(y = cut(n, ["1"])) |> print()
+t |> derive(y = cut(n, [])) |> print()
+t |> derive(y = cut(n, [3, 2])) |> print()
+t |> derive(y = cut(n, [2, 2])) |> print()
+t |> derive(y = cut(n, [1, 2], ["a"])) |> print()
+t |> derive(y = cut(n, [1, 2], [1, 2])) |> print()
+t |> derive(y = cut(n, [n, 2])) |> print()
+t |> derive(y = cut(n, [0, 2], [code, "b"])) |> print()
+print(cut(1, [2, 1]))
+
+t |> derive(y = json_get(code)) |> print()
+t |> derive(y = json_get(n, "a")) |> print()
+t |> derive(y = json_get(code, 1)) |> print()
+t |> derive(y = json_get(code, code)) |> print()
+t |> derive(y = json_get(code, "")) |> print()
+t |> derive(y = json_get(code, "a..b")) |> print()
+t |> derive(y = json_get(code, "a[b]")) |> print()
+t |> derive(y = try_json_get(code, "a[0")) |> print()
+print(json_get("{}", "a b"))
+
+t |> agg(y = mode()) |> print()
+t |> agg(y = mode(n, 2)) |> print()
+t |> derive(y = mode(n)) |> print()

@@ -58,7 +58,7 @@ error: `cum_mean` needs numbers, found string
 14 | log |> window(a = cum_mean(site))
    |                   ^^^^^^^^^^^^^^
 
-error: `moving_sum` takes a column and a number of rows
+error: `moving_sum` takes a column, and either a number of rows, as in `moving_sum(x, 7)`, or a length of time, as in `moving_sum(x, over = days(7))`
   --> check/windows.bgo:15:19
    |
 15 | log |> window(a = moving_sum(visits))

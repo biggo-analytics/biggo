@@ -1,0 +1,4 @@
+// A path that the program has made is checked when it is used, by `try_json_get` too.
+
+let field = "a" + "."
+from_rows([{ text: "{}" }]) |> derive(a = try_json_get(text, field)) |> print()

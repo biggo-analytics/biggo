@@ -1,0 +1,126 @@
+(let sexes (map ("M" "male") ("F" "female")))
+(let nobody: string? null)
+(call print
+  (call recode "M" sexes)
+  (call recode "X" sexes)
+  (call recode "X" sexes "other"))
+(call print
+  (call recode nobody sexes)
+  (call recode nobody sexes "other")
+  (?? (call recode nobody sexes) "unknown"))
+(call print
+  (call recode "a" (map ("a" null) ("b" 1)) 5)
+  (call recode "c" (map ("a" null) ("b" 1)) 5))
+(call print
+  (call recode 3 (map (1 10) (3 30)))
+  (call recode true (map (true "yes") (false "no"))))
+(call print
+  (call recode @2026-04-13 (map (@2026-04-13 "Songkran")) "a day like others"))
+(call print
+  (call recode "x" (map ("x" 1) ("y" 2)) 0.5)
+  (call recode "z" (map ("x" 1.5d)) 2))
+(let people
+  (call from_rows
+    (list
+      (record
+        (name: "Ann")
+        (sex: "F")
+        (age: 17)
+        (pay: 12.5)
+        (cost: 9.99d)
+        (born: @2009-02-01)
+        (active: true))
+      (record
+        (name: "Bob")
+        (sex: "M")
+        (age: 18)
+        (pay: 10.0)
+        (cost: 10d)
+        (born: @2008-01-01)
+        (active: false))
+      (record
+        (name: "Cid")
+        (sex: "X")
+        (age: 64)
+        (pay: (/ 0.0 0.0))
+        (cost: 49.999999d)
+        (born: @1961-05-05)
+        (active: true))
+      (record
+        (name: "Dee")
+        (sex: null)
+        (age: null)
+        (pay: (- 1.0))
+        (cost: null)
+        (born: @1960-05-05)
+        (active: false))
+      (record
+        (name: "Eve")
+        (sex: "F")
+        (age: (- 3))
+        (pay: (/ 1.0 0.0))
+        (cost: 50d)
+        (born: @2009-02-01)
+        (active: true)))))
+(let holidays (map (@2009-02-01 "first") (@1960-05-05 "last")))
+(|> people
+  (call select name
+    (label: (call recode sex sexes))
+    (other: (call recode sex sexes "other"))
+    (kept: (call recode sex sexes sex))
+    (named: (call recode sex sexes name))
+    (looked_up: (index sexes (?? sex "none")))
+    (day: (call recode born holidays))
+    (state: (call recode active (map (true 1) (false 0))))
+    (mixed: (call recode "Z" sexes name)))
+  (call print))
+(let steps (list 0 18 65))
+(let names (list "child" "adult" "senior"))
+(|> people
+  (call select name age
+    (group: (call cut age steps))
+    (called: (call cut age steps names))
+    pay
+    (band: (call cut pay (list 0 10 12.5)))
+    cost
+    (price: (call cut cost (list 0 10 50)))
+    (half: (call cut cost (list 0.5 10)))
+    (whole: (call cut age (list 17 18 19)))
+    (halves: (call cut age (list 0.5 17.5))))
+  (call print))
+(call print
+  (call cut 5 (list 0 5 6))
+  (call cut (- 1) (list 0))
+  (call cut 5.5 (list 0 5 6))
+  (call cut 5.5d (list 0d 5.25d 6d))
+  (call cut 3 (list 1.5 3)))
+(fn grade(points: int) -> string
+  (block
+    (?? (call cut points (list 0 50 80) (list "fail" "pass" "good")) "wrong")))
+(let marks
+  (call from_rows
+    (list
+      (record (who: "a") (points: 49))
+      (record (who: "b") (points: 50))
+      (record (who: "c") (points: (- 5)))
+      (record (who: "d") (points: 93)))))
+(|> marks (call derive (grade: (call grade points))) (call print))
+(call print (call grade 80) (call grade (- 1)))
+(|> marks
+  (call where (== (call cut points (list 0 50)) "50 or more"))
+  (call print))
+(|> marks
+  (call agg
+    (best:
+      (call recode
+        (??
+          (call cut (call max points) (list 0 80) (list "fine" "very good"))
+          "")
+        (map ("very good" "A")))))
+  (call print))
+(|> people
+  (call group (range: (call cut age (list 0 5 18))))
+  (call agg (n: (call count)) (from: (call min age)))
+  (call sort from)
+  (call select range n)
+  (call print))

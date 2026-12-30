@@ -6,7 +6,7 @@ use biggo_syntax::Span;
 use biggo_syntax::ast::BinaryOp;
 
 use crate::schema::{ColType, Scalar};
-use crate::{Name, text};
+use crate::{JsonPath, Name, Ranges, text};
 
 /// Where in the program something is written, so that an error can point there. Two places are
 /// equal: expressions are the same wherever they stand.
@@ -263,6 +263,26 @@ impl Expr {
             // The conversions the type checker inserts always succeed; those a program asks
             // for may meet a value that does not convert.
             ExprKind::Cast(_) => false,
+            // What is the same for every row is known here, and may be wrong if the program
+            // has made it.
+            ExprKind::Call(ScalarFn::Cut, args) => {
+                let listed = |arg: &Expr| match &arg.kind {
+                    ExprKind::Literal(Scalar::List(items)) => Some(items.clone()),
+                    _ => None,
+                };
+                let of = args[0].ty.dtype;
+                match (listed(&args[1]), args.get(2).map(listed)) {
+                    (Some(edges), None) => Ranges::new(&edges, None, of).is_err(),
+                    (Some(edges), Some(Some(labels))) => {
+                        Ranges::new(&edges, Some(&labels), of).is_err()
+                    }
+                    _ => true,
+                }
+            }
+            ExprKind::Call(ScalarFn::TryJsonGet, args) => match &args[1].kind {
+                ExprKind::Literal(Scalar::Str(path)) => JsonPath::new(path).is_err(),
+                _ => true,
+            },
             ExprKind::Call(ScalarFn::ParseNumber, args) => match args.get(1) {
                 None => false,
                 Some(mark) => match &mark.kind {
@@ -553,6 +573,13 @@ functions! {
     FormatPercent => "format_percent",
     Sha256 => "sha256",
     Md5 => "md5",
+    /// What a map has for a value.
+    Recode => "recode",
+    /// The name of the range that a number falls in.
+    Cut => "cut",
+    /// What stands at a path in a JSON text, as text.
+    JsonGet => "json_get",
+    TryJsonGet => "try_json_get",
     }
     hidden {
     /// Whether the value of a row, the second argument, is one that `pivot` has a column for,
@@ -599,6 +626,8 @@ functions! {
     /// The value of one column in the row where another is largest, or smallest.
     ArgMax => "arg_max",
     ArgMin => "arg_min",
+    /// The value that occurs most often, and of several such the smallest.
+    Mode => "mode",
     }
     hidden {}
 }
@@ -615,6 +644,7 @@ impl ScalarFn {
             Self::ToDateTime => Self::TryToDateTime,
             Self::ParseDate => Self::TryParseDate,
             Self::ParseDateTime => Self::TryParseDateTime,
+            Self::JsonGet => Self::TryJsonGet,
             _ => return None,
         })
     }
@@ -715,6 +745,7 @@ impl ScalarFn {
                 | FormatPercent
                 | Sha256
                 | Md5
+                | Recode
         )
     }
 }
@@ -749,7 +780,7 @@ impl AggCall {
             arg.is_some_and(|arg| types.contains(&arg.ty.dtype))
         };
         match self.func {
-            AggFn::Count | AggFn::CountDistinct | AggFn::Min | AggFn::Max => true,
+            AggFn::Count | AggFn::CountDistinct | AggFn::Min | AggFn::Max | AggFn::Mode => true,
             AggFn::Median | AggFn::Quantile => true,
             AggFn::Sum => exact(&[Int, Decimal, Duration]),
             AggFn::Mean => exact(&[Int, Decimal]),
@@ -809,6 +840,9 @@ pub enum WindowFn {
     MovingSum,
     MovingMin,
     MovingMax,
+    /// The sample standard deviation of these, and how many they are.
+    MovingStddev,
+    MovingCount,
     /// A rank that goes up by one from each set of equal rows to the next.
     DenseRank,
     /// The rank as a share of the way from the first row to the last.
@@ -842,6 +876,8 @@ impl WindowFn {
         (WindowFn::MovingSum, "moving_sum"),
         (WindowFn::MovingMin, "moving_min"),
         (WindowFn::MovingMax, "moving_max"),
+        (WindowFn::MovingStddev, "moving_stddev"),
+        (WindowFn::MovingCount, "moving_count"),
         (WindowFn::DenseRank, "dense_rank"),
         (WindowFn::PercentRank, "percent_rank"),
         (WindowFn::Ntile, "ntile"),
@@ -873,27 +909,45 @@ impl WindowFn {
         }
     }
 
-    /// Whether the function takes a second argument: a row distance or a window size.
-    pub fn has_offset(self) -> bool {
+    /// Whether the function works on the last rows up to each row, as many as it is told or
+    /// those of a length of time.
+    pub fn moves(self) -> bool {
         matches!(
             self,
-            WindowFn::Lag
-                | WindowFn::Lead
-                | WindowFn::MovingAvg
+            WindowFn::MovingAvg
                 | WindowFn::MovingSum
                 | WindowFn::MovingMin
                 | WindowFn::MovingMax
-                | WindowFn::Diff
-                | WindowFn::PctChange
+                | WindowFn::MovingStddev
+                | WindowFn::MovingCount
         )
     }
+
+    /// Whether the function takes a second argument: a row distance or a window size.
+    pub fn has_offset(self) -> bool {
+        self.moves()
+            || matches!(
+                self,
+                WindowFn::Lag | WindowFn::Lead | WindowFn::Diff | WindowFn::PctChange
+            )
+    }
+}
+
+/// How far a window function looks from its row.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Reach<T> {
+    /// A number of rows. For `ntile` it is the number of groups, and most functions have no use
+    /// for it.
+    Rows(usize),
+    /// A length of time, by the first of the columns that put the rows in order.
+    Time(T),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowCall {
     pub func: WindowFn,
     pub arg: Option<Expr>,
-    pub offset: usize,
+    pub reach: Reach<Expr>,
     pub ty: ColType,
     pub origin: Origin,
 }
@@ -901,8 +955,13 @@ pub struct WindowCall {
 impl WindowCall {
     /// As `Expr::bind`.
     pub fn bind(&self, params: &[Scalar], source: u32) -> Self {
+        let reach = match &self.reach {
+            Reach::Rows(rows) => Reach::Rows(*rows),
+            Reach::Time(time) => Reach::Time(time.bind(params, source)),
+        };
         Self {
             arg: self.arg.as_ref().map(|arg| arg.bind(params, source)),
+            reach,
             origin: self.origin.within(source),
             ..self.clone()
         }
@@ -1012,14 +1071,17 @@ impl fmt::Display for AggCall {
 impl fmt::Display for WindowCall {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}(", self.func.name())?;
+        let mut comma = "";
         if let Some(arg) = &self.arg {
             write!(f, "{arg}")?;
-            if self.func.has_offset() {
-                write!(f, ", {}", self.offset)?;
-            }
+            comma = ", ";
         }
-        if self.func == WindowFn::Ntile {
-            write!(f, "{}", self.offset)?;
+        match &self.reach {
+            Reach::Time(time) => write!(f, "{comma}over = {time}")?,
+            Reach::Rows(rows) if self.func.has_offset() || self.func == WindowFn::Ntile => {
+                write!(f, "{comma}{rows}")?;
+            }
+            Reach::Rows(_) => {}
         }
         f.write_str(")")
     }

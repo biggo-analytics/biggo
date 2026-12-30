@@ -1,0 +1,75 @@
+// `recode` and `cut`: values looked up in a map and in ranges, one at a time and by column.
+
+let sexes = { "M": "male", "F": "female" }
+let nobody: string? = null
+print(recode("M", sexes), recode("X", sexes), recode("X", sexes, "other"))
+print(recode(nobody, sexes), recode(nobody, sexes, "other"), recode(nobody, sexes) ?? "unknown")
+// A map may say that a value has nothing, which is not the same as not having the value.
+print(recode("a", { "a": null, "b": 1 }, 5), recode("c", { "a": null, "b": 1 }, 5))
+print(recode(3, { 1: 10, 3: 30 }), recode(true, { true: "yes", false: "no" }))
+print(recode(@2026-04-13, { @2026-04-13: "Songkran" }, "a day like others"))
+// An int stands for a float or a decimal where the others are of those.
+print(recode("x", { "x": 1, "y": 2 }, 0.5), recode("z", { "x": 1.50d }, 2))
+
+let people = from_rows([
+  { name: "Ann", sex: "F", age: 17, pay: 12.5, cost: 9.99d, born: @2009-02-01, active: true },
+  { name: "Bob", sex: "M", age: 18, pay: 10.0, cost: 10d, born: @2008-01-01, active: false },
+  { name: "Cid", sex: "X", age: 64, pay: 0.0 / 0.0, cost: 49.999999d, born: @1961-05-05, active: true },
+  { name: "Dee", sex: null, age: null, pay: -1.0, cost: null, born: @1960-05-05, active: false },
+  { name: "Eve", sex: "F", age: -3, pay: 1.0 / 0.0, cost: 50d, born: @2009-02-01, active: true },
+])
+let holidays = { @2009-02-01: "first", @1960-05-05: "last" }
+people
+|> select(
+  name,
+  label = recode(sex, sexes),
+  other = recode(sex, sexes, "other"),
+  // What the map does not have stays as it was.
+  kept = recode(sex, sexes, sex),
+  named = recode(sex, sexes, name),
+  looked_up = sexes[sex ?? "none"],
+  day = recode(born, holidays),
+  state = recode(active, { true: 1, false: 0 }),
+  // One value for all rows, and another for each row.
+  mixed = recode("Z", sexes, name),
+)
+|> print()
+
+let steps = [0, 18, 65]
+let names = ["child", "adult", "senior"]
+people
+|> select(
+  name,
+  age,
+  group = cut(age, steps),
+  called = cut(age, steps, names),
+  pay,
+  band = cut(pay, [0, 10, 12.5]),
+  cost,
+  price = cut(cost, [0, 10, 50]),
+  half = cut(cost, [0.5, 10]),
+  // A range of whole numbers that holds only one is called by it.
+  whole = cut(age, [17, 18, 19]),
+  halves = cut(age, [0.5, 17.5]),
+)
+|> print()
+print(cut(5, [0, 5, 6]), cut(-1, [0]), cut(5.5, [0, 5, 6]), cut(5.5d, [0d, 5.25d, 6d]), cut(3, [1.5, 3]))
+
+// In a condition, in an aggregate, and in a function that is used on a column.
+fn grade(points: int) -> string {
+  cut(points, [0, 50, 80], ["fail", "pass", "good"]) ?? "wrong"
+}
+
+let marks = from_rows([{ who: "a", points: 49 }, { who: "b", points: 50 }, { who: "c", points: -5 }, { who: "d", points: 93 }])
+marks |> derive(grade = grade(points)) |> print()
+print(grade(80), grade(-1))
+marks |> where(cut(points, [0, 50]) == "50 or more") |> print()
+marks |> agg(best = recode(cut(max(points), [0, 80], ["fine", "very good"]) ?? "", { "very good": "A" })) |> print()
+
+// The ranges in their order, not in that of their names.
+people
+|> group(range = cut(age, [0, 5, 18]))
+|> agg(n = count(), from = min(age))
+|> sort(from)
+|> select(range, n)
+|> print()

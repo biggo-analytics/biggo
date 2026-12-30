@@ -1,0 +1,70 @@
+(let sales
+  (call from_rows
+    (list
+      (record (shop: "a") (day: @2026-01-01) (total: 10.0) (n: 1))
+      (record (shop: "a") (day: @2026-01-02) (total: 20.0) (n: null))
+      (record (shop: "a") (day: @2026-01-02) (total: 30.0) (n: 5))
+      (record (shop: "a") (day: @2026-01-08) (total: 40.0) (n: 2))
+      (record (shop: "a") (day: @2026-01-09) (total: null) (n: null))
+      (record (shop: "b") (day: @2026-01-03) (total: 1.0) (n: 4))
+      (record (shop: "b") (day: @2026-03-01) (total: 2.0) (n: 4)))))
+(|> sales
+  (call window
+    (by: shop)
+    (order: day)
+    (sum: (call moving_sum total (over: (call days 7))))
+    (mean: (call moving_avg total (over: (call days 7))))
+    (low: (call moving_min total (over: (call days 7))))
+    (high: (call moving_max total (over: (call days 7))))
+    (spread: (call moving_stddev total (over: (call days 7))))
+    (values: (call moving_count total (over: (call days 7))))
+    (rows: (call moving_count (over: (call days 7)))))
+  (call print (decimals: 3)))
+(let week (call days 7))
+(|> sales
+  (call window
+    (by: shop)
+    (order: (list (call desc day) total))
+    (next_week: (call moving_sum n (over: week)))
+    (rows: (call moving_count (over: week))))
+  (call print))
+(let visits
+  (call from_rows
+    (list
+      (record (at: @2026-01-01T10:00:00) (pages: 3d))
+      (record (at: @2026-01-01T10:20:00) (pages: 4.5d))
+      (record (at: @2026-01-01T10:59:59) (pages: 1d))
+      (record (at: @2026-01-01T11:00:00) (pages: 2d))
+      (record (at: @2026-01-02T00:00:00) (pages: 6d)))))
+(|> visits
+  (call window
+    (order: at)
+    (hour: (call moving_sum pages (over: (call hours 1))))
+    (usual: (call moving_avg pages (over: (call hours 1))))
+    (spread: (call moving_stddev pages 3))
+    (three: (call moving_count pages 3)))
+  (call print))
+(let spikes
+  (call from_rows
+    (list
+      (record (day: @2026-01-01) (x: 1e17))
+      (record (day: @2026-01-02) (x: 0.1))
+      (record (day: @2026-01-03) (x: 0.2))
+      (record (day: @2026-01-04) (x: 0.3)))))
+(|> spikes
+  (call window
+    (order: day)
+    (two: (call moving_sum x (over: (call days 2))))
+    (spread: (call moving_stddev x (over: (call days 2)))))
+  (call print))
+(let nothing
+  (|> spikes
+    (call where (< x 0))
+    (call window (order: day) (two: (call moving_sum x (over: (call days 2)))))))
+(call print nothing)
+(call explain
+  (|> spikes
+    (call window
+      (order: day)
+      (two: (call moving_count x (over: (call hours 36))))
+      (three: (call moving_count x 3)))))

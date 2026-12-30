@@ -1,0 +1,6 @@
+// The edges that a program has made are checked once there is a number to look up.
+
+let edges = map(["10", "5"], fn(text) { to_int(text) })
+let empty = from_rows([{ n: 1 }]) |> where(n > 1)
+empty |> derive(range = cut(n, edges)) |> print()
+from_rows([{ n: 1 }, { n: 7 }]) |> derive(range = cut(n, edges)) |> print()

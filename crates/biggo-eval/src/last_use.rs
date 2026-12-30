@@ -6,6 +6,7 @@
 use std::collections::HashSet;
 use std::ptr;
 
+use biggo_plan::Reach;
 use biggo_types::Type;
 use biggo_types::hir::{Callee, Expr, ExprKind, Stmt};
 
@@ -88,7 +89,10 @@ impl LastUses {
                 self.walk_all(&table.inputs, live);
             }
             ExprKind::Agg(_, args) => self.walk_all(args, live),
-            ExprKind::Window(_, arg, _) => {
+            ExprKind::Window(_, arg, reach) => {
+                if let Reach::Time(time) = reach {
+                    self.walk(time, live);
+                }
                 if let Some(arg) = arg {
                     self.walk(arg, live);
                 }

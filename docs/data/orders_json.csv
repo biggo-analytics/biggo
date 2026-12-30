@@ -1,0 +1,5 @@
+id,body
+1,"{""customer"": {""name"": ""Ann"", ""city"": ""Chiang Mai""}, ""items"": [{""sku"": ""tea"", ""n"": 2}, {""sku"": ""cup"", ""n"": 1}], ""total"": 12.50}"
+2,"{""customer"": {""name"": ""Bo""}, ""items"": [], ""total"": 0}"
+3,
+4,"{""customer"": null, ""items"": [{""sku"": ""milk"", ""n"": 1}], ""total"": 3.25}"

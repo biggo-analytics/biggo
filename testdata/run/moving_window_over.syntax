@@ -1,0 +1,5 @@
+(let back (- (call days 1) (call days 1)))
+(|>
+  (call from_rows (list (record (day: @2026-01-01))))
+  (call window (order: day) (n: (call moving_count (over: back))))
+  (call print))

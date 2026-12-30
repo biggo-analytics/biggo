@@ -1,0 +1,89 @@
+error: `moving_sum` takes a column, and either a number of rows, as in `moving_sum(x, 7)`, or a length of time, as in `moving_sum(x, over = days(7))`
+ --> check/moving_windows.bgo:7:30
+  |
+7 | t |> window(order = day, y = moving_sum(x)) |> print()
+  |                              ^^^^^^^^^^^^^
+
+error: `moving_sum` takes a column, and either a number of rows, as in `moving_sum(x, 7)`, or a length of time, as in `moving_sum(x, over = days(7))`
+ --> check/moving_windows.bgo:8:30
+  |
+8 | t |> window(order = day, y = moving_sum()) |> print()
+  |                              ^^^^^^^^^^^^
+
+error: `moving_sum` takes a column, and either a number of rows, as in `moving_sum(x, 7)`, or a length of time, as in `moving_sum(x, over = days(7))`
+ --> check/moving_windows.bgo:9:30
+  |
+9 | t |> window(order = day, y = moving_sum(x, 7, over = days(7))) |> print()
+  |                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `moving_sum` has no argument `rows`; the one it takes by name is `over`, the length of time that it looks back
+  --> check/moving_windows.bgo:10:44
+   |
+10 | t |> window(order = day, y = moving_sum(x, rows = 7)) |> print()
+   |                                            ^^^^
+
+error: the number of rows must be written as a whole number of at least 1
+  --> check/moving_windows.bgo:11:44
+   |
+11 | t |> window(order = day, y = moving_sum(x, 0)) |> print()
+   |                                            ^
+
+error: `over` is a length of time, such as `days(7)`, found int
+  --> check/moving_windows.bgo:12:51
+   |
+12 | t |> window(order = day, y = moving_sum(x, over = 7)) |> print()
+   |                                                   ^
+
+error: `over` of `moving_sum` cannot depend on a column
+  --> check/moving_windows.bgo:13:56
+   |
+13 | t |> window(order = day, y = moving_sum(x, over = days(n))) |> print()
+   |                                                        ^
+
+error: `moving_sum` needs numbers, found string
+  --> check/moving_windows.bgo:14:30
+   |
+14 | t |> window(order = day, y = moving_sum(code, over = days(7))) |> print()
+   |                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `moving_stddev` needs numbers, found string
+  --> check/moving_windows.bgo:15:30
+   |
+15 | t |> window(order = day, y = moving_stddev(code, 2)) |> print()
+   |                              ^^^^^^^^^^^^^^^^^^^^^^
+
+error: `moving_count` takes a column, and either a number of rows, as in `moving_count(x, 7)`, or a length of time, as in `moving_count(x, over = days(7))`
+  --> check/moving_windows.bgo:16:30
+   |
+16 | t |> window(order = day, y = moving_count(7)) |> print()
+   |                              ^^^^^^^^^^^^^^^
+
+error: `cumsum` does not take named arguments
+  --> check/moving_windows.bgo:17:40
+   |
+17 | t |> window(order = day, y = cumsum(x, over = days(7))) |> print()
+   |                                        ^^^^
+
+error: `over` goes by the time of the rows, and `window` has no `order`, as in `order = day`
+  --> check/moving_windows.bgo:20:17
+   |
+20 | t |> window(y = moving_sum(x, over = days(7))) |> print()
+   |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `over` goes by the time of the rows, and `code`, the first of `order`, is a string and not a date or a datetime
+  --> check/moving_windows.bgo:21:31
+   |
+21 | t |> window(order = code, y = moving_sum(x, over = days(7))) |> print()
+   |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `over` goes by the time of the rows, and `n`, the first of `order`, is an int and not a date or a datetime
+  --> check/moving_windows.bgo:22:41
+   |
+22 | t |> window(order = [desc(n), day], y = moving_sum(x, over = days(7))) |> print()
+   |                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `over` goes by the time of the rows, and `some`, the first of `order`, can be null; leave out the rows without a time first, as with `drop_nulls`
+  --> check/moving_windows.bgo:23:31
+   |
+23 | t |> window(order = some, y = moving_sum(x, over = days(7))) |> print()
+   |                               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

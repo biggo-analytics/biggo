@@ -10,13 +10,13 @@ error: `rows` cannot be negative
 5 | print(t, rows = -1)
   |                 ^^
 
-error: the only named argument of `print` is `rows`, the number of rows to show of a table, and it comes last
- --> check/output.bgo:6:7
+error: positional arguments must come before named arguments
+ --> check/output.bgo:6:17
   |
 6 | print(rows = 3, t)
-  |       ^^^^
+  |                 ^
 
-error: the only named argument of `print` is `rows`, the number of rows to show of a table, and it comes last
+error: `print` has no argument `limit`; it takes rows, decimals
  --> check/output.bgo:7:10
   |
 7 | print(t, limit = 3)
@@ -28,7 +28,7 @@ error: `to_markdown` needs a table to work on, as in `table |> to_markdown(...)`
 8 | to_markdown()
   | ^^^^^^^^^^^^^
 
-error: `to_markdown` takes only a table
+error: `to_markdown` takes a table, and can take `decimals` by name
  --> check/output.bgo:9:1
   |
 9 | to_markdown(t, 5)
@@ -40,19 +40,19 @@ error: `to_markdown` works on a table, found string
 10 | to_markdown("text")
    |             ^^^^^^
 
-error: `to_html` takes only a table
-  --> check/output.bgo:11:1
+error: `to_html` has no argument `title`; it takes decimals
+  --> check/output.bgo:11:12
    |
 11 | to_html(t, title = "x")
-   | ^^^^^^^^^^^^^^^^^^^^^^^
+   |            ^^^^^
 
-error: `write_markdown` takes a table and a file path
+error: `write_markdown` takes a table and a file path, and can take `decimals` by name
   --> check/output.bgo:12:1
    |
 12 | write_markdown(t)
    | ^^^^^^^^^^^^^^^^^
 
-error: `write_html` takes a table and a file path
+error: `write_html` takes a table and a file path, and can take `decimals` by name
   --> check/output.bgo:13:1
    |
 13 | write_html(t, "a.html", "title")

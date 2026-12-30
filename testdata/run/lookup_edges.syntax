@@ -1,0 +1,8 @@
+(let edges
+  (call map (list "10" "5") (lambda (text) (block (call to_int text)))))
+(let empty (|> (call from_rows (list (record (n: 1)))) (call where (> n 1))))
+(|> empty (call derive (range: (call cut n edges))) (call print))
+(|>
+  (call from_rows (list (record (n: 1)) (record (n: 7))))
+  (call derive (range: (call cut n edges)))
+  (call print))

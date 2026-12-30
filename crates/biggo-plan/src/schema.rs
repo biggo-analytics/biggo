@@ -148,8 +148,10 @@ pub enum Scalar {
     Duration(i64),
     /// The value times 10 to the power `scalar::DECIMAL_SCALE`.
     Decimal(i128),
-    /// The values that `in` looks through. No column holds one.
+    /// The values that `in` looks through. No column holds one, nor the one below.
     List(Arc<[Scalar]>),
+    /// The keys and values that `recode` goes by.
+    Map(Arc<[(Scalar, Scalar)]>),
 }
 
 impl fmt::Display for Scalar {
@@ -169,15 +171,36 @@ impl fmt::Display for Scalar {
             Scalar::Decimal(value) => f.write_str(&scalar::format_decimal(*value)),
             Scalar::List(items) => {
                 f.write_str("[")?;
-                for (index, item) in items.iter().enumerate() {
-                    if index > 0 {
-                        f.write_str(", ")?;
-                    }
-                    write!(f, "{item}")?;
-                }
+                first_few(f, items, |f, item| write!(f, "{item}"))?;
                 f.write_str("]")
             }
+            Scalar::Map(entries) => {
+                f.write_str("{")?;
+                first_few(f, entries, |f, (key, value)| write!(f, "{key}: {value}"))?;
+                f.write_str("}")
+            }
         }
+    }
+}
+
+/// Writes the items of a list, which a program may have made of a whole table: of many the
+/// first ones, and how many there are besides.
+fn first_few<T>(
+    f: &mut fmt::Formatter<'_>,
+    items: &[T],
+    write: impl Fn(&mut fmt::Formatter<'_>, &T) -> fmt::Result,
+) -> fmt::Result {
+    const MOST: usize = 20;
+    let shown = if items.len() > MOST { MOST / 2 } else { MOST };
+    for (index, item) in items.iter().take(shown).enumerate() {
+        if index > 0 {
+            f.write_str(", ")?;
+        }
+        write(f, item)?;
+    }
+    match items.len().saturating_sub(shown) {
+        0 => Ok(()),
+        more => write!(f, ", ... {more} more"),
     }
 }
 

@@ -17,14 +17,19 @@ use crate::{Result, execute, expr, optimize};
 type Out<'a> = &'a mut dyn FnMut(&str) -> Result<()>;
 
 /// Runs `plan` and gives `out` the text of its rows, those of a batch at once. `row` adds the
-/// text of one row, whose cells it gets as they print: empty for a null.
+/// text of one row, whose cells it gets as they print: empty for a null, and with as many
+/// `decimals` as are asked for in a number with a fraction.
 fn rows(
     plan: &Arc<Plan>,
+    decimals: Option<i64>,
     row: impl Fn(&mut String, &[&str]) + Send + Sync + 'static,
     out: Out,
 ) -> Result<()> {
     let texts = parallel(execute(&optimize(plan))?, move |batch| {
-        let columns: Result<Vec<_>> = batch.columns().iter().map(expr::to_strings).collect();
+        let columns = batch.columns().iter();
+        let columns: Result<Vec<_>> = columns
+            .map(|column| expr::shown(column, decimals))
+            .collect();
         let columns = columns?;
         let mut text = String::new();
         for index in 0..batch.num_rows() {
@@ -103,7 +108,7 @@ fn markdown_row(text: &mut String, cells: &[&str]) {
     text.push('\n');
 }
 
-fn markdown_table(plan: &Arc<Plan>, out: Out) -> Result<()> {
+fn markdown_table(plan: &Arc<Plan>, decimals: Option<i64>, out: Out) -> Result<()> {
     let schema = plan.schema();
     let names: Vec<&str> = schema.names().map(|name| &**name).collect();
     let mut head = String::new();
@@ -113,12 +118,12 @@ fn markdown_table(plan: &Arc<Plan>, out: Out) -> Result<()> {
     let rules: Vec<&str> = rules.map(|field| rule(numeric(field.ty.dtype))).collect();
     markdown_row(&mut head, &rules);
     out(&head)?;
-    rows(plan, markdown_row, out)
+    rows(plan, decimals, markdown_row, out)
 }
 
 /// Runs `plan` and writes all its rows as a Markdown table. A null is an empty cell.
-pub fn to_markdown(plan: &Arc<Plan>) -> Result<String> {
-    whole(|out| markdown_table(plan, out))
+pub fn to_markdown(plan: &Arc<Plan>, decimals: Option<i64>) -> Result<String> {
+    whole(|out| markdown_table(plan, decimals, out))
 }
 
 /// Text as it is written in HTML, where `<` and `&` would start something else.
@@ -130,7 +135,7 @@ fn html_text(text: &str) -> String {
         .replace('"', "&quot;")
 }
 
-fn html_table(plan: &Arc<Plan>, out: Out) -> Result<()> {
+fn html_table(plan: &Arc<Plan>, decimals: Option<i64>, out: Out) -> Result<()> {
     let schema: Arc<Schema> = plan.schema();
     // What marks the cells of each column.
     let marks = schema
@@ -155,14 +160,14 @@ fn html_table(plan: &Arc<Plan>, out: Out) -> Result<()> {
         }
         text.push_str("</tr>\n");
     };
-    rows(plan, row, out)?;
+    rows(plan, decimals, row, out)?;
     out("</tbody>\n</table>\n")
 }
 
 /// Runs `plan` and writes all its rows as an HTML `<table>`, to put inside a page. Cells of
 /// numbers have the class `n`. A null is an empty cell.
-pub fn to_html(plan: &Arc<Plan>) -> Result<String> {
-    whole(|out| html_table(plan, out))
+pub fn to_html(plan: &Arc<Plan>, decimals: Option<i64>) -> Result<String> {
+    whole(|out| html_table(plan, decimals, out))
 }
 
 /// How the page of `write_html` looks: a plain table that is easy to read, with numbers
@@ -176,12 +181,12 @@ th { border-bottom: 2px solid #8c959f; }
 tbody tr:hover { background: #f6f8fa; }
 ";
 
-pub fn write_markdown(plan: &Arc<Plan>, target: &Target) -> Result<()> {
-    file(target, |out| markdown_table(plan, out))
+pub fn write_markdown(plan: &Arc<Plan>, target: &Target, decimals: Option<i64>) -> Result<()> {
+    file(target, |out| markdown_table(plan, decimals, out))
 }
 
 /// Writes a table as a page that a browser opens, titled with the name of the file.
-pub fn write_html(plan: &Arc<Plan>, target: &Target) -> Result<()> {
+pub fn write_html(plan: &Arc<Plan>, target: &Target, decimals: Option<i64>) -> Result<()> {
     let path = unpacked_path(&target.path);
     let title = html_text(&path.file_stem().unwrap_or_default().to_string_lossy());
     file(target, |out| {
@@ -189,7 +194,7 @@ pub fn write_html(plan: &Arc<Plan>, target: &Target) -> Result<()> {
             "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{title}</title>\n\
              <style>\n{STYLE}</style>\n</head>\n<body>\n"
         ))?;
-        html_table(plan, out)?;
+        html_table(plan, decimals, out)?;
         out("</body>\n</html>\n")
     })
 }

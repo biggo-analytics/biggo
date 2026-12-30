@@ -1,0 +1,44 @@
+(let t
+  (call from_rows
+    (list
+      (record
+        (day: @2026-01-01)
+        (code: "a")
+        (n: 1)
+        (x: 0.5)
+        (some: (if (== 1 1) (block @2026-01-01) (block null)))))))
+(|> t (call window (order: day) (y: (call moving_sum x))) (call print))
+(|> t (call window (order: day) (y: (call moving_sum))) (call print))
+(|> t
+  (call window (order: day) (y: (call moving_sum x 7 (over: (call days 7)))))
+  (call print))
+(|> t
+  (call window (order: day) (y: (call moving_sum x (rows: 7))))
+  (call print))
+(|> t (call window (order: day) (y: (call moving_sum x 0))) (call print))
+(|> t
+  (call window (order: day) (y: (call moving_sum x (over: 7))))
+  (call print))
+(|> t
+  (call window (order: day) (y: (call moving_sum x (over: (call days n)))))
+  (call print))
+(|> t
+  (call window (order: day) (y: (call moving_sum code (over: (call days 7)))))
+  (call print))
+(|> t (call window (order: day) (y: (call moving_stddev code 2))) (call print))
+(|> t (call window (order: day) (y: (call moving_count 7))) (call print))
+(|> t
+  (call window (order: day) (y: (call cumsum x (over: (call days 7)))))
+  (call print))
+(|> t (call window (y: (call moving_sum x (over: (call days 7))))) (call print))
+(|> t
+  (call window (order: code) (y: (call moving_sum x (over: (call days 7)))))
+  (call print))
+(|> t
+  (call window
+    (order: (list (call desc n) day))
+    (y: (call moving_sum x (over: (call days 7)))))
+  (call print))
+(|> t
+  (call window (order: some) (y: (call moving_sum x (over: (call days 7)))))
+  (call print))

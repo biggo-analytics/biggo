@@ -1,0 +1,6 @@
+error: `a.` is no path into a JSON value: a name is missing; a path looks like `user.name` or `items[0].price`
+ --> run/json_get_path.bgo:4:43
+  |
+4 | from_rows([{ text: "{}" }]) |> derive(a = try_json_get(text, field)) |> print()
+  |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^
+  = in the row with text = "{}"

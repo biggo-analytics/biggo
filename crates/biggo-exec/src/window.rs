@@ -3,6 +3,7 @@
 
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -15,8 +16,8 @@ use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64
 use arrow::row::{RowConverter, Rows, SortField};
 use biggo_plan::dates::DAY;
 use biggo_plan::{
-    AggCall, BinaryOp, DataType, Expr, ExprKind, Scalar, Schema, SortKey, WindowCall, WindowFn,
-    scalar,
+    AggCall, BinaryOp, DataType, Expr, ExprKind, Reach, Scalar, Schema, SortKey, WindowCall,
+    WindowFn, scalar,
 };
 use rayon::prelude::*;
 
@@ -59,6 +60,10 @@ struct Layout {
     /// Whether each position differs from the one before it in the order columns, or starts
     /// a partition.
     new_peer: Vec<bool>,
+    /// The time of each position in the first of the order columns, in microseconds, if a
+    /// function goes by it. Where the latest come first it is negative, so that within a
+    /// partition it never goes down.
+    times: Vec<i64>,
 }
 
 impl Layout {
@@ -81,7 +86,7 @@ impl Layout {
     }
 }
 
-fn layout(new_partition: &[bool], order_changes: &[bool]) -> Layout {
+fn layout(new_partition: &[bool], order_changes: &[bool], times: Vec<i64>) -> Layout {
     let rows = new_partition.len();
     let mut partition = Vec::with_capacity(rows);
     let mut bounds = Vec::new();
@@ -99,16 +104,88 @@ fn layout(new_partition: &[bool], order_changes: &[bool]) -> Layout {
         new_peer: new_peer
             .map(|(partition, order)| *partition || *order)
             .collect(),
+        times,
     }
 }
 
-/// Where the best value is among those at each position and the `size - 1` positions before
-/// it in its partition. `order` compares the values at two positions, and `largest` says
-/// which end is the best. Nulls are passed over, and a window with nothing else has no best.
+/// The times that a column of dates or datetimes holds, in microseconds. Of the latest first
+/// they are negative.
+fn times_of(column: &ArrayRef, descending: bool) -> Result<Vec<i64>> {
+    let numbers = cast(column, &ArrowType::Int64)?;
+    let unit = match column.data_type() {
+        ArrowType::Date32 => DAY,
+        _ => 1,
+    };
+    let sign = if descending { -unit } else { unit };
+    let numbers = numbers.as_primitive::<Int64Type>().values();
+    Ok(numbers.iter().map(|n| n.saturating_mul(sign)).collect())
+}
+
+/// The positions that the functions of a moving window see from each position. They are in its
+/// partition, and neither end ever goes back within one.
+enum Frames {
+    /// The position itself and those before it, as many as this in all.
+    Rows(usize),
+    /// Those from a time on up to that of the position itself, and all that share it: where
+    /// they start, and where they end.
+    Time(Vec<(u32, u32)>),
+}
+
+impl Frames {
+    fn new(reach: &Reach<Expr>, layout: &Layout) -> Result<Frames> {
+        let over = match reach {
+            Reach::Rows(rows) => return Ok(Frames::Rows((*rows).max(1))),
+            Reach::Time(over) => match &over.kind {
+                ExprKind::Literal(Scalar::Duration(over)) => *over,
+                _ => return Err(Error::new("internal error: `over` without its value")),
+            },
+        };
+        if over <= 0 {
+            return Err(Error::new(format!(
+                "`over` is a length of time above zero, not {}",
+                scalar::format_duration(over)
+            )));
+        }
+        let times = &layout.times;
+        let (mut first, mut end) = (0, 0);
+        let frames = (0..layout.rows()).map(|position| {
+            if layout.start(position) == position {
+                (first, end) = (position, position);
+            }
+            // Times that are far apart have a difference that no int of this size holds.
+            let after = i128::from(times[position]) - i128::from(over);
+            while i128::from(times[first]) <= after {
+                first += 1;
+            }
+            while end < layout.end(position) && times[end] <= times[position] {
+                end += 1;
+            }
+            (first as u32, end as u32)
+        });
+        Ok(Frames::Time(frames.collect()))
+    }
+
+    fn at(&self, position: usize, layout: &Layout) -> Range<usize> {
+        match self {
+            Frames::Rows(size) => {
+                let first = (position + 1).saturating_sub(*size);
+                first.max(layout.start(position))..position + 1
+            }
+            Frames::Time(frames) => {
+                let (first, end) = frames[position];
+                first as usize..end as usize
+            }
+        }
+    }
+}
+
+/// Where the best value is among those that each position sees. `order` compares the values at
+/// two positions, and `largest` says which end is the best. Nulls are passed over, and a window
+/// with nothing else has no best.
 fn moving_extreme(
     values: &ArrayRef,
     layout: &Layout,
-    size: usize,
+    frames: &Frames,
     order: impl Fn(usize, usize) -> Ordering,
     largest: bool,
 ) -> UInt32Array {
@@ -119,17 +196,21 @@ fn moving_extreme(
         true => order(a, b).is_gt(),
         false => order(a, b).is_lt(),
     };
+    // The first position that has not been looked at.
+    let mut next = 0;
     let best = (0..values.len()).map(|position| {
         if layout.start(position) == position {
             candidates.clear();
+            next = position;
         }
-        let first = (position + 1)
-            .saturating_sub(size)
-            .max(layout.start(position));
-        while candidates.front().is_some_and(|&front| front < first) {
+        let frame = frames.at(position, layout);
+        while candidates.front().is_some_and(|&front| front < frame.start) {
             candidates.pop_front();
         }
-        if values.is_valid(position) {
+        for position in next..frame.end {
+            if values.is_null(position) {
+                continue;
+            }
             while candidates
                 .back()
                 .is_some_and(|&back| !beats(back, position))
@@ -138,6 +219,7 @@ fn moving_extreme(
             }
             candidates.push_back(position);
         }
+        next = next.max(frame.end);
         candidates.front().map(|&front| front as u32)
     });
     best.collect()
@@ -161,6 +243,52 @@ impl Total for f64 {
     const ZERO: f64 = 0.0;
     fn plus(self, other: f64) -> f64 {
         self + other
+    }
+}
+
+/// What the standard deviation of some values follows from: how many they are, their mean, and
+/// the sum of the squares of their distances from it.
+#[derive(Clone, Copy)]
+struct Moments {
+    count: f64,
+    mean: f64,
+    squares: f64,
+}
+
+impl Moments {
+    fn of(value: f64) -> Moments {
+        Moments {
+            count: 1.0,
+            mean: value,
+            squares: 0.0,
+        }
+    }
+
+    /// The standard deviation of a sample. One value alone has none.
+    fn deviation(self) -> Option<f64> {
+        (self.count > 1.0).then(|| (self.squares / (self.count - 1.0)).sqrt())
+    }
+}
+
+impl Total for Moments {
+    const ZERO: Moments = Moments {
+        count: 0.0,
+        mean: 0.0,
+        squares: 0.0,
+    };
+    fn plus(self, other: Moments) -> Moments {
+        if self.count == 0.0 || other.count == 0.0 {
+            return if self.count == 0.0 { other } else { self };
+        }
+        let count = self.count + other.count;
+        let apart = other.mean - self.mean;
+        Moments {
+            count,
+            mean: self.mean + apart * other.count / count,
+            squares: self.squares
+                + other.squares
+                + apart * apart * self.count * other.count / count,
+        }
     }
 }
 
@@ -212,6 +340,53 @@ fn moving_totals<T: Total>(
         }
     };
     (0..rows).map(window).collect()
+}
+
+/// The same where the windows are not of one size. A window is the end of the positions before
+/// `middle` and all from there on that it has: as above, every sum is of values in the window.
+fn framed_totals<T: Total>(
+    value: impl Fn(usize) -> Option<T>,
+    layout: &Layout,
+    frames: &Frames,
+) -> Vec<(T, u64)> {
+    const NOTHING: u64 = 0;
+    let mut to_middle = vec![(T::ZERO, NOTHING); layout.rows()];
+    let (mut middle, mut next) = (0, 0);
+    let mut after = (T::ZERO, NOTHING);
+    let window = |position: usize| {
+        if layout.start(position) == position {
+            (middle, next) = (position, position);
+            after = (T::ZERO, NOTHING);
+        }
+        let frame = frames.at(position, layout);
+        for position in next..frame.end {
+            if let Some(value) = value(position) {
+                after = (after.0.plus(value), after.1 + 1);
+            }
+        }
+        next = next.max(frame.end);
+        if frame.start > middle {
+            // What was before `middle` is out of the window. Each position comes to stand
+            // before it only once, so this takes no longer than to go through them all.
+            let mut sum = (T::ZERO, NOTHING);
+            for position in frame.clone().rev() {
+                if let Some(value) = value(position) {
+                    sum = (value.plus(sum.0), sum.1 + 1);
+                }
+                to_middle[position] = sum;
+            }
+            middle = frame.end;
+            after = (T::ZERO, NOTHING);
+        }
+        match frame.start < middle {
+            true => {
+                let (sum, count) = to_middle[frame.start];
+                (sum.plus(after.0), count + after.1)
+            }
+            false => after,
+        }
+    };
+    (0..layout.rows()).map(window).collect()
 }
 
 /// The sum and the number of the values from the start of the partition to each position.
@@ -308,13 +483,15 @@ fn totals<'a, T: Total + 'a>(
     call: &WindowCall,
     layout: &'a Layout,
     value: impl Fn(usize) -> Option<T> + 'a,
-) -> Box<dyn Iterator<Item = (T, u64)> + 'a> {
-    match call.func {
-        WindowFn::MovingSum | WindowFn::MovingAvg => {
-            Box::new(moving_totals(value, layout, call.offset).into_iter())
-        }
-        _ => Box::new(running(layout, value)),
+) -> Result<Box<dyn Iterator<Item = (T, u64)> + 'a>> {
+    if !call.func.moves() {
+        return Ok(Box::new(running(layout, value)));
     }
+    let totals = match Frames::new(&call.reach, layout)? {
+        Frames::Rows(size) => moving_totals(value, layout, size),
+        frames => framed_totals(value, layout, &frames),
+    };
+    Ok(Box::new(totals.into_iter()))
 }
 
 /// Keys that compare as the values of a column do.
@@ -345,6 +522,11 @@ fn compute(
         };
         values.clone().ok_or_else(missing)
     };
+    // How many rows away the function looks, or for `ntile` the number of groups.
+    let distance = match call.reach {
+        Reach::Rows(rows) => rows,
+        Reach::Time(_) => 1,
+    };
     Ok(match call.func {
         WindowFn::RowNumber => {
             let numbers = (0..rows).map(|position| (position - layout.start(position) + 1) as i64);
@@ -365,8 +547,8 @@ fn compute(
             let source: UInt32Array = (0..rows)
                 .map(|position| {
                     let source = match call.func {
-                        WindowFn::Lag => position.checked_sub(call.offset),
-                        _ => position.checked_add(call.offset),
+                        WindowFn::Lag => position.checked_sub(distance),
+                        _ => position.checked_add(distance),
                     };
                     let inside = |source: &usize| {
                         *source >= layout.start(position) && *source < layout.end(position)
@@ -381,7 +563,7 @@ fn compute(
             match Whole::of(&values)? {
                 Some(numbers) => {
                     // Only the sum of a window itself can overflow.
-                    let sums = totals(call, layout, |at| numbers.at(at));
+                    let sums = totals(call, layout, |at| numbers.at(at))?;
                     let sums = sums.map(|(sum, count)| (count > 0).then_some(sum));
                     whole_column(sums, values.data_type())?
                 }
@@ -389,7 +571,7 @@ fn compute(
                     let floats = values.as_primitive::<Float64Type>();
                     let sums = totals(call, layout, |at| {
                         floats.is_valid(at).then(|| floats.value(at))
-                    });
+                    })?;
                     let sums = sums.map(|(sum, count)| (count > 0).then_some(sum));
                     Arc::new(sums.collect::<Float64Array>())
                 }
@@ -399,15 +581,44 @@ fn compute(
             let values = argument()?;
             let decimal = matches!(values.data_type(), ArrowType::Decimal128(..));
             Arc::new(match Whole::of(&values)? {
-                Some(numbers) => means(totals(call, layout, |at| numbers.at(at)), |sum, count| {
+                Some(numbers) => means(totals(call, layout, |at| numbers.at(at))?, |sum, count| {
                     scalar::exact_mean(sum, count, decimal)
                 }),
                 None => {
                     let floats = values.as_primitive::<Float64Type>();
                     let value = |at| floats.is_valid(at).then(|| floats.value(at));
-                    means(totals(call, layout, value), |sum, count| sum / count as f64)
+                    means(totals(call, layout, value)?, |sum, count| {
+                        sum / count as f64
+                    })
                 }
             })
+        }
+        WindowFn::MovingStddev => {
+            let floats = cast(&argument()?, &ArrowType::Float64)?;
+            let floats = floats.as_primitive::<Float64Type>();
+            let value = |at| floats.is_valid(at).then(|| Moments::of(floats.value(at)));
+            let spreads = totals(call, layout, value)?;
+            let spreads = spreads.map(|(moments, _)| moments.deviation());
+            Arc::new(spreads.collect::<Float64Array>())
+        }
+        WindowFn::MovingCount => {
+            let frames = Frames::new(&call.reach, layout)?;
+            // How many rows are counted before each position, and at the end how many in all.
+            let mut before = Vec::with_capacity(rows + 1);
+            let mut count = 0;
+            for position in 0..rows {
+                before.push(count);
+                let counted = values
+                    .as_ref()
+                    .is_none_or(|values| values.is_valid(position));
+                count += i64::from(counted);
+            }
+            before.push(count);
+            let counts = (0..rows).map(|position| {
+                let frame = frames.at(position, layout);
+                before[frame.end] - before[frame.start]
+            });
+            Arc::new(Int64Array::from_iter_values(counts))
         }
         WindowFn::DenseRank => {
             let mut rank = 0;
@@ -435,7 +646,7 @@ fn compute(
             Arc::new(Float64Array::from_iter_values(shares))
         }
         WindowFn::Ntile => {
-            let groups = call.offset.max(1);
+            let groups = distance.max(1);
             let tiles = (0..rows).map(|position| {
                 let size = layout.end(position) - layout.start(position);
                 let index = position - layout.start(position);
@@ -491,23 +702,24 @@ fn compute(
         }
         WindowFn::MovingMin | WindowFn::MovingMax => {
             let values = argument()?;
-            let (size, largest) = (call.offset, call.func == WindowFn::MovingMax);
+            let frames = &Frames::new(&call.reach, layout)?;
+            let largest = call.func == WindowFn::MovingMax;
             let chosen = match values.data_type() {
                 ArrowType::Int64 => {
                     let ints = values.as_primitive::<Int64Type>().values();
                     let order = |a: usize, b: usize| ints[a].cmp(&ints[b]);
-                    moving_extreme(&values, layout, size, order, largest)
+                    moving_extreme(&values, layout, frames, order, largest)
                 }
                 // "Not a number" sorts above every number, as it does in `sort`.
                 ArrowType::Float64 => {
                     let floats = values.as_primitive::<Float64Type>().values();
                     let order = |a: usize, b: usize| floats[a].total_cmp(&floats[b]);
-                    moving_extreme(&values, layout, size, order, largest)
+                    moving_extreme(&values, layout, frames, order, largest)
                 }
                 _ => {
                     let keys = sort_keys(&values)?;
                     let order = |a: usize, b: usize| keys.row(a).cmp(&keys.row(b));
-                    moving_extreme(&values, layout, size, order, largest)
+                    moving_extreme(&values, layout, frames, order, largest)
                 }
             };
             take(&values, &chosen, None)?
@@ -515,7 +727,7 @@ fn compute(
         WindowFn::Diff | WindowFn::PctChange => {
             let values = argument()?;
             let earlier = |position: usize| {
-                let earlier = position.checked_sub(call.offset);
+                let earlier = position.checked_sub(distance);
                 earlier.filter(|earlier| *earlier >= layout.start(position))
             };
             let numbers = match call.func {
@@ -768,7 +980,19 @@ fn functions(
         true => vec![false; rows],
         false => changes(&order_columns, &sorted)?,
     };
-    let layout = layout(&new_partition, &order_changes);
+    let by_time = funcs
+        .iter()
+        .any(|(_, call)| matches!(call.reach, Reach::Time(_)));
+    let times = match (order_columns.first(), order.first()) {
+        (Some(column), Some(key)) if by_time => {
+            times_of(&take(column, &sorted, None)?, key.descending)?
+        }
+        (None, _) if by_time => {
+            return Err(Error::new("internal error: `over` without an order"));
+        }
+        _ => Vec::new(),
+    };
+    let layout = layout(&new_partition, &order_changes, times);
 
     // `sorted[position]` is an input row; `positions[row]` is where that row sorted to.
     let mut positions = vec![0u32; rows];

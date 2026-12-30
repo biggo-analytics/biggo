@@ -1,0 +1,95 @@
+(let sales
+  (call from_rows
+    (list
+      (record
+        (shop: "a")
+        (item: "tea")
+        (n: 2)
+        (price: 1.5)
+        (exact: 1.5d)
+        (day: @2026-01-02)
+        (card: true))
+      (record
+        (shop: "a")
+        (item: "tea")
+        (n: (- 5))
+        (price: (- 0.0))
+        (exact: 2d)
+        (day: @2026-01-01)
+        (card: false))
+      (record
+        (shop: "a")
+        (item: "milk")
+        (n: (- 5))
+        (price: 0.0)
+        (exact: 2d)
+        (day: @2026-01-01)
+        (card: false))
+      (record
+        (shop: "a")
+        (item: null)
+        (n: 2)
+        (price: 1.5)
+        (exact: null)
+        (day: @2026-01-03)
+        (card: true))
+      (record
+        (shop: "a")
+        (item: null)
+        (n: 9)
+        (price: (- 7.25))
+        (exact: null)
+        (day: @2026-01-03)
+        (card: true))
+      (record
+        (shop: "b")
+        (item: null)
+        (n: 1)
+        (price: (/ 0.0 0.0))
+        (exact: null)
+        (day: @2026-01-04)
+        (card: false))
+      (record
+        (shop: "b")
+        (item: null)
+        (n: 1)
+        (price: (/ 0.0 0.0))
+        (exact: null)
+        (day: @2026-01-04)
+        (card: true))
+      (record
+        (shop: "b")
+        (item: null)
+        (n: 0)
+        (price: 3.0)
+        (exact: null)
+        (day: @2026-01-05)
+        (card: true)))))
+(let modes
+  (|> sales
+    (call group shop)
+    (call agg
+      (item: (call mode item))
+      (n: (call mode n))
+      (price: (call mode price))
+      (exact: (call mode exact))
+      (day: (call mode day))
+      (card: (call mode card)))))
+(call print modes)
+(call print (|> modes (call columns)))
+(|> sales
+  (call agg
+    (item: (call mode item))
+    (n: (call mode n))
+    (time: (call mode (call to_datetime day)))
+    (wait: (call mode (- day @2026-01-01))))
+  (call print))
+(|> sales (call where (> n 100)) (call agg (n: (call mode n))) (call print))
+(|> sales
+  (call window (by: shop) (usual: (call mode n)))
+  (call select shop n usual)
+  (call print))
+(|> sales
+  (call group shop)
+  (call agg (n: (call mode n)) (totals: true))
+  (call print))
