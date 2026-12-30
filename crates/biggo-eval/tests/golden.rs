@@ -42,7 +42,13 @@ fn run(path: &Path, source: &str, explain: bool) -> String {
     // What is said of a file that is not there names this directory, which is elsewhere on
     // every machine.
     let shown = shown_path(folder.strip_prefix(&root).unwrap());
-    output.replace(&shown_path(folder), &shown)
+    let output = output.replace(&shown_path(folder), &shown);
+    let machine = shown_path(root.parent().unwrap());
+    assert!(
+        !output.contains(&machine),
+        "{name} prints a path of this machine:\n{output}"
+    );
+    output
 }
 
 /// Compares `actual` with the snapshot file, or rewrites the file when `BIGGO_BLESS` is set.
