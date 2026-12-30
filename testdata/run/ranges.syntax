@@ -1,0 +1,43 @@
+(|> (call date_range @2026-02-27 @2026-03-02) (call print))
+(|> (call date_range @2026-01-05 @2026-02-01 (every: "week")) (call print))
+(|> (call date_range @2026-01-31 @2026-05-31 (every: "month")) (call print))
+(|> (call date_range @2024-02-29 @2028-12-31 (every: "year")) (call print))
+(|>
+  (call date_range @2026-01-01 @2026-12-31 (every: "quarter"))
+  (call derive (q: (call quarter date)))
+  (call print))
+(|>
+  (call date_range @2026-01-01 @2026-01-31 (every: (call days 10)))
+  (call print))
+(|>
+  (call date_range @2026-01-01T06:00:00 @2026-01-02 (every: (call hours 6)))
+  (call print))
+(|>
+  (call date_range @2026-01-31T18:30:00 @2026-03-31 (every: "month"))
+  (call print))
+(let unit "day")
+(|> (call date_range @2026-02-28 @2026-02-28 (every: unit)) (call print))
+(|> (call date_range @2026-02-28 @2026-02-27) (call print))
+(type Sale {day: date, shop: string?, qty: int})
+(let sales
+  (call from_rows <Sale>
+    (list
+      (record (day: @2026-01-05) (shop: "a") (qty: 2))
+      (record (day: @2026-01-07) (shop: "b") (qty: 1))
+      (record (day: @2026-01-05) (shop: "a") (qty: 4))
+      (record (day: @2026-01-06) (shop: null) (qty: 7)))))
+(|> sales (call complete day shop) (call print))
+(|> sales
+  (call group day shop)
+  (call agg (qty: (call sum qty)))
+  (call complete (day: (call date_range @2026-01-04 @2026-01-06)) shop)
+  (call fill_nulls (qty: 0))
+  (call print))
+(|> sales (call complete (shop: (list "a" "c" "a"))) (call print))
+(|> sales
+  (call complete (day: (list @2026-01-05)) (shop: (list "b")) (qty: (list 1 2)))
+  (call print))
+(let shops (call from_rows (list (record (name: "b")) (record (name: "d")))))
+(|> sales (call complete (shop: shops)) (call count) (call print))
+(|> sales (call complete (shop: (list))) (call print))
+(|> sales (call where (> qty 100)) (call complete day shop) (call print))

@@ -251,7 +251,10 @@ pub(crate) struct ArgSrc {
 }
 
 pub(crate) struct Call<'c> {
+    /// The call, with what is piped into it.
     pub span: Span,
+    /// The call by itself, for an error that is not about the steps before it.
+    pub own: Span,
     pub name: &'c str,
     pub args: &'c [ArgSrc],
     pub type_args: &'c [TypeExpr],
@@ -2348,6 +2351,7 @@ impl<'a> Cx<'a> {
                 };
                 let call = Call {
                     span,
+                    own: ast.span(id),
                     name: &text,
                     args: &args,
                     type_args,
@@ -2396,6 +2400,7 @@ impl<'a> Cx<'a> {
         };
         let call = Call {
             span,
+            own: ast.span(id),
             name: &name,
             args: &args,
             type_args,
@@ -2528,6 +2533,10 @@ impl<'a> Cx<'a> {
     /// The column that `name` refers to inside the table operation being checked, if any.
     fn column(&self, name: Symbol) -> Option<Field> {
         let scope = self.columns.last()?;
-        scope.schema.field(self.interner.resolve(name)).cloned()
+        let mut field = scope.schema.field(self.interner.resolve(name)).cloned()?;
+        if let Mode::Agg { totals: true, .. } = scope.mode {
+            field.ty.nullable = true;
+        }
+        Some(field)
     }
 }

@@ -632,18 +632,23 @@ noted).
 | `drop_nulls(t)`, `drop_nulls(t, a, ...)` | Without the rows that have a null in any column, or in those named |
 | `fill_nulls(t, a = value, ...)` | Nulls of the named columns replaced by a value |
 | `group(t, a, k = expr, ...)` | A grouped table, to pass on to `agg` or `pivot` |
-| `agg(t, name = aggregate, ...)` | One row per group |
-| `join(a, b, on = k, how = "inner")` | Matches rows of two tables; `how`: `inner` `left` `right` `full` `semi` `anti` |
+| `agg(t, name = aggregate, ...)`, `agg(t, name = aggregate, ..., totals = true)` | One row per group, and with `totals` one for each group of groups and one for all, whose group columns are null |
+| `join(a, b, on = k, how = "inner")`, `join(a, b, on = [k, x == y])` | Matches rows of two tables, on a column of both, or on `x` of `a` and `y` of `b`; `how`: `inner` `left` `right` `full` `semi` `anti` |
+| `join(a, b, on = k, expect = "one")` | Stops the program unless each row of `a` gives exactly one row |
+| `join(a, b, on = k, asof = x >= y)` | The nearest row of `b`: for `>=` and `>` the last one whose `y` is not after `x`, for `<=` and `<` the first that is not before it |
 | `join(a, b, how = "cross")` | Every row of `a` with every row of `b` |
 | `window(t, by = k, order = k, name = fn, ...)` | Adds columns computed from neighboring rows |
 | `union(a, b, ...)` | Appends the rows of several tables; columns go by name |
 | `intersect(a, b)` | The distinct rows of `a` that are also rows of `b` |
 | `except(a, b)` | The distinct rows of `a` that are not rows of `b` |
+| `complete(t, a, b, ...)`, `complete(t, a = values, ...)` | The rows of `t`, and one for each combination of the values of the columns that it has no row for |
+| `date_range(first, last)`, `date_range(first, last, every = "month")` | A table with a column `date`: the days from the first to the last. `every` is a unit or a duration; between two datetimes it gives moments |
 | `pivot(t, column, [values], aggregate, others = "other")` | The values of `column` become columns. `others` names a column for the rows with any other value, or is `null` to leave them out; without it such a row stops the program |
 | `unpivot(t, a, b, names = "name", values = "value")` | Columns become rows |
 | `explode(t, column)`, `explode(t, column, sep)` | Splits a string that holds several values into several rows |
 | `collect(t)` | Runs the query and keeps the result in memory |
 | `count(t)` | Number of rows (`int`) |
+| `scalar(t)` | The value of a table that has one column and one row, of the type of the column |
 | `columns(t)` | The names of the columns (`list<string>`), known without running the query |
 
 ```biggo
@@ -653,7 +658,9 @@ print(sales |> count_by(product))
 print(sales |> drop_nulls(price) |> count(), sales |> fill_nulls(price = 0) |> agg(least = min(price)))
 print(sales |> sort(price, nulls = "first") |> select(product, price) |> take(2))
 print(sales |> sample(3) |> select(date, product), sales |> tail(1) |> select(date, product))
-print(columns(sales))
+print(columns(sales), scalar(sales |> agg(total = sum(qty))))
+print(date_range(@2026-01-01, @2026-02-14, every = "month"))
+print(from_rows([{ shop: "a", size: 1 }, { shop: "b", size: 2 }]) |> complete(shop, size))
 ```
 
 ```text output
@@ -688,7 +695,21 @@ print(columns(sales))
 +------------+---------+
 | 2026-03-15 | gizmo   |
 +------------+---------+
-["date", "region", "product", "qty", "price"]
+["date", "region", "product", "qty", "price"] 45
++------------+
+| date       |
++------------+
+| 2026-01-01 |
+| 2026-02-01 |
++------------+
++------+------+
+| shop | size |
++------+------+
+| a    |    1 |
+| a    |    2 |
+| b    |    1 |
+| b    |    2 |
++------+------+
 ```
 
 - `sample` picks the same rows every time, so a query gives one result. Each row gets a number
@@ -696,7 +717,8 @@ print(columns(sales))
   numbers are the sample. Give another `seed` for another sample. The rows come out in the order
   of the table. `sample(t, fraction = 0.1)` keeps each row with that chance, so the number of
   rows is only about a tenth.
-- After `drop_nulls`, the columns it looked at are no longer nullable: `price * 2` needs no `??`.
+- After `drop_nulls`, the columns it looked at are no longer nullable: `price * 2` needs no `??`. The
+  same goes for `assert_no_nulls`, [below](#output-and-checks).
 - `intersect` and `except` compare whole rows and take two nulls as equal, where `join` matches
   no null key. Their result has no repeated rows.
 - `count_by(t, a)` is `t |> group(a) |> agg(count = count()) |> sort(desc(count))`. Values that
@@ -874,12 +896,15 @@ Details: [statistics](04-tables.md#statistics)
 | `fail(message)` | Stops the program with the message as its error. It can be written where a value of any type is wanted |
 | `assert(cond)`, `assert(cond, message)` | Stops the program with an error if `cond` is not `true` |
 | `assert_eq(a, b)` | Stops the program if the two values are not equal; it can compare lists, records, maps and tables |
+| `assert_unique(t)`, `assert_unique(t, a, ...)` | The table as it is. Stops the program if two rows are the same, or have the same values in the columns named |
+| `assert_no_nulls(t)`, `assert_no_nulls(t, a, ...)` | The table as it is, with these columns no longer nullable. Stops the program if one of them has a null |
 
 ```biggo
 print("total:", 42, [1, 2], { ok: true })
 assert(1 + 1 == 2, "arithmetic is broken")
 assert_eq(map([1, 2], fn(n) { n * 2 }), [2, 4])
 assert_eq(from_rows([{ id: 1 }]) |> derive(twice = id * 2), from_rows([{ id: 1, twice: 2 }]))
+from_rows([{ id: 1, name: "Ann" }, { id: 2, name: "Bob" }]) |> assert_unique(id) |> assert_no_nulls()
 explain(from_rows([{ id: 1 }, { id: 2 }]) |> where(id > 1) |> select(id))
 ```
 
@@ -927,7 +952,8 @@ error: there is no tax rate `reduced`
 ```
 
 `fail` cannot be used in an expression over columns, where it would stop the program before any
-row is read. To stop on bad data in a table, count the bad rows and `assert` on the count:
+row is read. To stop on bad data in a table, use `assert_unique` or `assert_no_nulls`
+([Checking a table](04-tables.md#checking-a-table)), or count the bad rows and `assert` on the count:
 `assert(count(orders |> where(qty < 0)) == 0, "an order has a negative quantity")`.
 
 A result that goes into a document, a chat message or a page:

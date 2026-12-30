@@ -4,11 +4,11 @@ import "tables.bgo"
 let known = customer
   |> derive(cntrycode = left(c_phone, 2))
   |> where(cntrycode in ["13", "31", "23", "29", "30", "18", "17"])
-let usual = to_rows(known |> where(c_acctbal > 0d) |> agg(usual = mean(c_acctbal)))[0].usual ?? 0.0
+let usual = scalar(known |> where(c_acctbal > 0d) |> agg(usual = mean(c_acctbal))) ?? 0.0
 
 known
   |> where(to_float(c_acctbal) > usual)
-  |> join(orders, left_on = c_custkey, right_on = o_custkey, how = "anti")
+  |> join(orders, on = c_custkey == o_custkey, how = "anti")
   |> group(cntrycode)
   |> agg(numcust = count(), totacctbal = sum(c_acctbal))
   |> sort(cntrycode)

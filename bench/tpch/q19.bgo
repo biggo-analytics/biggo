@@ -10,7 +10,7 @@ fn wanted(brand: string, container: string, size: int, quantity: decimal) -> boo
 
 lineitem
   |> where(l_shipmode in ["AIR", "REG AIR"] and l_shipinstruct == "DELIVER IN PERSON")
-  |> join(part, left_on = l_partkey, right_on = p_partkey)
+  |> join(part, on = l_partkey == p_partkey)
   |> where(wanted(p_brand, p_container, p_size, l_quantity))
   |> agg(revenue = sum(net(l_extendedprice, l_discount)))
   |> print()

@@ -5,13 +5,12 @@ lineitem
   |> where(l_returnflag == "R")
   |> join(
     orders |> where(o_orderdate >= @1993-10-01 and o_orderdate < @1994-01-01),
-    left_on = l_orderkey,
-    right_on = o_orderkey,
+    on = l_orderkey == o_orderkey,
   )
   |> group(o_custkey)
   |> agg(revenue = sum(net(l_extendedprice, l_discount)))
-  |> join(customer, left_on = o_custkey, right_on = c_custkey)
-  |> join(nation, left_on = c_nationkey, right_on = n_nationkey)
+  |> join(customer, on = o_custkey == c_custkey)
+  |> join(nation, on = c_nationkey == n_nationkey)
   |> select(o_custkey, c_name, revenue, c_acctbal, n_name, c_address, c_phone, c_comment)
   |> sort(desc(revenue), o_custkey)
   |> take(20)

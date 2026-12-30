@@ -1,0 +1,173 @@
+error: `scalar` takes a table of one column, found {id: int, region: string, qty: int?, price: float?}; `select` picks one
+ --> check/table_checks.bgo:5:14
+  |
+5 | print(scalar(sales))
+  |              ^^^^^
+
+error: `scalar` takes only a table
+ --> check/table_checks.bgo:6:7
+  |
+6 | print(scalar(sales, id))
+  |       ^^^^^^^^^^^^^^^^^
+
+error: `scalar` works on a table, found int
+ --> check/table_checks.bgo:7:14
+  |
+7 | print(scalar(3))
+  |              ^
+
+error: expected string, found int?
+ --> check/table_checks.bgo:8:21
+  |
+8 | let total: string = scalar(sales |> agg(total = sum(qty)))
+  |                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: undefined name `qty`
+ --> check/table_checks.bgo:9:38
+  |
+9 | sales |> derive(share = qty / scalar(qty))
+  |                                      ^^^
+
+error: the table has no column `ide`; did you mean `id`?
+  --> check/table_checks.bgo:10:24
+   |
+10 | sales |> assert_unique(ide)
+   |                        ^^^
+
+error: `assert_unique` takes column names here; compute the column with `derive` first
+  --> check/table_checks.bgo:11:24
+   |
+11 | sales |> assert_unique(qty > 1)
+   |                        ^^^^^^^
+
+error: `assert_unique` does not take named arguments
+  --> check/table_checks.bgo:12:24
+   |
+12 | sales |> assert_unique(column = id)
+   |                        ^^^^^^
+
+error: `assert_unique` needs a table to work on, as in `table |> assert_unique(...)`
+  --> check/table_checks.bgo:13:1
+   |
+13 | assert_unique()
+   | ^^^^^^^^^^^^^^^
+
+error: "qty" is a string, the same for every row; for the column write `qty`, without quotes
+  --> check/table_checks.bgo:14:26
+   |
+14 | sales |> assert_no_nulls("qty")
+   |                          ^^^^^
+
+error: `assert_no_nulls` works on a table, found int
+  --> check/table_checks.bgo:15:17
+   |
+15 | assert_no_nulls(3)
+   |                 ^
+
+error: `cost` expects float for `price`, found float?
+  --> check/table_checks.bgo:18:58
+   |
+18 | sales |> assert_no_nulls(qty) |> derive(cost = cost(qty, price))
+   |                                                          ^^^^^
+
+error: `date_range` takes the first and the last day, as in `date_range(@2026-01-01, @2026-01-31)`, and `every`
+  --> check/table_checks.bgo:20:1
+   |
+20 | date_range(@2026-01-01)
+   | ^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `date_range` goes from a date to a date, found string
+  --> check/table_checks.bgo:21:25
+   |
+21 | date_range(@2026-01-01, "2026-02-01")
+   |                         ^^^^^^^^^^^^
+
+error: `date_range` takes the first and the last day, as in `date_range(@2026-01-01, @2026-01-31)`, and `every`
+  --> check/table_checks.bgo:22:38
+   |
+22 | date_range(@2026-01-01, @2026-02-01, "month")
+   |                                      ^^^^^^^
+
+error: `every` is "day", "week", "month", "quarter", "year", "hour", "minute", "second", or a duration such as `days(10)`, not "fortnight"
+  --> check/table_checks.bgo:23:46
+   |
+23 | date_range(@2026-01-01, @2026-02-01, every = "fortnight")
+   |                                              ^^^^^^^^^^^
+
+error: `every` is a unit such as "month", or a duration such as `days(10)`, found int
+  --> check/table_checks.bgo:24:46
+   |
+24 | date_range(@2026-01-01, @2026-02-01, every = 2)
+   |                                              ^
+
+error: `date_range` has no argument `step`; it takes `every`
+  --> check/table_checks.bgo:25:38
+   |
+25 | date_range(@2026-01-01, @2026-02-01, step = "day")
+   |                                      ^^^^
+
+error: `date_range` takes the first and the last day, as in `date_range(@2026-01-01, @2026-01-31)`, and `every`
+  --> check/table_checks.bgo:26:1
+   |
+26 | date_range(from = @2026-01-01, to = @2026-02-01)
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: a table<{date: date}> cannot be used in a column expression
+  --> check/table_checks.bgo:27:23
+   |
+27 | sales |> derive(day = date_range(@2026-01-01, @2026-02-01))
+   |                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `complete` takes two columns or more, whose values it combines, as in `complete(t, month, region)`, or the values of one, as in `complete(t, day = date_range(first, last))`
+  --> check/table_checks.bgo:29:1
+   |
+29 | sales |> complete()
+   | ^^^^^^^^^^^^^^^^^^^
+
+error: `complete` takes two columns or more, whose values it combines, as in `complete(t, month, region)`, or the values of one, as in `complete(t, day = date_range(first, last))`
+  --> check/table_checks.bgo:30:1
+   |
+30 | sales |> complete(region)
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: the table has no column `regin`; did you mean `region`?
+  --> check/table_checks.bgo:31:27
+   |
+31 | sales |> complete(region, regin)
+   |                           ^^^^^
+
+error: column `region` is named twice
+  --> check/table_checks.bgo:32:27
+   |
+32 | sales |> complete(region, region)
+   |                           ^^^^^^
+
+error: the table has no column `regin`; did you mean `region`?
+  --> check/table_checks.bgo:33:19
+   |
+33 | sales |> complete(regin = ["north"])
+   |                   ^^^^^
+
+error: the values of `region` are a list of string, or a table of one such column, found list<int>
+  --> check/table_checks.bgo:34:28
+   |
+34 | sales |> complete(region = [1, 2])
+   |                            ^^^^^^
+
+error: the values of `region` are a list of string, or a table of one such column, found table<{id: int, region: string, qty: int?, price: float?}>
+  --> check/table_checks.bgo:35:28
+   |
+35 | sales |> complete(region = sales)
+   |                            ^^^^^
+
+error: the values of `region` are a list of string, or a table of one such column, found string
+  --> check/table_checks.bgo:36:28
+   |
+36 | sales |> complete(region = "north")
+   |                            ^^^^^^^
+
+error: `complete` takes column names here; compute the column with `derive` first
+  --> check/table_checks.bgo:37:19
+   |
+37 | sales |> complete(region + "!", id)
+   |                   ^^^^^^^^^^^^

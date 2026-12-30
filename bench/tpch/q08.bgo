@@ -2,24 +2,18 @@
 import "tables.bgo"
 
 let asian = customer
-  |> join(nation, left_on = c_nationkey, right_on = n_nationkey)
-  |> join(
-    region |> where(r_name == "ASIA"),
-    left_on = n_regionkey,
-    right_on = r_regionkey,
-    how = "semi",
-  )
+  |> join(nation, on = c_nationkey == n_nationkey)
+  |> join(region |> where(r_name == "ASIA"), on = n_regionkey == r_regionkey, how = "semi")
 
 part
   |> where(p_type == "SMALL PLATED NICKEL")
-  |> join(lineitem, left_on = p_partkey, right_on = l_partkey)
+  |> join(lineitem, on = p_partkey == l_partkey)
   |> join(
     orders |> where(between(o_orderdate, @1995-01-01, @1996-12-31)),
-    left_on = l_orderkey,
-    right_on = o_orderkey,
+    on = l_orderkey == o_orderkey,
   )
-  |> join(asian, left_on = o_custkey, right_on = c_custkey, how = "semi")
-  |> join(supplier, left_on = l_suppkey, right_on = s_suppkey)
+  |> join(asian, on = o_custkey == c_custkey, how = "semi")
+  |> join(supplier, on = l_suppkey == s_suppkey)
   |> join(nation |> select(s_nationkey = n_nationkey, seller = n_name), on = s_nationkey)
   |> derive(volume = net(l_extendedprice, l_discount))
   |> group(o_year = year(o_orderdate))

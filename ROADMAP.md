@@ -246,19 +246,22 @@ Exists: `row_number` `rank` `dense_rank` `percent_rank` `ntile`, `lag` `lead` `d
 Exists: `where` `select` `drop` `rename` `derive` `sort` (with nulls first or last) `take` `skip`
 `tail` `sample` `distinct` `count_by` `drop_nulls` `fill_nulls` `group` + `agg` `join` (inner, left,
 right, full, semi, anti, cross) `window` `union` `intersect` `except` `pivot` `unpivot` `explode`
-`collect` `count` `columns` `describe` `histogram` `linreg` `to_rows` `from_rows`. A column that
-numbers the rows is `window(n = row_number())`.
+`collect` `count` `scalar` `columns` `describe` `histogram` `linreg` `to_rows` `from_rows`. A column
+that numbers the rows is `window(n = row_number())`.
 
 | Feature | Result | What it does | Priority |
 | --- | --- | --- | --- |
-| totals: `agg(..., totals = true)` | table | A row of subtotals for each group and a grand total | Should |
-| `date_range(first, last)`, `complete(t, a, b)` | table | Every day of a period, and every combination of values, so that gaps in data show as rows | Should |
-| checks: `assert_unique(t, a, ...)`, `assert_no_nulls(t, a, ...)` | | Stops the program when the data breaks an assumption the query relies on | Should |
-| joins on a range or an inequality, and the nearest earlier row (`asof`) | table | Prices in force on a date, the reading before an event | Later |
+| joins on a range | table | The events that fall into each interval, where intervals overlap | Later |
 | `select` by pattern or by type | table | `select(matching("^q[0-9]"))`, worked out at compile time | Later |
 | `transpose(t)` | table | Rows as columns | Later |
 
 - [x] `count_by`, `sample` (the same rows for the same seed), `tail`
+- [x] `agg(..., totals = true)`: a row for each group of groups, and one for the whole table
+- [x] `date_range` and `complete`, so that gaps in data show as rows
+- [x] `assert_unique` and `assert_no_nulls`, for what a query relies on, and `scalar` for a table of
+      one value
+- [x] Joins by a key with two names, `on = a == b`, that stop where a row has more than one partner,
+      `expect = "one"`, and that find the nearest row, `asof = day >= since`
 - [x] Cross joins, `intersect` and `except`, and `union` by column name
 - [x] `drop_nulls`, `fill_nulls`, `sort(..., nulls = "first")`, `columns`
 

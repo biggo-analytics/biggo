@@ -2,13 +2,13 @@
 import "tables.bgo"
 
 let european = supplier
-  |> join(nation, left_on = s_nationkey, right_on = n_nationkey)
-  |> join(region |> where(r_name == "EUROPE"), left_on = n_regionkey, right_on = r_regionkey)
+  |> join(nation, on = s_nationkey == n_nationkey)
+  |> join(region |> where(r_name == "EUROPE"), on = n_regionkey == r_regionkey)
 
 part
   |> where(p_size == 15 and ends_with(p_type, "BRASS"))
-  |> join(partsupp, left_on = p_partkey, right_on = ps_partkey)
-  |> join(european, left_on = ps_suppkey, right_on = s_suppkey)
+  |> join(partsupp, on = p_partkey == ps_partkey)
+  |> join(european, on = ps_suppkey == s_suppkey)
   |> window(by = p_partkey, order = ps_supplycost, place = rank())
   |> where(place == 1)
   |> select(s_acctbal, s_name, n_name, p_partkey, p_mfgr, s_address, s_phone, s_comment)

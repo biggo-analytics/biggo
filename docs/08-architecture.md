@@ -143,6 +143,8 @@ into things that already exist:
 | `pivot(c, [v1, v2], sum(x))` | `agg(v1 = sum(if c == v1 { x } else { null }), v2 = ...)`. Below it, unless the call has `others`, is a filter that calls `listed`, a function of the engine that no program can call: it stops at a value that is not in the list |
 | `linreg(t, y, x)` | `agg(slope(y, x), intercept(y, x), corr(y, x))` + `project` + taking the single row |
 | a `"right"` join | a `"left"` join with the sides swapped |
+| `complete(t, a, b)` | the distinct values of each column, `join`ed with one another by a key that is the same everywhere, then a `"full"` join with `t` |
+| `assert_no_nulls(t, a)` | a query that counts, which runs at once, and `t` with a filter that calls `present`, another function that no program can call: the types say from there on that `a` has no null, and it holds them to it |
 
 The benefit is that the optimizer and the engine do not need to know about anything new: `pivot`
 gets filter pushdown and column pruning for free, because it is an ordinary aggregate.

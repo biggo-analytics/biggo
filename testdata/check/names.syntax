@@ -23,7 +23,7 @@
 (call print
   (|> sales
     (call group region)
-    (call agg (total: (call sum qty)) (totals: true))))
+    (call agg (total: (call sum qty)) (margins: true))))
 (call print (|> sales (call agg (best: (call max (call sum qty))))))
 (call print (|> sales (call derive (total: (call sum qty)))))
 (call print (|> sales (call derive (place: (call row_number)))))

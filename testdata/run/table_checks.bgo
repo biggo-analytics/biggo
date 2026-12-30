@@ -1,0 +1,31 @@
+// What a program asks of a table before it goes on.
+type Sale = { id: int, region: string, qty: int?, price: float? }
+let sales = from_rows<Sale>([
+  { id: 1, region: "north", qty: 2, price: 1.5 },
+  { id: 2, region: "north", qty: 1, price: null },
+  { id: 3, region: "south", qty: 4, price: 3.5 },
+])
+
+// The value of a table that holds only one.
+let total = scalar(sales |> agg(total = sum(qty)))
+print(total)
+sales |> derive(share = qty / scalar(sales |> agg(sum = sum(qty)))) |> print()
+print(scalar(sales |> where(id == 2) |> select(price)))
+print(scalar(sales |> sort(desc(id)) |> take(1) |> select(region)) + "!")
+
+// Both checks give the table back, so that they stand among other steps, or alone.
+sales |> assert_unique(id)
+sales |> assert_unique()
+assert_unique(sales, region, qty)
+sales |> assert_no_nulls(id, qty) |> group(region) |> agg(total = sum(qty)) |> print()
+
+// From here on the columns have a value, so that no `?` is needed.
+fn double(n: int) -> int { n * 2 }
+sales |> assert_no_nulls(qty) |> derive(twice = double(qty)) |> print()
+let rows: list<{ id: int, region: string, qty: int, price: float? }> =
+  sales |> assert_no_nulls(qty) |> to_rows()
+print(len(rows))
+sales |> drop(price, qty) |> assert_no_nulls() |> count() |> print()
+
+// An empty table has nothing twice, and lacks nothing.
+sales |> where(id > 9) |> assert_unique() |> assert_no_nulls() |> print()

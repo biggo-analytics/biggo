@@ -7,7 +7,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use biggo_exec::{Difference, Unwritten};
-use biggo_plan::{BinaryOp, CsvOptions, Notes, Plan, Scalar, ScalarFn, scalar, shown_path, source};
+use biggo_plan::dates::Every;
+use biggo_plan::{
+    BinaryOp, ColType, CsvOptions, DataType, Field, Notes, Plan, Scalar, ScalarFn, Schema, scalar,
+    shown_path, source,
+};
 use biggo_syntax::{Diagnostic, SourceFile, Span};
 use biggo_types::hir::{Builtin, Conversion, Program};
 
@@ -541,11 +545,13 @@ impl<W: Write> Vm<W> {
                     };
                     let mut rows = Vec::with_capacity(records.len());
                     for record in records.iter() {
-                        let Value::Record(record) = record else {
-                            return self.fail(&frame, "internal error: a row that is no record");
+                        let row: Option<Vec<Scalar>> = match record {
+                            Value::Record(record) => {
+                                record.values.iter().map(Value::to_scalar).collect()
+                            }
+                            // The value of the only column.
+                            value => value.to_scalar().map(|value| vec![value]),
                         };
-                        let row: Option<Vec<Scalar>> =
-                            record.values.iter().map(Value::to_scalar).collect();
                         let Some(row) = row else {
                             return self
                                 .fail(&frame, "internal error: a row of other than scalars");
@@ -1114,6 +1120,82 @@ impl<W: Write> Vm<W> {
                 match (rows.pop(), rows.is_empty()) {
                     (Some(row), true) => Ok(row),
                     _ => self.fail(frame, "internal error: expected a table of one row"),
+                }
+            }
+            Builtin::Scalar => {
+                let plan = table(0);
+                self.before_query(frame, &plan)?;
+                // A second row is one too many, however many there are.
+                let first = Arc::new(Plan::Limit {
+                    input: plan,
+                    skip: 0,
+                    fetch: Some(2),
+                });
+                let mut rows = match biggo_exec::to_rows(&first) {
+                    Ok(rows) => rows,
+                    Err(err) => return self.refuse(frame, err),
+                };
+                let value = rows.pop().and_then(|mut row| row.pop());
+                match (value, rows.is_empty()) {
+                    (Some(value), true) => Ok(Value::from_scalar(value)),
+                    (None, _) => self.fail(
+                        frame,
+                        "`scalar` takes a table of one row, and this one has none",
+                    ),
+                    (Some(_), false) => self.fail(
+                        frame,
+                        "`scalar` takes a table of one row, and this one has more",
+                    ),
+                }
+            }
+            Builtin::AssertUnique | Builtin::AssertNoNulls => {
+                let found = table(1);
+                if self.explain {
+                    let text = explanation(&found);
+                    self.write(frame, &text)?;
+                    return Ok(args[0].clone());
+                }
+                self.flush(frame)?;
+                let checked = match builtin {
+                    Builtin::AssertUnique => biggo_exec::check_unique(&found),
+                    _ => biggo_exec::check_no_nulls(&found, &table(2)),
+                };
+                match checked {
+                    Ok(()) => Ok(args[0].clone()),
+                    Err(err) => self.refuse(frame, err),
+                }
+            }
+            Builtin::DateRange => {
+                let (first, last, whole_days) = match (&args[0], &args[1]) {
+                    (Value::Date(first), Value::Date(last)) => {
+                        let start = |day: &i32| i64::from(*day) * MICROS_PER_DAY;
+                        (start(first), start(last), true)
+                    }
+                    (Value::DateTime(first), Value::DateTime(last)) => (*first, *last, false),
+                    _ => unreachable!("the checker passes two dates or two datetimes here"),
+                };
+                let every = match &args[2] {
+                    Value::Str(unit) => Every::named(unit),
+                    Value::Duration(micros) => Ok(Every::Micros(*micros)),
+                    other => unreachable!("the checker passes a unit here, not {other}"),
+                };
+                let moments = match every.and_then(|every| every.range(first, last, whole_days)) {
+                    Ok(moments) => moments,
+                    Err(message) => return self.fail(frame, message),
+                };
+                let value = |moment: i64| match whole_days {
+                    true => Scalar::Date(moment.div_euclid(MICROS_PER_DAY) as i32),
+                    false => Scalar::DateTime(moment),
+                };
+                let dtype = match whole_days {
+                    true => DataType::Date,
+                    false => DataType::DateTime,
+                };
+                let schema = Schema::new(vec![Field::new("date", ColType::required(dtype))]);
+                let values = moments.into_iter().map(value).collect();
+                match biggo_exec::from_column(&Arc::new(schema), values) {
+                    Ok(table) => Ok(Value::Table(Arc::new(table))),
+                    Err(err) => self.refuse(frame, err),
                 }
             }
             Builtin::Describe | Builtin::Histogram => {

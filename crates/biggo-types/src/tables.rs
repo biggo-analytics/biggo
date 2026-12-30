@@ -5,42 +5,47 @@ use std::sync::Arc;
 
 use biggo_plan::{
     self as plan, AggCall, AggFn, ColType, DataType, Field, JoinColumn, JoinKind, Origin, Scalar,
-    ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn,
+    ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, dates::Every,
 };
 use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp};
 
 use crate::check::{Call, Cx, coerce};
-use crate::hir::{Expr, ExprKind};
+use crate::hir::{Builtin, Expr, ExprKind};
+use crate::names;
 use crate::ty::Type;
 use crate::verbs::pass_through;
 
 /// The largest number that `hash` gives, as a float, for turning one into a share.
 const HASH_RANGE: f64 = 9.223372036854776e18;
 
-fn column(field: &Field) -> plan::Expr {
+pub(crate) fn column(field: &Field) -> plan::Expr {
     plan::Expr::column(field.name.clone(), field.ty)
 }
 
-fn call(func: ScalarFn, args: Vec<plan::Expr>, ty: ColType) -> plan::Expr {
+pub(crate) fn call(func: ScalarFn, args: Vec<plan::Expr>, ty: ColType) -> plan::Expr {
     plan::Expr::new(plan::ExprKind::Call(func, args), ty)
 }
 
-fn binary(op: BinaryOp, left: plan::Expr, right: plan::Expr, ty: ColType) -> plan::Expr {
+pub(crate) fn binary(op: BinaryOp, left: plan::Expr, right: plan::Expr, ty: ColType) -> plan::Expr {
     plan::Expr::new(
         plan::ExprKind::Binary(op, Box::new(left), Box::new(right)),
         ty,
     )
 }
 
-fn truth() -> ColType {
+pub(crate) fn truth() -> ColType {
     ColType::required(DataType::Bool)
+}
+
+/// A test that a column has no value.
+pub(crate) fn is_null(field: &Field) -> plan::Expr {
+    call(ScalarFn::IsNull, vec![column(field)], truth())
 }
 
 /// A test that a column has a value.
 fn present(field: &Field) -> plan::Expr {
-    let missing = call(ScalarFn::IsNull, vec![column(field)], truth());
-    plan::Expr::new(plan::ExprKind::Not(Box::new(missing)), truth())
+    plan::Expr::new(plan::ExprKind::Not(Box::new(is_null(field))), truth())
 }
 
 /// A value of a type that stands in for null where two nulls are to count as equal.
@@ -101,6 +106,7 @@ impl Cx<'_> {
         };
         let aggregate = TableOp::Aggregate {
             aggs: vec![("count".into(), rows)],
+            totals: false,
             schema: counted.clone(),
         };
         let table = self.table(
@@ -121,7 +127,7 @@ impl Cx<'_> {
     }
 
     /// The columns that a call names after its table, or every column if it names none.
-    fn named_or_all(&mut self, call: &Call, schema: &Schema) -> Option<Vec<Field>> {
+    pub(crate) fn named_or_all(&mut self, call: &Call, schema: &Schema) -> Option<Vec<Field>> {
         if !self.all_positional(call, call.args) {
             return None;
         }
@@ -282,8 +288,7 @@ impl Cx<'_> {
                 on.push((column(field), column(other)));
                 continue;
             }
-            let missing = |field: &Field| call_is_null(field);
-            on.push((missing(field), missing(other)));
+            on.push((is_null(field), is_null(other)));
             let filled = ColType::required(field.ty.dtype);
             let stand_in = || plan::Expr::literal(blank(field.ty.dtype), filled);
             let valued = |field: &Field| match field.ty.nullable {
@@ -302,6 +307,8 @@ impl Cx<'_> {
                 JoinKind::Anti
             },
             on,
+            asof: None,
+            once: None,
             columns: columns.collect(),
             schema: left_schema.clone(),
         };
@@ -479,10 +486,232 @@ impl Cx<'_> {
             _ => self.error(call.span, usage),
         }
     }
-}
 
-fn call_is_null(field: &Field) -> plan::Expr {
-    call(ScalarFn::IsNull, vec![column(field)], truth())
+    /// `date_range(first, last)`, and with `every = "month"` or `every = hours(6)`: a table of
+    /// the days or the moments from the first to the last.
+    pub(crate) fn verb_date_range(&mut self, call: &Call) -> Expr {
+        let usage = "`date_range` takes the first and the last day, as in \
+                     `date_range(@2026-01-01, @2026-01-31)`, and `every`";
+        let [first, last, options @ ..] = call.args else {
+            return self.error(call.span, usage);
+        };
+        if first.name.is_some() || last.name.is_some() {
+            return self.error(call.span, usage);
+        }
+        let mut every = Expr::new(ExprKind::Str("day".into()), Type::Str, call.span);
+        for option in options {
+            let known = option.name.map(|name| (self.text(name.name), name.span));
+            match known {
+                Some((name, _)) if &*name == "every" => every = self.plain(option.value),
+                Some((name, span)) => {
+                    let message =
+                        format!("`date_range` has no argument `{name}`; it takes `every`");
+                    return self.error(span, message);
+                }
+                None => return self.error(self.ast.span(option.value), usage),
+            }
+        }
+        let (first, last) = (self.plain(first.value), self.plain(last.value));
+        // A day and a moment give moments, from the midnight that the day begins with.
+        let ty = match (&first.ty, &last.ty) {
+            (Type::Date, Type::Date) => Type::Date,
+            _ => Type::DateTime,
+        };
+        let mut args = Vec::with_capacity(3);
+        for end in [first, last] {
+            match coerce(end, &ty) {
+                Ok(end) => args.push(end),
+                Err(end) if end.ty.is_error() => return Expr::error(call.span),
+                Err(end) => {
+                    let message =
+                        format!("`date_range` goes from a date to a date, found {}", end.ty);
+                    return self.error(end.span, message);
+                }
+            }
+        }
+        let wrong = match (&every.kind, &every.ty) {
+            (_, Type::Error) => return Expr::error(call.span),
+            (ExprKind::Str(unit), _) => Every::named(unit).err(),
+            (_, Type::Str | Type::Duration) => None,
+            (_, other) => Some(format!(
+                "`every` is a unit such as \"month\", or a duration such as `days(10)`, found {other}"
+            )),
+        };
+        if let Some(message) = wrong {
+            return self.error(every.span, message);
+        }
+        args.push(every);
+        let dtype = match ty {
+            Type::Date => DataType::Date,
+            _ => DataType::DateTime,
+        };
+        let schema = Schema::new(vec![Field::new("date", ColType::required(dtype))]);
+        let kind = ExprKind::Builtin(Builtin::DateRange, args);
+        Expr::new(kind, Type::Table(Arc::new(schema)), call.span)
+    }
+
+    /// The different values of the only column of `table`, without null, as a column `name`.
+    fn values_of(&mut self, span: Span, table: Expr, from: &Field, name: &Arc<str>) -> Expr {
+        let one = |field: &Field| Arc::new(Schema::new(vec![field.clone()]));
+        let kept = match from.ty.nullable {
+            true => {
+                let filter = TableOp::Filter {
+                    predicate: present(from),
+                };
+                let schema = match &table.ty {
+                    Type::Table(schema) => schema.clone(),
+                    _ => one(from),
+                };
+                self.table(span, filter, vec![table], Vec::new(), schema)
+            }
+            false => table,
+        };
+        let ty = ColType::required(from.ty.dtype);
+        let value = plan::Expr::column(from.name.clone(), ty);
+        let named = self.project(span, kept, vec![(name.clone(), value)], Vec::new());
+        self.distinct_rows(span, named, one(&Field::new(name.clone(), ty)))
+    }
+
+    /// `complete(t, a, b)`: the rows of a table, and one for every combination of the values of
+    /// `a` and `b` that it has no row for. `a = values` says which values there are.
+    pub(crate) fn verb_complete(&mut self, call: &Call) -> Expr {
+        let Some((input, schema)) = self.table_arg(call, 0) else {
+            return Expr::error(call.span);
+        };
+        // The table is read for its values and for its rows.
+        let ty = input.ty.clone();
+        let collected = ExprKind::Builtin(Builtin::Collect, vec![input]);
+        let (held, input) = self.held(Expr::new(collected, ty, call.span));
+
+        let mut keys: Vec<Field> = Vec::new();
+        let mut values: Vec<Expr> = Vec::new();
+        let mut given = false;
+        for arg in &call.args[1..] {
+            let span = self.ast.span(arg.value);
+            let (field, of_key) = match arg.name {
+                None => {
+                    let Some(field) = self.column_name(call, &schema, arg.value) else {
+                        return Expr::error(call.span);
+                    };
+                    let of_key = self.values_of(span, input.clone(), &field, &field.name);
+                    (field, of_key)
+                }
+                Some(name) => {
+                    let text = self.text(name.name);
+                    let Some(field) = schema.field(&text).cloned() else {
+                        let message = names::no_column(&text, &schema);
+                        return self.error(name.span, message);
+                    };
+                    given = true;
+                    let listed = self.plain(arg.value);
+                    let Some(of_key) = self.listed_values(listed, &field) else {
+                        return Expr::error(call.span);
+                    };
+                    (field, of_key)
+                }
+            };
+            if keys.iter().any(|key| key.name == field.name) {
+                return self.error(span, format!("column `{}` is named twice", field.name));
+            }
+            keys.push(field);
+            values.push(of_key);
+        }
+        if keys.len() < 2 && !given {
+            let message = "`complete` takes two columns or more, whose values it combines, as in \
+                           `complete(t, month, region)`, or the values of one, as in \
+                           `complete(t, day = date_range(first, last))`";
+            return self.error(call.span, message);
+        }
+
+        // Every combination of the values, in the order of the values of the first column.
+        let schema_of = |keys: &[Field]| {
+            let required =
+                |key: &Field| Field::new(key.name.clone(), ColType::required(key.ty.dtype));
+            Schema::new(keys.iter().map(required).collect())
+        };
+        let mut values = values.into_iter();
+        let mut all = values.next().expect("there is a key");
+        for (index, of_key) in values.enumerate() {
+            let (left, right) = (
+                schema_of(&keys[..index + 1]),
+                schema_of(&keys[index + 1..][..1]),
+            );
+            all = self.cross_join(call.span, (all, &left), (of_key, &right));
+        }
+
+        // A row whose key is null, or is not among the values, comes after them.
+        let is_key = |field: &Field| keys.iter().any(|key| key.name == field.name);
+        let columns = schema.fields.iter().map(|field| {
+            let name = field.name.clone();
+            let column = match is_key(field) {
+                true => JoinColumn::Key(name.clone(), name.clone()),
+                false => JoinColumn::Right(name.clone()),
+            };
+            (name, column)
+        });
+        let columns = columns.collect();
+        let fields = schema.fields.iter().map(|field| {
+            let nullable = field.ty.nullable || !is_key(field);
+            Field::new(field.name.clone(), ColType::new(field.ty.dtype, nullable))
+        });
+        let schema = Arc::new(Schema::new(fields.collect()));
+        let on = keys.iter().map(|key| {
+            let value = plan::Expr::column(key.name.clone(), ColType::required(key.ty.dtype));
+            (value, column(key))
+        });
+        let op = TableOp::Join {
+            kind: JoinKind::Full,
+            on: on.collect(),
+            asof: None,
+            once: None,
+            columns,
+            schema: schema.clone(),
+        };
+        let result = self.table(call.span, op, vec![all, input], Vec::new(), schema);
+        result.holding(held)
+    }
+
+    /// The values that a call of `complete` gives for the column `field`: those of a list, or of
+    /// a table of one column.
+    fn listed_values(&mut self, listed: Expr, field: &Field) -> Option<Expr> {
+        let span = listed.span;
+        let of_type = Type::from_col(ColType::required(field.ty.dtype));
+        let wrong = |found: &Type| {
+            format!(
+                "the values of `{}` are a list of {of_type}, or a table of one such column, found \
+                 {found}",
+                field.name
+            )
+        };
+        match &listed.ty {
+            Type::Error => None,
+            Type::Table(schema) => match &schema.fields[..] {
+                [only] if only.ty.dtype == field.ty.dtype => {
+                    let only = only.clone();
+                    Some(self.values_of(span, listed, &only, &field.name))
+                }
+                _ => {
+                    self.error(span, wrong(&listed.ty));
+                    None
+                }
+            },
+            _ => {
+                let list = Type::List(Box::new(of_type.clone()));
+                let listed = match coerce(listed, &list) {
+                    Ok(listed) => listed,
+                    Err(listed) => {
+                        self.error(span, wrong(&listed.ty));
+                        return None;
+                    }
+                };
+                let only = Field::new(field.name.clone(), ColType::required(field.ty.dtype));
+                let schema = Arc::new(Schema::new(vec![only.clone()]));
+                let kind = ExprKind::Builtin(Builtin::FromRows, vec![listed]);
+                let table = Expr::new(kind, Type::Table(schema), span);
+                Some(self.values_of(span, table, &only, &field.name))
+            }
+        }
+    }
 }
 
 /// The scattered number of a row: `hash` of its row number, with a seed.

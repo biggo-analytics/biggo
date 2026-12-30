@@ -5,12 +5,12 @@
 use std::sync::Arc;
 
 use biggo_plan::{
-    self as plan, AggCall, AggFn, ColType, CsvOptions, DataType, Extra, Field, Format, JoinColumn,
-    JoinKind, Origin, ReadOptions, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall,
-    WindowFn, Zone, dates, source, text,
+    self as plan, AggCall, AggFn, ColType, CsvOptions, DataType, Extra, Field, Format, Origin,
+    ReadOptions, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, Zone, dates,
+    source, text,
 };
+use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp, Date, ExprId};
-use biggo_syntax::{Name, Span};
 
 use crate::check::{ArgSrc, Call, Cx, FnHint, NameKind, Named, Place, coerce};
 use crate::guards::When;
@@ -29,13 +29,14 @@ pub(crate) enum Mode {
     /// The expression is computed for each row.
     Row,
     /// The expression is computed for each group and may call aggregate functions. `grouped`
-    /// says whether there are group columns, which guarantees that a group has rows.
-    Agg { grouped: bool },
+    /// says whether there are group columns, which guarantees that a group has rows. `totals`
+    /// says that there are groups of all rows, or all of a region, whose group columns are null.
+    Agg { grouped: bool, totals: bool },
     /// The expression is computed for each row and may call window functions.
     Window,
 }
 
-const VERBS: [&str; 87] = [
+const VERBS: [&str; 92] = [
     "print",
     "read_csv",
     "read_parquet",
@@ -78,6 +79,11 @@ const VERBS: [&str; 87] = [
     "assert",
     "fail",
     "assert_eq",
+    "assert_unique",
+    "assert_no_nulls",
+    "scalar",
+    "date_range",
+    "complete",
     "args",
     "env",
     "split",
@@ -462,6 +468,10 @@ impl Cx<'_> {
             let message = format!("`{}` does not take type arguments", call.name);
             return Some(self.error(first.span, message));
         }
+        if let Some(again) = self.given_again(call) {
+            let message = format!("`{}` is given twice", self.text(again.name));
+            return Some(self.error(again.span, message));
+        }
         if let Some(result) = self.list_call(call) {
             return Some(result);
         }
@@ -518,6 +528,11 @@ impl Cx<'_> {
             "intersect" | "except" => self.verb_set(call),
             "sample" => self.verb_sample(call),
             "tail" => self.verb_tail(call),
+            "scalar" => self.verb_scalar(call),
+            "assert_unique" => self.verb_assert_unique(call),
+            "assert_no_nulls" => self.verb_assert_no_nulls(call),
+            "date_range" => self.verb_date_range(call),
+            "complete" => self.verb_complete(call),
             "desc" | "asc" => {
                 let message = format!(
                     "`{0}` marks a sort key, as in `sort({0}(x))`; it is not a function",
@@ -531,7 +546,7 @@ impl Cx<'_> {
                 }
                 let func = WindowFn::from_name(name)?;
                 match (self.columns.last().map(|scope| scope.mode), func) {
-                    (Some(Mode::Agg { grouped }), WindowFn::Agg(agg)) => {
+                    (Some(Mode::Agg { grouped, .. }), WindowFn::Agg(agg)) => {
                         self.agg_call(agg, grouped, call)
                     }
                     (Some(Mode::Window), func) => self.window_call(func, call),
@@ -551,6 +566,29 @@ impl Cx<'_> {
             result.ty = ty.clone();
         }
         Some(result)
+    }
+
+    /// The first argument of a call of a built-in whose name an earlier one has. Where the
+    /// names are those of columns, only the options among them count here.
+    fn given_again(&self, call: &Call) -> Option<ast::Ident> {
+        let options: Option<&[&str]> = match call.name {
+            "derive" | "select" | "rename" | "group" | "fill_nulls" | "complete" => return None,
+            "agg" => Some(&["totals"]),
+            "window" => Some(&["by", "order"]),
+            _ => None,
+        };
+        let mut given: Vec<Arc<str>> = Vec::new();
+        for name in call.args.iter().filter_map(|arg| arg.name) {
+            let text = self.text(name.name);
+            if options.is_some_and(|options| !options.contains(&&*text)) {
+                continue;
+            }
+            if given.contains(&text) {
+                return Some(name);
+            }
+            given.push(text);
+        }
+        None
     }
 
     /// Reports an aggregate or a window function where there are no rows for it.
@@ -703,28 +741,26 @@ impl Cx<'_> {
             self.error(span, message);
             return None;
         };
-        if self.asked_at(span) {
-            match &mut self.names {
-                // The key of a join is a column of both of its tables.
-                Some(found) => found
-                    .names
-                    .retain(|named| schema.field(&named.name).is_some()),
-                None => {
-                    let columns = schema.fields.iter().map(|field| Named {
-                        name: field.name.clone(),
-                        kind: NameKind::Column,
-                        ty: Type::from_col(field.ty),
-                    });
-                    self.offer(Place::Member, columns.collect());
-                }
-            }
-        }
+        self.offer_columns(span, schema);
         let text = self.text(*name);
         let field = schema.field(&text).cloned();
         if field.is_none() {
             self.error(span, names::no_column(&text, schema));
         }
         field
+    }
+
+    /// Keeps the columns of `schema` as what can be written at `span`, if that is the place
+    /// asked for.
+    pub(crate) fn offer_columns(&mut self, span: Span, schema: &Schema) {
+        if self.asked_at(span) && self.names.is_none() {
+            let columns = schema.fields.iter().map(|field| Named {
+                name: field.name.clone(),
+                kind: NameKind::Column,
+                ty: Type::from_col(field.ty),
+            });
+            self.offer(Place::Member, columns.collect());
+        }
     }
 
     pub(crate) fn plan_expr(&mut self, expr: Expr, params: &mut Vec<Expr>) -> Option<plan::Expr> {
@@ -1432,10 +1468,6 @@ impl Cx<'_> {
                 self.error(name.span, message);
                 return None;
             };
-            if given.iter().any(|(name, _)| *name == option.name) {
-                self.error(name.span, format!("`{written}` is given twice"));
-                return None;
-            }
             let value = self.scalar_arg(arg.value, (option.ty)(), option.what)?;
             // A value that is written out is checked now. Any other is checked when the
             // program runs.
@@ -1604,6 +1636,7 @@ impl Cx<'_> {
         let schema = Arc::new(Schema::new(fields.collect()));
         let op = TableOp::Aggregate {
             aggs,
+            totals: false,
             schema: schema.clone(),
         };
         let fitted = self.table(call.span, op, vec![input], params, schema);
@@ -1925,6 +1958,7 @@ impl Cx<'_> {
 
         let mode = Mode::Agg {
             grouped: !keys.is_empty(),
+            totals: false,
         };
         let unnamed = wanted.iter().filter(|arg| arg.name.is_none()).count();
         if unnamed > 1 || (unnamed == 1 && wanted.len() > 1) {
@@ -2017,6 +2051,7 @@ impl Cx<'_> {
         let schema = Arc::new(Schema::new(fields));
         let op = TableOp::Aggregate {
             aggs,
+            totals: false,
             schema: schema.clone(),
         };
         self.table(call.span, op, vec![input], params, schema)
@@ -2153,6 +2188,7 @@ impl Cx<'_> {
             return Expr::error(call.span);
         };
         let mut columns: Vec<_> = schema.fields.iter().map(pass_through).collect();
+        let mut renamed = Vec::new();
         for arg in &call.args[1..] {
             let Some(new_name) = arg.name else {
                 let span = self.ast.span(arg.value);
@@ -2162,6 +2198,16 @@ impl Cx<'_> {
                 return Expr::error(call.span);
             };
             let index = schema.index_of(&old.name).expect("column_name found it");
+            if renamed.contains(&index) {
+                let message = format!(
+                    "column `{0}` is renamed twice; `derive({1} = {2})` makes a second one of it",
+                    old.name,
+                    plan::Name(&self.text(new_name.name)),
+                    plan::Name(&old.name)
+                );
+                return self.error(self.ast.span(arg.value), message);
+            }
+            renamed.push(index);
             columns[index].0 = self.text(new_name.name);
         }
         for (index, (name, _)) in columns.iter().enumerate() {
@@ -2363,6 +2409,7 @@ impl Cx<'_> {
         );
         let op = TableOp::Aggregate {
             aggs: Vec::new(),
+            totals: false,
             schema: schema.clone(),
         };
         self.table(span, op, vec![grouped], Vec::new(), schema)
@@ -2444,6 +2491,46 @@ impl Cx<'_> {
         Expr::new(ExprKind::Table(Box::new(table)), ty, call.span)
     }
 
+    /// Whether `agg` is given `totals = true`, and its other arguments, which are the columns of
+    /// the result. An aggregate called `totals` is one of them.
+    fn asks_for_totals(&mut self, call: &Call, keys: &[Field]) -> Option<(bool, Vec<ArgSrc>)> {
+        let mut columns = call.args[1..].to_vec();
+        let named = |arg: &ArgSrc| {
+            arg.name
+                .is_some_and(|name| &*self.text(name.name) == "totals")
+        };
+        let asked = columns.iter().position(named);
+        let written = asked.and_then(|index| match self.ast.expr(columns[index].value) {
+            ast::Expr::Bool(value) => Some((index, *value)),
+            _ => None,
+        });
+        let Some((index, totals)) = written else {
+            return Some((false, columns));
+        };
+        let span = self.ast.span(columns.remove(index).value);
+        if !totals {
+            return Some((false, columns));
+        }
+        if keys.is_empty() {
+            let message = "`totals` adds up the groups, and there are none here; `group` comes \
+                           before, as in `t |> group(region) |> agg(total = sum(x), totals = true)`";
+            self.error(span, message);
+            return None;
+        }
+        if let Some(key) = keys.iter().find(|key| key.ty.nullable) {
+            let name = plan::Name(&key.name);
+            let message = format!(
+                "the group column `{}` can be null, which is what `totals = true` writes for all \
+                 of its values together; give the nulls a value of their own first, as in \
+                 `group({name} = {name} ?? ...)`",
+                key.name
+            );
+            self.error(span, message);
+            return None;
+        }
+        Some((true, columns))
+    }
+
     fn verb_agg(&mut self, call: &Call) -> Expr {
         let Some(first) = call.args.first().filter(|arg| arg.name.is_none()) else {
             let message =
@@ -2451,7 +2538,7 @@ impl Cx<'_> {
             return self.error(call.span, message);
         };
         let input = self.plain(first.value);
-        let (input_schema, keys) = match &input.ty {
+        let (input_schema, mut keys) = match &input.ty {
             Type::Grouped(grouped) => (grouped.input.clone(), grouped.keys.clone()),
             Type::Table(schema) => (schema.clone(), Vec::new()),
             Type::Error => return Expr::error(call.span),
@@ -2469,16 +2556,20 @@ impl Cx<'_> {
             }
         }
         let scope = Arc::new(scope);
+        let Some((totals, columns)) = self.asks_for_totals(call, &keys) else {
+            return Expr::error(call.span);
+        };
         let mode = Mode::Agg {
             grouped: !keys.is_empty(),
+            totals,
         };
-        let reserved = self.reserved_names(&scope, &call.args[1..]);
+        let reserved = self.reserved_names(&scope, &columns);
         let taken = |name: &str| reserved.iter().any(|reserved| &**reserved == name);
 
         let (mut aggs, mut no_windows, mut params) = (Vec::new(), Vec::new(), Vec::new());
         let mut outputs: Vec<(Arc<str>, Expr)> = Vec::new();
         let mut failed = false;
-        for arg in &call.args[1..] {
+        for arg in &columns {
             let Some(name) = arg.name else {
                 let span = self.ast.span(arg.value);
                 self.error(
@@ -2511,7 +2602,6 @@ impl Cx<'_> {
                     | "order"
                     | "order_by"
                     | "sort"
-                    | "totals"
                     | "margins"
                     | "dropna"
                     | "as_index"
@@ -2525,6 +2615,13 @@ impl Cx<'_> {
                      this one would be the same in every row"
                 );
                 self.error(name.span, message);
+                failed = true;
+                continue;
+            }
+            if &*text == "totals" && expr.find_column_use().is_none() {
+                let message = "`totals` is written out as `true` or `false`, for the columns of \
+                               the result depend on it";
+                self.error(expr.span, message);
                 failed = true;
                 continue;
             }
@@ -2566,6 +2663,10 @@ impl Cx<'_> {
             return self.error(call.span, message);
         }
 
+        // In a row of totals, the group columns that it sums over are null.
+        for key in &mut keys {
+            key.ty.nullable |= totals;
+        }
         let mut fields = keys.clone();
         fields.extend(
             aggs.iter()
@@ -2574,6 +2675,7 @@ impl Cx<'_> {
         let schema = Arc::new(Schema::new(fields));
         let op = TableOp::Aggregate {
             aggs,
+            totals,
             schema: schema.clone(),
         };
         let aggregate = self.table(call.span, op, vec![input], params, schema.clone());
@@ -2703,7 +2805,7 @@ impl Cx<'_> {
             None => None,
         };
         let (kind, ty) = match self.columns.last().map(|scope| scope.mode) {
-            Some(Mode::Agg { grouped }) => {
+            Some(Mode::Agg { grouped, .. }) => {
                 let kind = ExprKind::Agg(func, arg.into_iter().collect());
                 (kind, agg_type(func, ty, None, grouped))
             }
@@ -2944,7 +3046,7 @@ impl Cx<'_> {
     }
 
     /// The expressions of an argument that is one item or a list of them.
-    fn one_or_many(&self, value: ExprId) -> Vec<ExprId> {
+    pub(crate) fn one_or_many(&self, value: ExprId) -> Vec<ExprId> {
         match self.ast.expr(value) {
             ast::Expr::List(items) => items.clone(),
             _ => vec![value],
@@ -3062,288 +3164,17 @@ impl Cx<'_> {
     }
 
     /// The key columns named by a join argument: one name or a list of names.
-    fn key_columns(&mut self, call: &Call, schema: &Schema, value: ExprId) -> Option<Vec<Field>> {
+    pub(crate) fn key_columns(
+        &mut self,
+        call: &Call,
+        schema: &Schema,
+        value: ExprId,
+    ) -> Option<Vec<Field>> {
         let mut keys = Vec::new();
         for value in self.one_or_many(value) {
             keys.push(self.column_name(call, schema, value)?);
         }
         Some(keys)
-    }
-
-    /// What is wrong with the `on` of a join, if it is something other than the names of
-    /// columns that both tables have: which part of it, and what to write.
-    fn unshared(&self, on: ExprId, left: &Schema, right: &Schema) -> Option<(ExprId, String)> {
-        let (mut pairs, mut compared) = (Vec::new(), false);
-        for value in self.one_or_many(on) {
-            let message = match self.ast.expr(value) {
-                // Whoever is about to write the name wants to see those that there are.
-                ast::Expr::Name(_) if self.asked_at(self.ast.span(value)) => return None,
-                ast::Expr::Name(name) => {
-                    let name = self.text(*name);
-                    pairs.push((name.clone(), name.clone()));
-                    let all = |schema: &Schema| schema.names().cloned().collect::<Vec<_>>();
-                    let (which, are, names) = match (left.field(&name), right.field(&name)) {
-                        (Some(_), Some(_)) => continue,
-                        (Some(_), None) => ("the right one has no", "its columns are", all(right)),
-                        (None, Some(_)) => ("the left one has no", "its columns are", all(left)),
-                        (None, None) => {
-                            let mut shared = all(left);
-                            shared.retain(|name| right.field(name).is_some());
-                            ("neither has a", "both have", shared)
-                        }
-                    };
-                    let names: Vec<&str> = names.iter().map(|name| &**name).collect();
-                    let instead = names::instead(&name, are, names.into_iter());
-                    format!(
-                        "`on` names a column of both tables, as `left_on` and `right_on` do for \
-                         a key with two names, and {which} column `{name}`{instead}"
-                    )
-                }
-                ast::Expr::Binary { .. } if self.equal_names(value, &mut pairs) => {
-                    compared = true;
-                    continue;
-                }
-                ast::Expr::Binary { .. } => "`join` pairs the rows whose keys are equal, and `on` \
-                                             names the keys; any other condition goes into a \
-                                             `where` after it"
-                    .to_string(),
-                ast::Expr::Str(text) if left.field(text).and(right.field(text)).is_some() => {
-                    names::in_quotes(text)
-                }
-                ast::Expr::Str(_) => "`join` takes column names without quotes".to_string(),
-                _ => "`join` takes column names here; compute the column with `derive` first"
-                    .to_string(),
-            };
-            return Some((value, message));
-        }
-        if !compared {
-            return None;
-        }
-        // `on = id == customer` says which columns are meant, and so the message can.
-        let (mut of_left, mut of_right) = (Vec::new(), Vec::new());
-        for (one, other) in pairs {
-            let turned = left.field(&one).is_none() && left.field(&other).is_some();
-            let (l, r) = if turned { (other, one) } else { (one, other) };
-            of_left.push(Name(&l).to_string());
-            of_right.push(Name(&r).to_string());
-        }
-        let list = |names: &[String]| match names {
-            [name] => name.clone(),
-            names => format!("[{}]", names.join(", ")),
-        };
-        let message = match of_left == of_right {
-            true => format!("`on` names the keys: write `on = {}`", list(&of_left)),
-            false => format!(
-                "`on` names columns that both tables have; for these write \
-                 `left_on = {}, right_on = {}`",
-                list(&of_left),
-                list(&of_right)
-            ),
-        };
-        Some((on, message))
-    }
-
-    /// Whether a condition is `a == b`, or several of them joined by `and`, whose names go
-    /// into `pairs`.
-    fn equal_names(&self, value: ExprId, pairs: &mut Vec<(Arc<str>, Arc<str>)>) -> bool {
-        let ast::Expr::Binary { op, lhs, rhs } = self.ast.expr(value) else {
-            return false;
-        };
-        match (op, self.ast.expr(*lhs), self.ast.expr(*rhs)) {
-            (BinaryOp::And, ..) => self.equal_names(*lhs, pairs) && self.equal_names(*rhs, pairs),
-            (BinaryOp::Eq, ast::Expr::Name(one), ast::Expr::Name(other)) => {
-                pairs.push((self.text(*one), self.text(*other)));
-                true
-            }
-            _ => false,
-        }
-    }
-
-    fn verb_join(&mut self, call: &Call) -> Expr {
-        let Some((left, left_schema)) = self.table_arg(call, 0) else {
-            return Expr::error(call.span);
-        };
-        let Some((right, right_schema)) = self.table_arg(call, 1) else {
-            return Expr::error(call.span);
-        };
-        let (mut on, mut left_on, mut right_on) = (None, None, None);
-        let mut how = "inner";
-        for arg in &call.args[2..] {
-            let Some(name) = arg.name else {
-                let span = self.ast.span(arg.value);
-                let message =
-                    "after its two tables, `join` takes `on`, `left_on`, `right_on`, and `how`";
-                return self.error(span, message);
-            };
-            match &*self.text(name.name) {
-                "on" => on = Some(arg.value),
-                "left_on" => left_on = Some(arg.value),
-                "right_on" => right_on = Some(arg.value),
-                "how" => {
-                    how = match self.ast.expr(arg.value) {
-                        ast::Expr::Str(how) => match &**how {
-                            "inner" => "inner",
-                            "left" => "left",
-                            "right" => "right",
-                            "full" => "full",
-                            "semi" => "semi",
-                            "anti" => "anti",
-                            "cross" => "cross",
-                            _ => "",
-                        },
-                        _ => "",
-                    };
-                    if how.is_empty() {
-                        let span = self.ast.span(arg.value);
-                        let message = "`how` must be one of \"inner\", \"left\", \"right\", \
-                                       \"full\", \"semi\", \"anti\", or \"cross\"";
-                        return self.error(span, message);
-                    }
-                }
-                other => {
-                    let message = format!("`join` has no argument `{other}`");
-                    return self.error(name.span, message);
-                }
-            }
-        }
-        // A cross join pairs every row with every row: it has no keys to go by.
-        if how == "cross" {
-            if on.is_some() || left_on.is_some() || right_on.is_some() {
-                let message = "a cross join takes no keys: every row is paired with every row";
-                return self.error(call.span, message);
-            }
-            return self.cross_join(call.span, (left, &left_schema), (right, &right_schema));
-        }
-        let shared = on.is_some();
-        let (left_keys, right_keys) = match (on, left_on, right_on) {
-            (Some(on), None, None) => {
-                if let Some((value, message)) = self.unshared(on, &left_schema, &right_schema) {
-                    let span = self.ast.span(value);
-                    return self.error(span, message);
-                }
-                (
-                    self.key_columns(call, &left_schema, on),
-                    self.key_columns(call, &right_schema, on),
-                )
-            }
-            (None, Some(left_on), Some(right_on)) => (
-                self.key_columns(call, &left_schema, left_on),
-                self.key_columns(call, &right_schema, right_on),
-            ),
-            _ => {
-                let message = "`join` needs `on = key`, or both `left_on` and `right_on`";
-                return self.error(call.span, message);
-            }
-        };
-        let (Some(left_keys), Some(right_keys)) = (left_keys, right_keys) else {
-            return Expr::error(call.span);
-        };
-        if left_keys.len() != right_keys.len() || left_keys.is_empty() {
-            let message = "`left_on` and `right_on` must name the same number of columns";
-            return self.error(call.span, message);
-        }
-        for (l, r) in left_keys.iter().zip(&right_keys) {
-            if l.ty.dtype != r.ty.dtype {
-                let message = format!(
-                    "key `{}` is {} on the left but `{}` is {} on the right; convert one first",
-                    l.name,
-                    l.ty.dtype.name(),
-                    r.name,
-                    r.ty.dtype.name()
-                );
-                return self.error(call.span, message);
-            }
-        }
-
-        // A right join runs as a left join with its inputs exchanged.
-        let swap = how == "right";
-        let kind = match how {
-            "inner" => JoinKind::Inner,
-            "left" | "right" => JoinKind::Left,
-            "full" => JoinKind::Full,
-            "semi" => JoinKind::Semi,
-            _ => JoinKind::Anti,
-        };
-        let keeps_right = !matches!(kind, JoinKind::Semi | JoinKind::Anti);
-        let from_left = |name: &Arc<str>| match swap {
-            false => JoinColumn::Left(name.clone()),
-            true => JoinColumn::Right(name.clone()),
-        };
-        let from_right = |name: &Arc<str>| match swap {
-            false => JoinColumn::Right(name.clone()),
-            true => JoinColumn::Left(name.clone()),
-        };
-        let mut columns = Vec::new();
-        let mut fields = Vec::new();
-        for field in &left_schema.fields {
-            let key = left_keys.iter().position(|key| key.name == field.name);
-            match key.filter(|_| shared && keeps_right) {
-                // A shared key is one column: it holds whichever side has the row.
-                Some(key) => {
-                    let (l, r) = (&left_keys[key], &right_keys[key]);
-                    let nullable = match how {
-                        "right" => r.ty.nullable,
-                        "full" => l.ty.nullable || r.ty.nullable,
-                        _ => l.ty.nullable,
-                    };
-                    let column = match swap {
-                        false => JoinColumn::Key(l.name.clone(), r.name.clone()),
-                        true => JoinColumn::Key(r.name.clone(), l.name.clone()),
-                    };
-                    columns.push((field.name.clone(), column));
-                    fields.push(Field::new(
-                        field.name.clone(),
-                        ColType::new(l.ty.dtype, nullable),
-                    ));
-                }
-                None => {
-                    let nullable = field.ty.nullable || matches!(how, "right" | "full");
-                    columns.push((field.name.clone(), from_left(&field.name)));
-                    fields.push(Field::new(
-                        field.name.clone(),
-                        ColType::new(field.ty.dtype, nullable),
-                    ));
-                }
-            }
-        }
-        if keeps_right {
-            for field in &right_schema.fields {
-                if shared && right_keys.iter().any(|key| key.name == field.name) {
-                    continue;
-                }
-                if left_schema.field(&field.name).is_some() {
-                    let message = format!(
-                        "both tables have a column `{}`; rename or drop one before the join",
-                        field.name
-                    );
-                    return self.error(call.span, message);
-                }
-                let nullable = field.ty.nullable || matches!(how, "left" | "full");
-                columns.push((field.name.clone(), from_right(&field.name)));
-                fields.push(Field::new(
-                    field.name.clone(),
-                    ColType::new(field.ty.dtype, nullable),
-                ));
-            }
-        }
-        let key_expr = |field: &Field| plan::Expr::column(field.name.clone(), field.ty);
-        let on = left_keys.iter().zip(&right_keys).map(|(l, r)| match swap {
-            false => (key_expr(l), key_expr(r)),
-            true => (key_expr(r), key_expr(l)),
-        });
-        let schema = Arc::new(Schema::new(fields));
-        let op = TableOp::Join {
-            kind,
-            on: on.collect(),
-            columns,
-            schema: schema.clone(),
-        };
-        let inputs = if swap {
-            vec![right, left]
-        } else {
-            vec![left, right]
-        };
-        self.table(call.span, op, inputs, Vec::new(), schema)
     }
 
     fn verb_union(&mut self, call: &Call) -> Expr {
@@ -3397,41 +3228,6 @@ impl Cx<'_> {
             Vec::new(),
             Arc::new(Schema::new(fields)),
         )
-    }
-
-    /// Every row of one table with every row of the other. It runs as a join on a key that
-    /// is the same in every row.
-    fn cross_join(
-        &mut self,
-        span: Span,
-        (left, left_schema): (Expr, &Schema),
-        (right, right_schema): (Expr, &Schema),
-    ) -> Expr {
-        let mut columns = Vec::new();
-        let mut fields = left_schema.fields.clone();
-        for field in &left_schema.fields {
-            columns.push((field.name.clone(), JoinColumn::Left(field.name.clone())));
-        }
-        for field in &right_schema.fields {
-            if left_schema.field(&field.name).is_some() {
-                let message = format!(
-                    "both tables have a column `{}`; rename or drop one before the join",
-                    field.name
-                );
-                return self.error(span, message);
-            }
-            columns.push((field.name.clone(), JoinColumn::Right(field.name.clone())));
-            fields.push(field.clone());
-        }
-        let one = || plan::Expr::literal(Scalar::Int(1), ColType::required(DataType::Int));
-        let schema = Arc::new(Schema::new(fields));
-        let op = TableOp::Join {
-            kind: JoinKind::Inner,
-            on: vec![(one(), one())],
-            columns,
-            schema: schema.clone(),
-        };
-        self.table(span, op, vec![left, right], Vec::new(), schema)
     }
 
     /// A test that is true where `subject` equals `value`. Where either is null the test is
@@ -3556,7 +3352,9 @@ impl Cx<'_> {
             _ => {}
         }
         let wants: &[Want] = match func {
-            ScalarFn::Listed => unreachable!("a program cannot call it"),
+            ScalarFn::Listed | ScalarFn::Present => {
+                unreachable!("a program cannot call it")
+            }
             ScalarFn::ToDate
             | ScalarFn::ToDateTime
             | ScalarFn::TryToDate
@@ -3897,6 +3695,7 @@ impl Cx<'_> {
         }
         let dtype = match func {
             ScalarFn::Listed
+            | ScalarFn::Present
             | ScalarFn::IsNull
             | ScalarFn::Contains
             | ScalarFn::StartsWith

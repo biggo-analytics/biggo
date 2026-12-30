@@ -1,0 +1,161 @@
+error: `join` needs the keys that the rows are paired by: `on = key`, or `on = customer_id == id` where the key has two names
+ --> check/joins_more.bgo:8:1
+  |
+8 | sales |> join(prices)
+  | ^^^^^^^^^^^^^^^^^^^^^
+
+error: the column of the left table comes first: write `item == product`
+ --> check/joins_more.bgo:9:28
+  |
+9 | sales |> join(prices, on = product == item)
+  |                            ^^^^^^^^^^^^^^^
+
+error: the right table of the join has no column `produkt`; did you mean `product`?
+  --> check/joins_more.bgo:10:36
+   |
+10 | sales |> join(prices, on = item == produkt)
+   |                                    ^^^^^^^
+
+error: the left table of the join has no column `itme`; did you mean `item`?
+  --> check/joins_more.bgo:11:28
+   |
+11 | sales |> join(prices, on = itme == product)
+   |                            ^^^^
+
+error: "product" is a string, the same for every row; for the column write `product`, without quotes
+  --> check/joins_more.bgo:12:36
+   |
+12 | sales |> join(prices, on = item == "product")
+   |                                    ^^^^^^^^^
+
+error: "item" is a string, the same for every row; for the column write `item`, without quotes
+  --> check/joins_more.bgo:13:28
+   |
+13 | sales |> join(prices, on = "item" == product)
+   |                            ^^^^^^
+
+error: `join` compares columns here; compute the column with `derive` first
+  --> check/joins_more.bgo:14:28
+   |
+14 | sales |> join(prices, on = upper(item) == product)
+   |                            ^^^^^^^^^^^
+
+error: a name alone is a column of both tables, and the right one has no column `item`; its columns are product, since, at, price; two names are compared, as in `customer_id == id`
+  --> check/joins_more.bgo:15:28
+   |
+15 | sales |> join(prices, on = item)
+   |                            ^^^^
+
+error: key `id` is int on the left but `price` is float on the right; convert one first
+  --> check/joins_more.bgo:16:1
+   |
+16 | sales |> join(prices, on = id == price)
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `join` pairs the rows whose keys are equal, and `on` names the keys; any other condition goes into a `where` after it
+  --> check/joins_more.bgo:17:28
+   |
+17 | sales |> join(prices, on = item == product or day == since)
+   |                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `on` names all keys of a join, those with two names as in `on = customer_id == id`; it does not go with `left_on` or `right_on`
+  --> check/joins_more.bgo:18:28
+   |
+18 | sales |> join(prices, on = item == product, left_on = item)
+   |                            ^^^^^^^^^^^^^^^
+
+error: `join` needs the keys that the rows are paired by: `on = key`, or `on = customer_id == id` where the key has two names
+  --> check/joins_more.bgo:19:1
+   |
+19 | sales |> join(prices, left_on = item)
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: both tables have a column `qty`; rename or drop one before the join
+  --> check/joins_more.bgo:20:1
+   |
+20 | sales |> join(more, on = item == product)
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: after its two tables, `join` takes `on`, `how`, `expect` and `asof` by name, as in `join(a, b, on = key)`
+  --> check/joins_more.bgo:21:23
+   |
+21 | sales |> join(prices, item == product)
+   |                       ^^^^^^^^^^^^^^^
+
+error: `expect` must be "one": the program then stops unless each row of the left table gives one row of the result
+  --> check/joins_more.bgo:22:54
+   |
+22 | sales |> join(prices, on = item == product, expect = "two")
+   |                                                      ^^^^^
+
+error: `expect` must be "one": the program then stops unless each row of the left table gives one row of the result
+  --> check/joins_more.bgo:23:54
+   |
+23 | sales |> join(prices, on = item == product, expect = 1)
+   |                                                      ^
+
+error: `expect` is about the rows of the left table, and a right join keeps those of the right one; write the tables the other way round, with `how = "left"`
+  --> check/joins_more.bgo:24:51
+   |
+24 | sales |> join(prices, on = item == product, how = "right", expect = "one")
+   |                                                   ^^^^^^^
+
+error: `expect` has nothing to look at here: a semi or an anti join never gives a row twice, and a cross join gives every pair
+  --> check/joins_more.bgo:25:51
+   |
+25 | sales |> join(prices, on = item == product, how = "semi", expect = "one")
+   |                                                   ^^^^^^
+
+error: `expect` has nothing to look at here: a semi or an anti join never gives a row twice, and a cross join gives every pair
+  --> check/joins_more.bgo:26:29
+   |
+26 | sales |> join(prices, how = "cross", expect = "one")
+   |                             ^^^^^^^
+
+error: a name alone is a column of both tables, and the right one has no column `day`; its columns are product, since, at, price; two names are compared, as in `sold_at >= valid_from`
+  --> check/joins_more.bgo:27:52
+   |
+27 | sales |> join(prices, on = item == product, asof = day)
+   |                                                    ^^^
+
+error: `asof` says which right row is the nearest to a left row: `asof = sold_at >= valid_from` takes the last one that is not later, and `<=` the first that is not earlier
+  --> check/joins_more.bgo:28:52
+   |
+28 | sales |> join(prices, on = item == product, asof = day == since)
+   |                                                    ^^^^^^^^^^^^
+
+error: the column of the left table comes first: write `day >= since`
+  --> check/joins_more.bgo:29:52
+   |
+29 | sales |> join(prices, on = item == product, asof = since <= day)
+   |                                                    ^^^^^^^^^^^^
+
+error: `day` is date on the left but `at` is datetime on the right; convert one first
+  --> check/joins_more.bgo:30:52
+   |
+30 | sales |> join(prices, on = item == product, asof = day >= at)
+   |                                                    ^^^^^^^^^
+
+error: `asof` goes by dates, times or numbers, found string
+  --> check/joins_more.bgo:31:30
+   |
+31 | sales |> join(prices, asof = item >= product)
+   |                              ^^^^^^^^^^^^^^^
+
+error: `asof` finds a row for each row of the left table, and goes with `how = "inner"` or `how = "left"`
+  --> check/joins_more.bgo:32:72
+   |
+32 | sales |> join(prices, on = item == product, asof = day >= since, how = "full")
+   |                                                                        ^^^^^^
+
+error: `asof` says which right row is the nearest to a left row: `asof = sold_at >= valid_from` takes the last one that is not later, and `<=` the first that is not earlier
+  --> check/joins_more.bgo:33:52
+   |
+33 | sales |> join(prices, on = item == product, asof = day >= since and qty > 1)
+   |                                                    ^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `asof` finds a row for each row of the left table, and goes with `how = "inner"` or `how = "left"`
+  --> check/joins_more.bgo:34:29
+   |
+34 | sales |> join(prices, how = "cross", asof = day >= since)
+   |                             ^^^^^^^

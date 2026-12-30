@@ -1,17 +1,22 @@
 //! Hash join. The right input is held in memory, where the rows of a key are found at once. The
-//! batches of the left input look up their partners there, several batches at a time.
+//! batches of the left input look up their partners there, several batches at a time. Where only
+//! the nearest of the right rows with a key is wanted, they are held in order, to search in.
 
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use arrow::array::{ArrayRef, BooleanArray, RecordBatch, UInt32Array, new_null_array};
-use arrow::buffer::NullBuffer;
-use arrow::compute::{filter_record_batch, take};
-use biggo_plan::{Expr, Join, JoinColumn, JoinKind};
+use arrow::array::{
+    Array, ArrayRef, AsArray, BooleanArray, RecordBatch, UInt32Array, new_null_array,
+};
+use arrow::buffer::{NullBuffer, ScalarBuffer};
+use arrow::compute::{cast, filter_record_batch, take};
+use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
+use biggo_plan::{BinaryOp, Expr, Join, JoinColumn, JoinKind};
+use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch};
-use crate::expr::eval_array;
+use crate::expr::{eval_array, shown_row};
 use crate::held::{Held, Places};
 use crate::keys::{Format, Groups, Keys, NONE};
 use crate::ops::{Stream, par_map, parallel, ranges, slices};
@@ -48,6 +53,8 @@ struct Table {
     keys: Groups,
     /// Not there when every row has a key of its own, whose number is then that of the row.
     by_key: Option<ByKey>,
+    /// For a join with the nearest row, in place of `by_key`.
+    nearest: Option<Nearest>,
     /// Which right rows have found a partner; a full join reports the rest at the end.
     matched: Vec<AtomicBool>,
 }
@@ -86,10 +93,145 @@ impl ByKey {
         let key = key as usize;
         self.starts[key] as usize..self.starts[key + 1] as usize
     }
+
+    /// Puts the rows of each key in the order of `values`, which has a value for each row, and
+    /// gives the values in that order. Rows with the same value stay as they are.
+    fn sort_by<T: Ord + Copy + Send + Sync>(&mut self, values: &[T]) -> Vec<T> {
+        let mut rest = &mut self.rows[..];
+        let mut of_keys = Vec::new();
+        for places in self.starts.windows(2) {
+            let (of_key, others) = rest.split_at_mut((places[1] - places[0]) as usize);
+            rest = others;
+            // As a rule the rows are in order already.
+            if !of_key.is_sorted_by_key(|row| values[*row as usize]) {
+                of_keys.push(of_key);
+            }
+        }
+        let in_order = |row: &u32| (values[*row as usize], *row);
+        of_keys
+            .into_par_iter()
+            .for_each(|rows| rows.par_sort_unstable_by_key(in_order));
+        self.rows.iter().map(|row| values[*row as usize]).collect()
+    }
+}
+
+/// The values of a column, as numbers that have the same order.
+enum Ordered {
+    Short(ScalarBuffer<i64>),
+    /// Those of decimals.
+    Long(ScalarBuffer<i128>),
+}
+
+impl Ordered {
+    /// The values, and which rows have one. One that is not a number is before and after
+    /// nothing, and counts as none.
+    fn new(values: &ArrayRef) -> Result<(Ordered, Option<NullBuffer>)> {
+        let nulls = values.nulls().cloned();
+        Ok(match values.data_type() {
+            ArrowType::Decimal128(..) => {
+                let values = values.as_primitive::<Decimal128Type>();
+                (Ordered::Long(values.values().clone()), nulls)
+            }
+            ArrowType::Float64 => {
+                let floats = values.as_primitive::<Float64Type>().values();
+                let numbers = NullBuffer::from_iter(floats.iter().map(|value| !value.is_nan()));
+                // The bits of a float are in the order of the floats, but for those of the
+                // negative ones, which are the other way round.
+                let ordered = floats.iter().map(|value| {
+                    let bits = value.to_bits().cast_signed();
+                    if bits < 0 { bits ^ i64::MAX } else { bits }
+                });
+                (
+                    Ordered::Short(ordered.collect()),
+                    NullBuffer::union(nulls.as_ref(), Some(&numbers)),
+                )
+            }
+            _ => {
+                let values = cast(values, &ArrowType::Int64)?;
+                let values = values.as_primitive::<Int64Type>();
+                (Ordered::Short(values.values().clone()), nulls)
+            }
+        })
+    }
+}
+
+/// The right rows of each key in the order of the values that they are compared by, and of
+/// those with the same value in the order in which they stand in the input.
+struct Nearest {
+    op: BinaryOp,
+    by_key: ByKey,
+    /// The values, in the order of `by_key.rows`.
+    values: Ordered,
+}
+
+impl Nearest {
+    /// `numbers` has the number of the key of each row, out of `keys` different ones, and
+    /// `values` what the rows are compared by.
+    fn new(op: BinaryOp, values: &ArrayRef, mut numbers: Vec<u32>, keys: usize) -> Result<Nearest> {
+        let (values, valid) = Ordered::new(values)?;
+        if let Some(valid) = valid {
+            for (number, valid) in numbers.iter_mut().zip(&valid) {
+                if !valid {
+                    *number = NONE;
+                }
+            }
+        }
+        let mut by_key = ByKey::new(&numbers, keys);
+        let values = match values {
+            Ordered::Short(values) => Ordered::Short(by_key.sort_by(&values).into()),
+            Ordered::Long(values) => Ordered::Long(by_key.sort_by(&values).into()),
+        };
+        Ok(Nearest { op, by_key, values })
+    }
+
+    /// The nearest right row for each left row, or `NONE`. `keys` has the numbers of the keys
+    /// of the left rows, and `values` what they are compared by.
+    fn partners(&self, keys: &[u32], values: &ArrayRef) -> Result<Vec<u32>> {
+        let (values, valid) = Ordered::new(values)?;
+        match (&self.values, &values) {
+            (Ordered::Short(sorted), Ordered::Short(values)) => {
+                Ok(self.search(sorted, keys, values, valid.as_ref()))
+            }
+            (Ordered::Long(sorted), Ordered::Long(values)) => {
+                Ok(self.search(sorted, keys, values, valid.as_ref()))
+            }
+            _ => Err(Error::new(
+                "internal error: a join compares values of two types",
+            )),
+        }
+    }
+
+    fn search<T: Ord>(
+        &self,
+        sorted: &[T],
+        keys: &[u32],
+        values: &[T],
+        valid: Option<&NullBuffer>,
+    ) -> Vec<u32> {
+        let nearest = |(row, (&key, value)): (usize, (&u32, &T))| {
+            if key == NONE || valid.is_some_and(|valid| valid.is_null(row)) {
+                return NONE;
+            }
+            let places = self.by_key.places(key);
+            let sorted = &sorted[places.clone()];
+            // Those before `up_to` are smaller, and with `equal` as small as the value.
+            let up_to = |equal: bool| {
+                sorted.partition_point(|other| other < value || (equal && other == value))
+            };
+            let place = match self.op {
+                BinaryOp::Ge => up_to(true).checked_sub(1),
+                BinaryOp::Gt => up_to(false).checked_sub(1),
+                BinaryOp::Le => Some(up_to(false)).filter(|place| *place < sorted.len()),
+                _ => Some(up_to(true)).filter(|place| *place < sorted.len()),
+            };
+            place.map_or(NONE, |place| self.by_key.rows[places.start + place])
+        };
+        keys.iter().zip(values).enumerate().map(nearest).collect()
+    }
 }
 
 impl Table {
-    fn build(held: Held, format: &Arc<Format>, join: &Arc<Join>) -> Result<Table> {
+    fn build(mut held: Held, format: &Arc<Format>, join: &Arc<Join>) -> Result<Table> {
         let rows = held.rows();
         let mut keys = Groups::new(format);
         let mut numbers = Vec::with_capacity(rows);
@@ -103,12 +245,19 @@ impl Table {
                 keys.reserve(rows - numbers.len());
             }
         }
-        let by_key = (keys.len() < rows).then(|| ByKey::new(&numbers, keys.len()));
+        let (mut by_key, mut nearest) = (None, None);
+        if let Some(asof) = &join.asof {
+            let values = held.eval(&asof.right)?;
+            nearest = Some(Nearest::new(asof.op, &values, numbers, keys.len())?);
+        } else if keys.len() < rows {
+            by_key = Some(ByKey::new(&numbers, keys.len()));
+        }
         let flags = if join.kind == JoinKind::Full { rows } else { 0 };
         Ok(Table {
             held,
             keys,
             by_key,
+            nearest,
             matched: (0..flags).map(|_| AtomicBool::new(false)).collect(),
         })
     }
@@ -130,7 +279,8 @@ impl Table {
 /// A batch of the left input whose keys have been looked up.
 struct Found {
     batch: RecordBatch,
-    /// The number of the key of each row in the table, or `NONE`.
+    /// The number of the key of each row in the table, or `NONE`. In a join with the nearest
+    /// row it is the number of that row.
     keys: Vec<u32>,
     /// How many rows of the result the rows of the batch give.
     rows: usize,
@@ -140,12 +290,20 @@ struct Found {
 
 impl Found {
     fn new(table: &Table, format: &Format, join: &Join, batch: RecordBatch) -> Result<Found> {
-        let keys = table.keys.find(&keys_of(format, join, true, &batch)?);
+        let mut keys = table.keys.find(&keys_of(format, join, true, &batch)?);
+        if let (Some(nearest), Some(asof)) = (&table.nearest, &join.asof) {
+            keys = nearest.partners(&keys, &eval_array(&asof.left, &batch)?)?;
+        }
         let alone = usize::from(keeps_unmatched(join));
         let count = |key: &u32| match *key {
             NONE => alone,
             key => table.partners(key),
         };
+        if join.once.is_some()
+            && let Some(row) = keys.iter().position(|key| count(key) != 1)
+        {
+            return Err(not_once(join, &batch, row, count(&keys[row])));
+        }
         let rows = keys.iter().map(count).sum();
         let up_to = match rows > BATCH_ROWS {
             false => Vec::new(),
@@ -171,6 +329,30 @@ impl Found {
         let before = if row == 0 { 0 } else { self.up_to[row - 1] };
         (row, at - before)
     }
+}
+
+/// The error of a row that gives `rows` rows of the result, where the program asks for one.
+#[cold]
+fn not_once(join: &Join, batch: &RecordBatch, row: usize, rows: usize) -> Error {
+    let message = match rows {
+        0 => "a row of the left table has no partner in the right one, and gives no row; \
+              `how = \"left\"` keeps it, with nulls"
+            .to_string(),
+        rows => format!(
+            "a row of the left table has {rows} partners in the right one, and gives as many rows; \
+             `assert_unique` finds the keys that a table has more than once"
+        ),
+    };
+    let mut err = Error::new(message).at(join.once.unwrap_or_default());
+    let mut names: Vec<Arc<str>> = Vec::new();
+    let compared = join.on.iter().map(|(left, _)| left);
+    for expr in compared.chain(join.asof.as_ref().map(|asof| &asof.left)) {
+        names.extend(expr.as_column().cloned());
+    }
+    if !names.is_empty() {
+        err.notes.extend(shown_row(&names, &batch.slice(row, 1)));
+    }
+    err
 }
 
 /// Whether a left row without a partner is in the result, with nulls for the right columns.
@@ -418,7 +600,7 @@ fn join_table(
     format: Arc<Format>,
 ) -> Result<BatchIter> {
     let table = Arc::new(Table::build(right, &format, &join)?);
-    if table.keys.is_empty() && join.kind == JoinKind::Inner {
+    if table.keys.is_empty() && join.kind == JoinKind::Inner && join.once.is_none() {
         return Ok(Box::new(std::iter::empty()));
     }
     let found = {
@@ -451,7 +633,7 @@ fn join_table(
 
 #[cfg(test)]
 mod tests {
-    use biggo_plan::{ColType, DataType, Field, Scalar, Schema};
+    use biggo_plan::{AsOf, ColType, DataType, Field, Origin, Scalar, Schema};
 
     use super::*;
     use crate::{execute, from_rows, optimize};
@@ -545,6 +727,8 @@ mod tests {
                 right: right_table.clone(),
                 kind,
                 on: on.collect(),
+                asof: None,
+                once: None,
                 schema: Arc::new(Schema::new(fields.collect())),
                 columns: columns
                     .into_iter()
@@ -614,6 +798,158 @@ mod tests {
                 for types in shapes {
                     let (left, right) = (rows(sizes.0, types), rows(sizes.1, types));
                     check(types, &left, &right);
+                }
+            }
+        }
+    }
+
+    /// Joins on all keys but the last, by which the nearest right row is taken.
+    fn check_nearest(types: &[DataType], left: &[Row], right: &[Row]) {
+        use BinaryOp::{Ge, Gt, Le, Lt};
+        let (left_table, right_table) = (table("l", types, left), table("r", types, right));
+        let (left_schema, right_schema) = (left_table.schema(), right_table.schema());
+        let column = |schema: &Schema, index: usize| {
+            let field = &schema.fields[index];
+            Expr::column(field.name.clone(), field.ty)
+        };
+        let by = types.len() - 1;
+        let one = Expr::literal(Scalar::Int(1), ColType::required(DataType::Int));
+        let mut on: Vec<(Expr, Expr)> = (0..by)
+            .map(|key| (column(&left_schema, key), column(&right_schema, key)))
+            .collect();
+        if on.is_empty() {
+            on.push((one.clone(), one));
+        }
+        let of_left = left_schema.fields.iter();
+        let of_left = of_left.map(|field| (field, JoinColumn::Left(field.name.clone())));
+        let of_right = right_schema.fields.iter();
+        let of_right = of_right.map(|field| (field, JoinColumn::Right(field.name.clone())));
+        let columns: Vec<_> = of_left.chain(of_right).collect();
+        let fields = columns.iter().map(|(field, _)| (*field).clone());
+        let schema = Arc::new(Schema::new(fields.collect()));
+        let columns: Vec<_> = columns
+            .into_iter()
+            .map(|(field, from)| (field.name.clone(), from))
+            .collect();
+        // Which rows were paired, by the numbers that stand in their last columns.
+        let pairs = |rows: &[Row]| -> Vec<Row> {
+            let numbers = |row: &Row| vec![row[by + 1].clone(), row[2 * by + 3].clone()];
+            rows.iter().map(numbers).collect()
+        };
+        let number = |value: &Scalar| match value {
+            Scalar::Int(value) => Some(*value as f64),
+            Scalar::Float(value) if !value.is_nan() => Some(*value),
+            _ => None,
+        };
+        for op in [Lt, Le, Gt, Ge] {
+            // The first of the best rows for `<`, and the last for `>`.
+            let nearest = |row: &Row| {
+                let of_row = number(&row[by])?;
+                let mut best: Option<(f64, &Row)> = None;
+                for other in right {
+                    let mut pairs = row[..by].iter().zip(&other[..by]);
+                    let same = pairs.all(|(a, b)| a == b && *a != Scalar::Null);
+                    let Some(value) = number(&other[by]).filter(|_| same) else {
+                        continue;
+                    };
+                    let (fits, better) = match op {
+                        Lt => (of_row < value, best.is_none_or(|(best, _)| value < best)),
+                        Le => (of_row <= value, best.is_none_or(|(best, _)| value < best)),
+                        Gt => (of_row > value, best.is_none_or(|(best, _)| value >= best)),
+                        _ => (of_row >= value, best.is_none_or(|(best, _)| value >= best)),
+                    };
+                    if fits && better {
+                        best = Some((value, other));
+                    }
+                }
+                best.map(|(_, row)| row.clone())
+            };
+            for kind in [JoinKind::Inner, JoinKind::Left] {
+                let none = vec![Scalar::Null; types.len() + 1];
+                let mut expected = Vec::new();
+                for row in left {
+                    let partner = nearest(row);
+                    if kind == JoinKind::Left || partner.is_some() {
+                        let partner = partner.unwrap_or_else(|| none.clone());
+                        expected.push([&row[..], &partner].concat());
+                    }
+                }
+                let join = Join {
+                    left: left_table.clone(),
+                    right: right_table.clone(),
+                    kind,
+                    on: on.clone(),
+                    asof: Some(AsOf {
+                        left: column(&left_schema, by),
+                        op,
+                        right: column(&right_schema, by),
+                    }),
+                    once: None,
+                    columns: columns.clone(),
+                    schema: schema.clone(),
+                };
+                for small in [0, SMALL] {
+                    let (left, right) =
+                        (execute(&join.left).unwrap(), execute(&join.right).unwrap());
+                    let joined = rows_of(join_any(left, right, &join, small).unwrap());
+                    assert_eq!(
+                        pairs(&joined),
+                        pairs(&expected),
+                        "{kind:?}, {op:?}, {small}"
+                    );
+                }
+                // Each left row has one partner at most, so that a left join never complains
+                // of a second, and an inner join does of a row that has none.
+                let once = Arc::new(biggo_plan::Plan::Join(Join {
+                    once: Some(Origin::default()),
+                    ..join
+                }));
+                let joined = execute(&optimize(&once));
+                let joined = joined.and_then(|joined| joined.collect::<Result<Vec<_>>>());
+                let complete = kind == JoinKind::Left || expected.len() == left.len();
+                assert_eq!(joined.is_ok(), complete, "{kind:?}, {op:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_nearest_right_row_is_found() {
+        let mut state = 3u64;
+        let mut below = |limit: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (state >> 33) % limit
+        };
+        for sizes in [(0, 0), (0, 5), (5, 0), (1, 1), (60, 90), (300, 40)] {
+            for values in [3, 40, 1000] {
+                let mut rows = |count: usize, types: &[DataType]| -> Vec<Row> {
+                    let row = |number: usize| {
+                        let mut value = |dtype: &DataType| match (below(values), dtype) {
+                            (0, _) => Scalar::Null,
+                            (pick, DataType::Int) => Scalar::Int(pick as i64 - 20),
+                            (pick, DataType::Str) => {
+                                Scalar::Str(format!("text {}", pick % 4).into())
+                            }
+                            (1, _) => Scalar::Float(f64::NAN),
+                            (2, _) => Scalar::Float(f64::NEG_INFINITY),
+                            (pick, _) => Scalar::Float((pick as f64 - 20.0) / 4.0),
+                        };
+                        let mut row: Row = types.iter().map(&mut value).collect();
+                        row.push(Scalar::Int(number as i64));
+                        row
+                    };
+                    (0..count).map(row).collect()
+                };
+                let shapes: [&[DataType]; 4] = [
+                    &[DataType::Int],
+                    &[DataType::Float],
+                    &[DataType::Str, DataType::Int],
+                    &[DataType::Str, DataType::Int, DataType::Float],
+                ];
+                for types in shapes {
+                    let (left, right) = (rows(sizes.0, types), rows(sizes.1, types));
+                    check_nearest(types, &left, &right);
                 }
             }
         }

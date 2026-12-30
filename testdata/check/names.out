@@ -82,11 +82,11 @@ error: `sum` works on a column, and this string is the same for every row
 19 | print(sales |> agg(total = sum("a" + "b")))
    |                                ^^^^^^^^^
 
-error: `agg` has no argument `totals`; each one is a column of the result, and this one would be the same in every row
+error: `agg` has no argument `margins`; each one is a column of the result, and this one would be the same in every row
   --> check/names.bgo:21:55
    |
-21 | print(sales |> group(region) |> agg(total = sum(qty), totals = true))
-   |                                                       ^^^^^^
+21 | print(sales |> group(region) |> agg(total = sum(qty), margins = true))
+   |                                                       ^^^^^^^
 
 error: `sum` cannot be used inside another aggregate or window function; give it a column of its own first, with a `window` before this step
   --> check/names.bgo:22:31

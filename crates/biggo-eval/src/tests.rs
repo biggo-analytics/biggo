@@ -1491,6 +1491,294 @@ fn a_sort_that_nobody_sees_is_left_out() {
     );
 }
 
+#[test]
+fn conditions_stay_above_what_they_would_change() {
+    let steps = |query: &str| -> Vec<String> {
+        let first = |line: &String| line.split([':', ' ']).next().unwrap().to_string();
+        optimized(query).iter().map(first).collect()
+    };
+    // A total is one of all groups.
+    let grouped = "orders |> group(product) |> agg(n = count(), totals = true)";
+    let filtered = steps(&format!("{grouped} |> where(product == 1)"));
+    assert_eq!(filtered, ["Filter", "Aggregate", "Project", "Table"]);
+    // Which right row is the nearest is settled among all of them, and how many partners a left
+    // row has as well. A condition on the left rows goes below either.
+    let prices = "products |> rename(at = product)";
+    for join in [
+        format!("orders |> join({prices}, asof = qty >= at)"),
+        format!("orders |> join({prices}, on = product == at, expect = \"one\")"),
+    ] {
+        let of_right = steps(&format!("{join} |> where(name == \"pen\")"));
+        assert_eq!(of_right[..2], ["Filter", "Join"], "{join}");
+        let of_left = steps(&format!("{join} |> where(id == 1)"));
+        assert_eq!(of_left[..2], ["Join", "Filter"], "{join}");
+        let of_input = join.replace("(at = product)", "(at = product) |> where(at < 9)");
+        assert_eq!(steps(&of_input)[..2], ["Join", "Table"], "{join}");
+    }
+    // Among equal values the order of the right rows decides, and only there.
+    let sorted = "orders |> join(products |> sort(name), on = product, asof = qty >= product)";
+    let sorted = sorted.replace("products |> ", "products |> rename(p = product) |> ");
+    let sorted = sorted.replace("on = product, asof = qty >= product", "asof = qty >= p");
+    let summed = format!("{sorted} |> agg(n = count())");
+    assert!(steps(&summed).contains(&"Sort".to_string()), "{summed}");
+}
+
+/// Ten tables one after the other, which reach an aggregate in as many batches. That is more
+/// than one core takes at once, so that partial results are merged.
+const PARTS: &str = r#"
+    type Row = { a: string, b: int, n: int, x: float?, y: float, d: decimal, s: string?, t: date }
+    let few = from_rows<Row>([
+        { a: "p", b: 1, n: 3, x: 0.1, y: 1.5, d: 0.10d, s: "u", t: @2026-01-01 },
+        { a: "q", b: 1, n: 7, x: 0.7, y: 0.5, d: 1.25d, s: null, t: @2026-01-02 },
+        { a: "p", b: 2, n: 1, x: null, y: 2.5, d: 2.00d, s: "v", t: @2025-01-01 },
+        { a: "p", b: 1, n: 2, x: 0.2, y: 0.1, d: 0.33d, s: "u", t: @2026-03-01 },
+        { a: "r", b: 3, n: 2, x: 1e16, y: 3.5, d: 5.00d, s: "w", t: @2026-02-01 },
+        { a: "q", b: 1, n: 9, x: 0.3, y: 9.0, d: 7.77d, s: "x", t: @2024-01-01 },
+        { a: "q", b: 2, n: 4, x: -1e16, y: 0.3, d: 0.01d, s: null, t: @2026-01-05 },
+    ])
+    let parts = union(
+        few, few |> where(n > 2), few |> derive(x = x * 3, y = y + 1), few |> sort(desc(n)),
+        few |> derive(b = b + n), few |> where(b == 1), few |> take(5), few |> derive(a = "z"),
+        few |> derive(n = n * 100), few |> skip(3)
+    )
+"#;
+
+/// Every aggregate, as the columns of an `agg` over `PARTS`.
+const AGGREGATES: &[&str] = &[
+    "count()",
+    "count(x)",
+    "sum(n)",
+    "sum(x)",
+    "sum(d)",
+    "mean(x)",
+    "mean(n)",
+    "mean(d)",
+    "min(s)",
+    "min(d)",
+    "max(y)",
+    "max(t)",
+    "first(s)",
+    "last(t)",
+    "median(y)",
+    "quantile(y, 0.9)",
+    "stddev(x)",
+    "stddev_pop(y)",
+    "variance(y)",
+    "variance_pop(d)",
+    "product(y)",
+    "string_agg(s, \"\")",
+    "arg_max(s, y)",
+    "arg_min(n, y)",
+    "count_distinct(s)",
+    "count_distinct(t)",
+    "corr(y, n)",
+    "cov(y, n)",
+    "slope(y, n)",
+    "intercept(y, n)",
+    "any(n > 700)",
+    "all(n > 0)",
+];
+
+#[test]
+fn no_aggregate_is_forgotten() {
+    for func in biggo_plan::AggFn::ALL {
+        let call = format!("{}(", func.name());
+        let listed = AGGREGATES.iter().any(|agg| agg.starts_with(&call));
+        assert!(listed, "`{}` is not in AGGREGATES", func.name());
+    }
+}
+
+/// What a query over `PARTS` gives.
+fn of_parts(query: &str) -> String {
+    match Repl::new().run(&format!("{PARTS}\nto_rows({query})")) {
+        Ok(rows) => rows,
+        Err(message) => panic!("{query}: {message}"),
+    }
+}
+
+/// The columns of an `agg`, each made of one of `AGGREGATES`.
+fn all_aggregates(column: impl Fn(&str) -> String) -> String {
+    let columns = AGGREGATES.iter().enumerate();
+    let columns = columns.map(|(index, agg)| format!("c{index} = {}", column(agg)));
+    columns.collect::<Vec<_>>().join(", ")
+}
+
+#[test]
+fn partial_results_are_merged() {
+    // The order in which floats are added up shows in the last digits of what comes of it.
+    let summed = [
+        "sum(x",
+        "mean",
+        "stddev",
+        "variance",
+        "product",
+        "corr",
+        "cov",
+        "slope",
+        "intercept",
+    ];
+    let aggs = all_aggregates(
+        |agg| match summed.iter().any(|name| agg.starts_with(name)) {
+            true => format!("round({agg}, 9)"),
+            false => agg.to_string(),
+        },
+    );
+    let parts = "parts |> derive(x = clamp(x, -9.5, 9.5))";
+    for keys in ["", "group(a) |> ", "group(a, b) |> "] {
+        // A sort gives its rows in one batch, whose aggregates are ready at once.
+        let whole = format!("collect({parts} |> window(i = row_number()) |> sort(i))");
+        assert_eq!(
+            of_parts(&format!("{parts} |> {keys}agg({aggs})")),
+            of_parts(&format!("{whole} |> {keys}agg({aggs})")),
+            "{keys}"
+        );
+    }
+}
+
+#[test]
+fn totals_are_those_of_the_rows() {
+    let aggs = all_aggregates(str::to_string);
+    let totals = format!("parts |> group(a, b, big = n > 100) |> agg({aggs}, totals = true)");
+    for (level, left_out, keys) in [
+        ("not is_null(big)", "", "group(a, b, big = n > 100) |> "),
+        (
+            "is_null(big) and not is_null(b)",
+            "|> drop(big)",
+            "group(a, b) |> ",
+        ),
+        (
+            "is_null(b) and not is_null(a)",
+            "|> drop(b, big)",
+            "group(a) |> ",
+        ),
+        ("is_null(a)", "|> drop(a, b, big)", ""),
+    ] {
+        // Collected, so that what is compared is what the engine makes of the totals.
+        let part = of_parts(&format!("collect({totals}) |> where({level}) {left_out}"));
+        assert_eq!(
+            part,
+            of_parts(&format!("parts |> {keys}agg({aggs})")),
+            "{level}"
+        );
+    }
+}
+
+#[test]
+fn a_table_that_is_not_as_expected_stops_the_program() {
+    let shown = |source: &str| {
+        let tables = "let t = from_rows<{ id: int, at: int?, name: string? }>([{ id: 1, at: 5, name: \"a\" }, { id: 2, at: null, name: null }, { id: 2, at: 5, name: \"a\" }, { id: 1, at: null, name: \"b\" }, { id: 2, at: 5, name: \"c\" }])\n\
+                      let u = from_rows([{ key: 1, x: 1.5 }, { key: 1, x: 2.5 }, { key: 3, x: 3.5 }])\n";
+        let shown = shown(&mut Repl::new(), &format!("{tables}{source}"));
+        // The message, what is underlined, and the notes.
+        let mut lines = shown.lines();
+        let message = lines.next().unwrap().trim_start_matches("error: ");
+        let program = lines.nth(2).unwrap().split_once("| ").unwrap().1;
+        let marks = lines.next().unwrap().split_once("| ").unwrap().1;
+        let start = marks.find('^').unwrap();
+        let mut found = vec![message.to_string(), program[start..marks.len()].to_string()];
+        found.extend(lines.map(|note| note.trim_start_matches([' ', '=']).to_string()));
+        found
+    };
+    assert_eq!(
+        shown("t |> where(id > 0) |> assert_unique(id)"),
+        [
+            "2 rows have the same `id`",
+            "assert_unique(id)",
+            "the rows with id = 1",
+            "there is one more such value",
+        ]
+    );
+    // Null is a value like any other here, as in `distinct`.
+    assert_eq!(
+        shown("t |> assert_unique(at)"),
+        [
+            "3 rows have the same `at`",
+            "assert_unique(at)",
+            "the rows with at = 5",
+            "there is one more such value",
+        ]
+    );
+    assert_eq!(
+        shown("assert_unique(t |> drop(id))"),
+        [
+            "2 rows have the same `at` and `name`",
+            "assert_unique(t |> drop(id))",
+            "the rows with at = 5, name = \"a\"",
+        ]
+    );
+    assert_eq!(
+        shown("t |> assert_no_nulls(id, name) |> print()"),
+        [
+            "`name` is null in 1 of 5 rows",
+            "assert_no_nulls(id, name)",
+            "first in the row with id = 2, at = null, name = null",
+        ]
+    );
+    assert_eq!(
+        shown("t |> assert_no_nulls() |> print()"),
+        [
+            "`at` is null in 2 of 5 rows, `name` in 1",
+            "assert_no_nulls()",
+            "first in the row with id = 2, at = null, name = null",
+        ]
+    );
+    assert_eq!(
+        shown("t |> select(id) |> scalar() |> print()"),
+        [
+            "`scalar` takes a table of one row, and this one has more",
+            "scalar()"
+        ]
+    );
+    assert_eq!(
+        shown("t |> where(id > 9) |> select(id) |> scalar() |> print()"),
+        [
+            "`scalar` takes a table of one row, and this one has none",
+            "scalar()"
+        ]
+    );
+    assert_eq!(
+        shown("t |> join(u, on = id == key, expect = \"one\") |> print()"),
+        [
+            "a row of the left table has 2 partners in the right one, and gives as many rows; \
+             `assert_unique` finds the keys that a table has more than once",
+            "\"one\"",
+            "in the row with id = 1",
+            "the query runs at line 3",
+        ][..3]
+    );
+    assert_eq!(
+        shown("t |> where(id > 1) |> join(u, on = id == key, expect = \"one\") |> print()"),
+        [
+            "a row of the left table has no partner in the right one, and gives no row; \
+             `how = \"left\"` keeps it, with nulls",
+            "\"one\"",
+            "in the row with id = 2",
+        ]
+    );
+}
+
+#[test]
+fn a_range_that_makes_no_sense_stops_the_program() {
+    assert_eq!(
+        fails("date_range(@2026-01-01, @2026-02-01, every = days(0))"),
+        "`every` must be more than zero"
+    );
+    assert_eq!(
+        fails("date_range(@2026-01-01, @2026-02-01, every = hours(36))"),
+        "a range of dates goes by whole days, not by 1d 12:00:00; between datetimes, as in \
+         `to_datetime(first)`, it goes by any time"
+    );
+    assert_eq!(
+        fails("let unit = \"fortnight\"\ndate_range(@2026-01-01, @2026-02-01, every = unit)"),
+        "`every` is \"day\", \"week\", \"month\", \"quarter\", \"year\", \"hour\", \"minute\", \
+         \"second\", or a duration such as `days(10)`, not \"fortnight\""
+    );
+    assert_eq!(
+        fails("date_range(@0001-01-01T00:00, @9999-01-01T00:00, every = \"second\")"),
+        "the range would have 315506361601 rows; the most is 10000000"
+    );
+}
+
 /// A function whose variables each read the one before in several places. Written out in all
 /// of them, the last would be made of more parts than fit in memory.
 fn long_chain(steps: usize, step: impl Fn(usize) -> String) -> String {

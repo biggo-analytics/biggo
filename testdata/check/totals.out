@@ -1,0 +1,65 @@
+error: `totals` adds up the groups, and there are none here; `group` comes before, as in `t |> group(region) |> agg(total = sum(x), totals = true)`
+ --> check/totals.bgo:5:39
+  |
+5 | sales |> agg(qty = sum(qty), totals = true)
+  |                                       ^^^^
+
+error: the group column `shop` can be null, which is what `totals = true` writes for all of its values together; give the nulls a value of their own first, as in `group(shop = shop ?? ...)`
+ --> check/totals.bgo:6:62
+  |
+6 | sales |> group(shop, region) |> agg(qty = sum(qty), totals = true)
+  |                                                              ^^^^
+
+error: the group column `name` can be null, which is what `totals = true` writes for all of its values together; give the nulls a value of their own first, as in `group(name = name ?? ...)`
+ --> check/totals.bgo:7:69
+  |
+7 | sales |> group(region, name = shop) |> agg(qty = sum(qty), totals = true)
+  |                                                                     ^^^^
+
+error: `agg` needs at least one `name = aggregate`
+ --> check/totals.bgo:8:1
+  |
+8 | sales |> group(region) |> agg(totals = true)
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `totals` is written out as `true` or `false`, for the columns of the result depend on it
+ --> check/totals.bgo:9:56
+  |
+9 | sales |> group(region) |> agg(qty = sum(qty), totals = 1)
+  |                                                        ^
+
+error: `totals` is written out as `true` or `false`, for the columns of the result depend on it
+  --> check/totals.bgo:11:56
+   |
+11 | sales |> group(region) |> agg(qty = sum(qty), totals = wanted)
+   |                                                        ^^^^^^
+
+error: `totals` is given twice
+  --> check/totals.bgo:12:62
+   |
+12 | sales |> group(region) |> agg(qty = sum(qty), totals = true, totals = false)
+   |                                                              ^^^^^^
+
+error: `agg` has no argument `margins`; each one is a column of the result, and this one would be the same in every row
+  --> check/totals.bgo:13:47
+   |
+13 | sales |> group(region) |> agg(qty = sum(qty), margins = true)
+   |                                               ^^^^^^^
+
+error: this table is not used; to show it, add `|> print()`
+  --> check/totals.bgo:16:1
+   |
+16 | sales |> group(region) |> agg(label = shout(region), totals = false)
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `shout` expects string for `text`, found string?
+  --> check/totals.bgo:17:45
+   |
+17 | sales |> group(region) |> agg(label = shout(region), totals = true)
+   |                                             ^^^^^^
+
+error: expected list<{region: string, qty: int}>, found list<{region: string?, qty: int}>
+  --> check/totals.bgo:19:3
+   |
+19 |   sales |> group(region) |> agg(qty = sum(qty), totals = true) |> to_rows()
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

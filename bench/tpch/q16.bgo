@@ -16,13 +16,11 @@ partsupp
           9,
         ],
       ),
-    left_on = ps_partkey,
-    right_on = p_partkey,
+    on = ps_partkey == p_partkey,
   )
   |> join(
     supplier |> where(like(s_comment, "%Customer%Complaints%")),
-    left_on = ps_suppkey,
-    right_on = s_suppkey,
+    on = ps_suppkey == s_suppkey,
     how = "anti",
   )
   |> group(p_brand, p_type, p_size)

@@ -80,8 +80,8 @@ code that both need for a single value (patterns, date formats, CSV options) is 
   its value in.
 - **A function used on columns is written out** into the expression (`inline.rs`). An argument, or a
   `let` of its body, that depends on a column becomes an `ExprKind::Let`, computed once for a batch.
-- **Desugar in the checker when you can.** `match`, `pivot`, `distinct`, `sample`, `count_by` and record
-  updates never reach the plan or the engine as such.
+- **Desugar in the checker when you can.** `match`, `pivot`, `distinct`, `sample`, `count_by`, `complete`
+  and record updates never reach the plan or the engine as such.
 - **Operators exist twice**, in the VM (`apply`, `decimal_op`, `float_op`, and `Op::AddInt` and its like
   for two `int`s) and in the engine (`binary`, `decimal_binary`). Only `engine_edges.bgo` and
   `functions_on_columns.bgo` in `testdata/run` compare a few of them. Scalar functions exist once, in the
@@ -94,7 +94,7 @@ code that both need for a single value (patterns, date formats, CSV options) is 
 Matches over `Plan`, `ExprKind` and the syntax tree are mostly exhaustive, so the compiler leads you
 through a new variant. It says nothing about these:
 
-- **Any new built-in name.** Run `biggo help NAME` first: there are about 245 (`biggo help --list`), and
+- **Any new built-in name.** Run `biggo help NAME` first: there are about 250 (`biggo help --list`), and
   it prints the names close to the one asked for. Unless the new one is a `ScalarFn`, `AggFn` or
   `WindowFn`, add it to `VERBS` (`verbs.rs`). Without that it works, but completion, the editor grammar
   and the tests do not know it, and a program can take its name. A window function also needs its entry
@@ -107,8 +107,9 @@ through a new variant. It says nothing about these:
   function that it does not name to `math::call`, which fails at run time for one it does not know. A
   function with a fast path in `scalars.rs` needs calls in `scalar_functions_agree_with_the_engine`
   (`biggo-eval/src/tests.rs`), which compares only what is written there.
-- **An aggregate.** No test merges two partial results (`Acc::merge`). That takes five batches: a `union`
-  of five tables, a pattern that matches five files, or more than 131,072 rows or 8 MiB of one file.
+- **An aggregate.** Two partial results are merged (`Acc::merge`) only from five batches on: a `union` of
+  five tables, a pattern that matches five files, or more than 131,072 rows or 8 MiB of one file. The tests
+  that do that take their aggregates from `AGGREGATES` in `biggo-eval/src/tests.rs`.
 - **A built-in that runs a query or writes** has to ask `before_query` or check `self.explain` itself
   (`Vm::builtin`), or `biggo explain` really does it.
 - **A loop over rows that can take long** has to ask `stop::check` now and then, or Ctrl-C does not end it.

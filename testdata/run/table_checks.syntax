@@ -1,0 +1,45 @@
+(type Sale {id: int, region: string, qty: int?, price: float?})
+(let sales
+  (call from_rows <Sale>
+    (list
+      (record (id: 1) (region: "north") (qty: 2) (price: 1.5))
+      (record (id: 2) (region: "north") (qty: 1) (price: null))
+      (record (id: 3) (region: "south") (qty: 4) (price: 3.5)))))
+(let total (call scalar (|> sales (call agg (total: (call sum qty))))))
+(call print total)
+(|> sales
+  (call derive
+    (share: (/ qty (call scalar (|> sales (call agg (sum: (call sum qty))))))))
+  (call print))
+(call print (call scalar (|> sales (call where (== id 2)) (call select price))))
+(call print
+  (+
+    (call scalar
+      (|> sales (call sort (call desc id)) (call take 1) (call select region)))
+    "!"))
+(|> sales (call assert_unique id))
+(|> sales (call assert_unique))
+(call assert_unique sales region qty)
+(|> sales
+  (call assert_no_nulls id qty)
+  (call group region)
+  (call agg (total: (call sum qty)))
+  (call print))
+(fn double(n: int) -> int (block (* n 2)))
+(|> sales
+  (call assert_no_nulls qty)
+  (call derive (twice: (call double qty)))
+  (call print))
+(let rows: list<{id: int, region: string, qty: int, price: float?}>
+  (|> sales (call assert_no_nulls qty) (call to_rows)))
+(call print (call len rows))
+(|> sales
+  (call drop price qty)
+  (call assert_no_nulls)
+  (call count)
+  (call print))
+(|> sales
+  (call where (> id 9))
+  (call assert_unique)
+  (call assert_no_nulls)
+  (call print))

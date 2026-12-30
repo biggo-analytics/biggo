@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, ArrowPrimitiveType, AsArray, Date32Array, Decimal128Array, Float64Array,
-    Int64Array, PrimitiveArray, RecordBatch, StringArray, UInt32Array,
+    Int64Array, PrimitiveArray, RecordBatch, StringArray, UInt32Array, new_null_array,
 };
-use arrow::compute::cast;
+use arrow::compute::{cast, take};
 use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
 use arrow::row::{RowConverter, SortField};
 use biggo_plan::{
@@ -1282,6 +1282,8 @@ struct State {
     /// What the keys look like. Without keys the whole input is one group.
     format: Option<Arc<Format>>,
     groups: Groups,
+    /// Where these groups are the totals of others: for each of those, the one it belongs to.
+    whole: Vec<u32>,
     /// Each aggregate, and where the program asks for it.
     accs: Vec<(Acc, Origin)>,
 }
@@ -1297,42 +1299,43 @@ impl State {
                 Some(format) => Groups::new(format),
                 None => Groups::default(),
             },
+            whole: Vec::new(),
             accs: accs.collect::<Result<_>>()?,
         })
     }
 
-    fn update(
-        &mut self,
-        batch: &RecordBatch,
-        keys: &Named<Expr>,
-        aggs: &Named<AggCall>,
-    ) -> Result<()> {
-        let rows = batch.num_rows();
-        let groups: Vec<u32> = match &self.format {
-            Some(format) => {
-                let mut columns = Vec::with_capacity(keys.len());
-                for (_, key) in keys {
-                    columns.push(eval_array(key, batch)?);
-                }
-                self.groups.number(&format.keys(&columns)?)
-            }
-            None => vec![0; rows],
-        };
-        let count = self.count();
-        for ((acc, origin), (_, call)) in self.accs.iter_mut().zip(aggs) {
-            let values = match &call.arg {
-                Some(arg) => Some(eval_array(arg, batch)?),
-                None => None,
-            };
-            match (&values, &call.arg2) {
-                (Some(first), Some(second)) if call.func.extra() == Extra::Column => {
-                    let second = eval_array(second, batch)?;
-                    traced(acc.update_pair(first, &second, &groups, count), *origin)?;
-                }
-                _ => traced(acc.update(values.as_ref(), &groups, count), *origin)?,
+    /// The group of each row that has the key in `columns`.
+    fn number(&mut self, columns: &[ArrayRef], rows: usize) -> Result<Vec<u32>> {
+        match &self.format {
+            Some(format) => Ok(self.groups.number(&format.keys(columns)?)),
+            None => Ok(vec![0; rows]),
+        }
+    }
+
+    /// The group of each row, as `number` gives it, where `parts` are the groups of the rows by
+    /// more keys. Each of those belongs to one group here, and is looked up only once.
+    fn number_parts(&mut self, columns: &[ArrayRef], parts: &[u32]) -> Result<Vec<u32>> {
+        let mut known = self.whole.len() as u32;
+        let mut new = Vec::new();
+        for (row, part) in (0u32..).zip(parts) {
+            if *part == known {
+                new.push(row);
+                known += 1;
             }
         }
-        Ok(())
+        if !new.is_empty() {
+            let rows = UInt32Array::from(new);
+            let mut firsts = Vec::with_capacity(columns.len());
+            for column in columns {
+                firsts.push(take(column, &rows, None)?);
+            }
+            let whole = self.number(&firsts, rows.len())?;
+            self.whole.extend(whole);
+        }
+        Ok(parts
+            .iter()
+            .map(|part| self.whole[*part as usize])
+            .collect())
     }
 
     fn count(&self) -> usize {
@@ -1369,18 +1372,64 @@ impl State {
         Ok(added)
     }
 
-    /// The result: one row per group, in group order.
+    /// The result: one row per group, in group order. A key that the groups are not made by is
+    /// null in all of them.
     fn finish(self, aggs: &Named<AggCall>, schema: &Schema) -> Result<RecordBatch> {
         let count = self.count();
         let mut columns: Vec<ArrayRef> = match &self.format {
             Some(format) => self.groups.into_columns(format)?,
             None => Vec::new(),
         };
+        let keys = schema.fields.len() - aggs.len();
+        for key in &schema.fields[columns.len()..keys] {
+            columns.push(new_null_array(&arrow_type(key.ty.dtype), count));
+        }
         for ((acc, origin), (_, call)) in self.accs.into_iter().zip(aggs) {
             columns.push(canonical(traced(acc.finish(call.ty, count), origin)?));
         }
         make_batch(schema, columns, count)
     }
+}
+
+/// Adds the rows of a batch to its groups, and to the groups by fewer keys that follow.
+fn update(
+    levels: &mut [State],
+    batch: &RecordBatch,
+    keys: &Named<Expr>,
+    aggs: &Named<AggCall>,
+) -> Result<()> {
+    let mut columns = Vec::with_capacity(keys.len());
+    for (_, key) in keys {
+        columns.push(eval_array(key, batch)?);
+    }
+    let mut groups: Vec<Vec<u32>> = Vec::with_capacity(levels.len());
+    for (left_out, level) in levels.iter_mut().enumerate() {
+        let columns = &columns[..keys.len() - left_out];
+        groups.push(match groups.last() {
+            None => level.number(columns, batch.num_rows())?,
+            Some(parts) => level.number_parts(columns, parts)?,
+        });
+    }
+    for (index, (_, call)) in aggs.iter().enumerate() {
+        let values = match &call.arg {
+            Some(arg) => Some(eval_array(arg, batch)?),
+            None => None,
+        };
+        let second = match &call.arg2 {
+            Some(second) if call.func.extra() == Extra::Column => Some(eval_array(second, batch)?),
+            _ => None,
+        };
+        for (level, groups) in levels.iter_mut().zip(&groups) {
+            let count = level.count();
+            let (acc, origin) = &mut level.accs[index];
+            let updated = match (&values, &second) {
+                (Some(first), Some(second)) => acc.update_pair(first, second, groups, count),
+                _ => acc.update(values.as_ref(), groups, count),
+            };
+            traced(updated, *origin)?;
+        }
+    }
+    Ok(())
 }
 
 /// Marks a group that a merge leaves out.
@@ -1397,44 +1446,75 @@ pub fn aggregate(
     mut input: BatchIter,
     keys: &Named<Expr>,
     aggs: &Named<AggCall>,
+    totals: bool,
     schema: &Schema,
 ) -> Result<BatchIter> {
-    let format = match keys {
-        [] => None,
-        _ => {
-            let types = keys.iter().map(|(_, key)| key.ty.dtype);
-            Some(Arc::new(Format::new(types)?))
-        }
-    };
-    let new_state = || State::new(&format, aggs);
+    // The rows are grouped by all of the keys and, with totals, by one less each time, at the
+    // end by none. The totals are not those of the groups before them, but of the rows: that is
+    // how a float sum, or the first value, is the one that `agg` without the key gives.
+    let fewest = if totals { 0 } else { keys.len() };
+    let mut formats = Vec::new();
+    for count in (fewest..=keys.len()).rev() {
+        let types = keys[..count].iter().map(|(_, key)| key.ty.dtype);
+        formats.push(match count {
+            0 => None,
+            _ => Some(Arc::new(Format::new(types)?)),
+        });
+    }
     // The input is taken a window at a time, so that it is never all in memory at once. Its
     // batches are aggregated in runs, each on its own core. Runs have a fixed size: how the
     // rows are grouped into partial results, and with it the rounding of a floating-point
     // sum, must not depend on the machine.
-    let mut runs: Vec<State> = Vec::new();
+    let mut runs: Vec<Vec<State>> = formats.iter().map(|_| Vec::new()).collect();
     let window = RUN * rayon::current_num_threads();
     loop {
         let batches: Vec<RecordBatch> = input.by_ref().take(window).collect::<Result<_>>()?;
         if batches.is_empty() {
             break;
         }
-        let aggregated = batches.par_chunks(RUN).map(|run| -> Result<State> {
-            let mut state = new_state()?;
+        let aggregated = batches.par_chunks(RUN).map(|run| -> Result<Vec<State>> {
+            let levels = formats.iter().map(|format| State::new(format, aggs));
+            let mut levels = levels.collect::<Result<Vec<_>>>()?;
             for batch in run {
-                state.update(batch, keys, aggs)?;
+                update(&mut levels, batch, keys, aggs)?;
             }
-            Ok(state)
+            Ok(levels)
         });
-        runs.extend(in_order(aggregated.collect())?);
+        for levels in in_order(aggregated.collect())? {
+            for (runs, level) in runs.iter_mut().zip(levels) {
+                runs.push(level);
+            }
+        }
     }
+    // Of no rows there is no total.
+    if totals && runs[0].iter().all(|run| run.groups.is_empty()) {
+        runs.truncate(1);
+    }
+    let mut results = Vec::with_capacity(runs.len());
+    for (format, runs) in formats.iter().zip(runs) {
+        results.push(merged(&runs, format, aggs, schema)?);
+    }
+    Ok(match results.len() {
+        1 => results.remove(0),
+        _ => Box::new(results.into_iter().flatten()),
+    })
+}
 
+/// The groups of all runs together, in the order in which they first appear.
+fn merged(
+    runs: &[State],
+    format: &Option<Arc<Format>>,
+    aggs: &Named<AggCall>,
+    schema: &Schema,
+) -> Result<BatchIter> {
+    let new_state = || State::new(format, aggs);
     let groups: usize = runs.iter().map(|run| run.groups.len()).sum();
     let partitions = rayon::current_num_threads();
     if groups >= PARTITION_MIN && partitions > 1 {
-        return merge_partitioned(&runs, partitions, &new_state, aggs, schema);
+        return merge_partitioned(runs, partitions, &new_state, aggs, schema);
     }
     let mut total = new_state()?;
-    for run in &runs {
+    for run in runs {
         total.merge(run, |_| true)?;
     }
     Ok(slices(total.finish(aggs, schema)?))

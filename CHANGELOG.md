@@ -24,11 +24,28 @@ What is new in each version, and what a program that was written for the one bef
 - [`exists`, `list_files`, `read_text` and `write_text`](docs/05-data-sources.md#files-as-values) work with
   files as values.
 - `parse_number` reads an amount whose currency stands outside of its parentheses: `(1,200.00) €`.
+- [`join(b, on = customer_id == id)`](docs/04-tables.md#join) for a key that has a name in each table.
+  `left_on` and `right_on` work as before.
+- [`join(..., expect = "one")`](docs/04-tables.md#a-join-that-must-not-repeat-rows) stops the program
+  where a row has several partners, instead of counting it twice.
+- [`join(..., asof = day >= since)`](docs/04-tables.md#the-nearest-row-asof) takes the nearest row: the price
+  or the rate that was in force on a day.
+- [`agg(..., totals = true)`](docs/04-tables.md#totals) adds a row for each group of groups, and one for the
+  whole table.
+- [`complete` and `date_range`](docs/04-tables.md#rows-for-what-did-not-happen) add the rows for days,
+  months or products without any.
+- [`assert_unique` and `assert_no_nulls`](docs/04-tables.md#checking-a-table) say in the program what it
+  relies on, and [`scalar(t)`](docs/04-tables.md#tables-and-lists-of-records) gives the value of a table
+  that has only one.
 
 ### Changed
 
-- The four new functions take their names away from a program that declares a function called `exists`,
-  `list_files`, `read_text` or `write_text`.
+- The new functions take their names away from a program that declares a function called
+  `assert_no_nulls`, `assert_unique`, `complete`, `date_range`, `exists`, `list_files`, `read_text`,
+  `scalar` or `write_text`.
+- An argument of a built-in function that is given twice, as in `join(b, on = id, how = "left", how = "inner")`,
+  is an error before the program runs. The second one used to win. So is a column that `rename` gives two
+  new names.
 - A pattern that cannot read any date, such as `"dd/mm/yyyy"` or `"%d/%m"`, is an error in `parse_date` and
   its like before the program runs. It used to be one for each value, or null in `try_parse_date`.
 - `%y` with `era = "buddhist"` reads two digits as a year from 2500 to 2599: `69` is 2569, which is 2026.

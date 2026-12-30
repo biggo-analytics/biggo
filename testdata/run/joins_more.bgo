@@ -1,0 +1,69 @@
+// Keys with two names, the nearest row, and a join that must not make or lose rows.
+type Sale = { id: int, item: string, day: date, qty: int }
+type Price = { product: string, since: date, price: decimal }
+
+let sales = from_rows<Sale>([
+  { id: 1, item: "pen", day: @2026-01-05, qty: 2 },
+  { id: 2, item: "pen", day: @2026-02-01, qty: 1 },
+  { id: 3, item: "ink", day: @2026-02-10, qty: 4 },
+  { id: 4, item: "cap", day: @2026-02-11, qty: 3 },
+  { id: 5, item: "pen", day: @2025-12-31, qty: 9 },
+])
+let prices = from_rows<Price>([
+  { product: "pen", since: @2026-02-01, price: 1.75d },
+  { product: "pen", since: @2026-01-01, price: 1.50d },
+  { product: "ink", since: @2026-02-10, price: 7.00d },
+  { product: "ink", since: @2026-02-10, price: 8.00d },
+  { product: "ink", since: @2026-03-10, price: 9.00d },
+])
+
+// A key that has a name in each table stays two columns.
+sales |> join(prices, on = item == product) |> count() |> print()
+sales |> join(prices, on = [item == product, day == since]) |> print()
+sales |> join(prices, on = item == product and day == since, how = "anti") |> print()
+
+// The price on the day of the sale: the last one that began on it or before.
+sales |> join(prices, on = item == product, asof = day >= since) |> print()
+sales |> join(prices, on = item == product, asof = day >= since, how = "left") |> print()
+// The one before that, the next one, and the one after the day.
+sales |> join(prices, on = item == product, asof = day > since) |> print()
+sales |> join(prices, on = item == product, asof = day <= since) |> print()
+sales |> join(prices, on = item == product, asof = day < since) |> print()
+
+// One name is a column of both tables, and stays one.
+let quotes = prices |> select(item = product, day = since, price)
+sales |> join(quotes, on = item, asof = day) |> print()
+// Without a key, the nearest of all rows.
+sales |> join(quotes |> drop(item), asof = day, how = "left") |> print()
+// The steps after a join do not change which row is the nearest.
+sales
+  |> join(quotes, on = item, asof = day)
+  |> where(price > 7.50d or qty < 2)
+  |> select(id, price)
+  |> print()
+
+// Numbers and moments go as well as dates. Null and NaN are near nothing.
+let steps = from_rows<{ from: float?, rate: float }>([
+  { from: 0.0, rate: 0.0 },
+  { from: 1000.0, rate: 0.1 },
+  { from: null, rate: 0.5 },
+  { from: 0.0 / 0.0, rate: 0.6 },
+])
+from_rows<{ income: float? }>([
+  { income: 999.5 }, { income: 1000.0 }, { income: -1.0 }, { income: null }, { income: 0.0 / 0.0 },
+])
+  |> join(steps, asof = income >= from, how = "left")
+  |> print()
+let shifts = from_rows([
+  { start: @2026-01-01T06:00, shift: "early" },
+  { start: @2026-01-01T14:00, shift: "late" },
+])
+from_rows([{ at: @2026-01-01T13:59:59 }, { at: @2026-01-01T14:00 }])
+  |> join(shifts, asof = at >= start)
+  |> print()
+
+// Each sale has one price, or none, and no sale is there twice.
+let products = from_rows([{ product: "pen", kind: "office" }, { product: "ink", kind: "office" }])
+sales |> join(products, on = item == product, how = "left", expect = "one") |> print()
+sales |> where(item != "cap") |> join(products, on = item == product, expect = "one") |> count() |> print()
+products |> join(sales |> rename(product = item) |> distinct(product), on = product, how = "full", expect = "one") |> print()

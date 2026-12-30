@@ -259,10 +259,16 @@ impl Pipeline<'_> {
                 format!("{call}({})", self.random.below(6))
             }
             11 => {
-                let keys = self.some(2);
+                let mut keys = self.some(2);
                 let (calls, made) = self.aggregates();
+                // A total has null in the columns that it sums over.
+                let totals = self.random.chance(40) && !keys.iter().any(|key| key.nullable);
+                for key in &mut keys {
+                    key.nullable |= totals;
+                }
                 let names: Vec<&str> = keys.iter().map(|key| key.name.as_str()).collect();
-                let step = format!("group({}) |> agg({calls})", names.join(", "));
+                let totals = if totals { ", totals = true" } else { "" };
+                let step = format!("group({}) |> agg({calls}{totals})", names.join(", "));
                 self.columns = keys;
                 self.columns.extend(made);
                 step
@@ -340,16 +346,38 @@ impl Pipeline<'_> {
                 let how = *self
                     .random
                     .pick(&["inner", "left", "right", "full", "semi", "anti"]);
+                let number = self.of(Type::Int).expect("`id` is an int").name;
                 if matches!(how, "right" | "full") {
                     for old in &mut self.columns {
                         old.nullable |= old.name != "id";
                     }
                 }
+                let op = *self.random.pick(&[">=", ">", "<=", "<"]);
+                let (mut right, mut by) = ("b".to_string(), "on = id".to_string());
+                let kind = match how {
+                    "inner" | "left" => self.random.below(8),
+                    _ => 8,
+                };
+                match kind {
+                    // The nearest row of `b`.
+                    0 => by = format!("asof = id {op} id"),
+                    1 => by = format!("on = id, asof = {number} {op} m"),
+                    // A key that has two names.
+                    2 => {
+                        let name = self.new_name();
+                        right = format!("b |> rename({name} = id)");
+                        by = format!("on = {number} == {name}");
+                        self.columns.push(column(&name, Type::Int, how != "inner"));
+                    }
+                    // Often there is a row that has two partners, or none.
+                    3 => by = "on = id, expect = \"one\"".to_string(),
+                    _ => {}
+                }
                 if !matches!(how, "semi" | "anti") {
                     self.columns.push(column("w", Type::Str, how != "inner"));
                     self.columns.push(column("m", Type::Int, true));
                 }
-                format!("join(b, on = id, how = \"{how}\")")
+                format!("join({right}, {by}, how = \"{how}\")")
             }
         };
         self.steps.push(step);

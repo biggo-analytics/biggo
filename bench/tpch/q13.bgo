@@ -7,7 +7,7 @@ let counted = orders
   |> agg(n = count())
 
 customer
-  |> join(counted, left_on = c_custkey, right_on = o_custkey, how = "left")
+  |> join(counted, on = c_custkey == o_custkey, how = "left")
   |> group(c_count = n ?? 0)
   |> agg(custdist = count())
   |> sort(desc(custdist), desc(c_count))

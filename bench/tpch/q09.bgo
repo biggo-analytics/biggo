@@ -2,16 +2,11 @@
 import "tables.bgo"
 
 lineitem
-  |> join(
-    part |> where(contains(p_name, "green")),
-    left_on = l_partkey,
-    right_on = p_partkey,
-    how = "semi",
-  )
-  |> join(partsupp, left_on = [l_partkey, l_suppkey], right_on = [ps_partkey, ps_suppkey])
-  |> join(supplier, left_on = l_suppkey, right_on = s_suppkey)
-  |> join(nation, left_on = s_nationkey, right_on = n_nationkey)
-  |> join(orders, left_on = l_orderkey, right_on = o_orderkey)
+  |> join(part |> where(contains(p_name, "green")), on = l_partkey == p_partkey, how = "semi")
+  |> join(partsupp, on = [l_partkey == ps_partkey, l_suppkey == ps_suppkey])
+  |> join(supplier, on = l_suppkey == s_suppkey)
+  |> join(nation, on = s_nationkey == n_nationkey)
+  |> join(orders, on = l_orderkey == o_orderkey)
   |> group(n_name, o_year = year(o_orderdate))
   |> agg(sum_profit = sum(net(l_extendedprice, l_discount) - ps_supplycost * l_quantity))
   |> sort(n_name, desc(o_year))

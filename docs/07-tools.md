@@ -155,8 +155,8 @@ biggo explain report.bgo
 Runs the program in a mode where **no table is printed or written**: at every point where the
 program would do that, it prints the plan of the query instead, both the plan as written (`plan`)
 and the optimized plan (`optimized plan`). Code that is not about tables runs as usual. A query
-whose result the program goes on with, as with `count`, `to_rows` or `collect`, runs once its plan is
-printed: what the program does next depends on it. Use it to see whether:
+whose result the program goes on with, as with `count`, `scalar`, `to_rows` or `collect`, runs once its
+plan is printed: what the program does next depends on it. Use it to see whether:
 
 - a filter is pushed down into the step that reads the file (`Scan ... where ...`)
 - only the columns that are needed are read (the list after `Scan`)

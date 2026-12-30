@@ -171,7 +171,18 @@ pub enum Builtin {
     ToRows,
     /// The one row of a table that has exactly one, as a record.
     OnlyRow,
-    /// A table whose rows are the records of a list.
+    /// The value of a table that has one row and one column.
+    Scalar,
+    /// The first argument, unless the second, a table of values that several rows have, has a
+    /// row.
+    AssertUnique,
+    /// The first argument, unless the second, which has the number of rows and for each column
+    /// that of its values, shows that one is missing. The third has the rows that lack one.
+    AssertNoNulls,
+    /// A table of the days or the moments from one to another.
+    DateRange,
+    /// A table whose rows are the records of a list, or a table of one column with the values
+    /// of a list.
     FromRows,
     /// A table of summary statistics for each column.
     Describe,
@@ -242,6 +253,8 @@ impl Builtin {
                 | Fail
                 | Assert
                 | AssertEq
+                | AssertUnique
+                | AssertNoNulls
         )
     }
 }
