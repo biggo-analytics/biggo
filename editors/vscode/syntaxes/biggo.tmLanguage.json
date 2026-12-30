@@ -13,9 +13,6 @@
       "include": "#quoted-name"
     },
     {
-      "include": "#raw-string"
-    },
-    {
       "include": "#moment"
     },
     {
@@ -46,9 +43,111 @@
       "match": "//.*$"
     },
     "string": {
-      "name": "string.quoted.double.biggo",
-      "begin": "\"",
-      "end": "\"|$",
+      "patterns": [
+        {
+          "name": "string.quoted.triple.raw.biggo",
+          "begin": "\\br\"\"\"",
+          "end": "\"\"\""
+        },
+        {
+          "name": "string.quoted.triple.biggo",
+          "begin": "\\bf\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "include": "#escape"
+            },
+            {
+              "include": "#brace"
+            },
+            {
+              "name": "meta.template.expression.biggo",
+              "begin": "\\{",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.definition.template-expression.begin.biggo"
+                }
+              },
+              "end": "\\}",
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.definition.template-expression.end.biggo"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "#braces"
+                },
+                {
+                  "include": "$self"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.triple.biggo",
+          "begin": "\"\"\"",
+          "end": "\"\"\"",
+          "patterns": [
+            {
+              "include": "#escape"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.other.raw.biggo",
+          "match": "\\br\"[^\"\\n]*\""
+        },
+        {
+          "name": "string.quoted.double.biggo",
+          "begin": "\\bf\"",
+          "end": "\"|$",
+          "patterns": [
+            {
+              "include": "#escape"
+            },
+            {
+              "include": "#brace"
+            },
+            {
+              "name": "meta.template.expression.biggo",
+              "begin": "\\{",
+              "beginCaptures": {
+                "0": {
+                  "name": "punctuation.definition.template-expression.begin.biggo"
+                }
+              },
+              "end": "\\}|$",
+              "endCaptures": {
+                "0": {
+                  "name": "punctuation.definition.template-expression.end.biggo"
+                }
+              },
+              "patterns": [
+                {
+                  "include": "#braces"
+                },
+                {
+                  "include": "$self"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.biggo",
+          "begin": "\"",
+          "end": "\"|$",
+          "patterns": [
+            {
+              "include": "#escape"
+            }
+          ]
+        }
+      ]
+    },
+    "escape": {
       "patterns": [
         {
           "name": "constant.character.escape.biggo",
@@ -60,9 +159,21 @@
         }
       ]
     },
-    "raw-string": {
-      "name": "string.quoted.other.raw.biggo",
-      "match": "\\br\"[^\"\\n]*\""
+    "brace": {
+      "name": "constant.character.escape.biggo",
+      "match": "\\{\\{|\\}\\}"
+    },
+    "braces": {
+      "begin": "\\{",
+      "end": "\\}",
+      "patterns": [
+        {
+          "include": "#braces"
+        },
+        {
+          "include": "$self"
+        }
+      ]
     },
     "quoted-name": {
       "name": "variable.other.quoted.biggo",

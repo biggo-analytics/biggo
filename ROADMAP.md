@@ -150,16 +150,13 @@ Exists: `+ - * / %`, comparisons, `in` and `not in`, `and` `or` `not`, `??`, `if
 `is_null`, `abs` `round` `trunc` `floor` `ceil` `sqrt` `sign` `div` `pow` `exp` `ln` `log10` `log2`
 `log`, `greatest` `least` `clamp` `between`, `recode` `cut`, `is_nan` `is_finite`, `pi` and the
 trigonometric functions, `to_int` `to_float` `to_decimal` `to_string` `to_date` `to_datetime` `to_bool` and the
-`try_` form of each, `parse_number`, `null_if`, raw strings.
-
-| Feature | Result | What it does | Priority |
-| --- | --- | --- | --- |
-| interpolated strings: `f"total: {x}"` | `string` | Values written into text without `+` and `to_string` | Should |
+`try_` form of each, `parse_number`, `null_if`, raw strings, strings with values in them.
 
 - [x] `in` and `not in`, `greatest` and `least`, `null_if`, the `try_` conversions and `to_bool`
 - [x] `pow`, `exp`, `ln`, `log10`, `log2`, `log`, `sign` (which keeps the type of its argument),
       `div`, `trunc`, `clamp`, `between`, `is_nan`, `is_finite`, `pi` and trigonometry
 - [x] `parse_number`, and raw strings such as `r"\d+"`
+- [x] Strings with values in them, `f"total: {x}"`, and strings of several lines, between `"""`
 - [x] `hash`, a stable number for a value
 - [x] `recode`, which replaces codes by labels with a map, and `cut`, the range that a number falls in
 

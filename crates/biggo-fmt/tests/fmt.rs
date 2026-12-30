@@ -258,3 +258,54 @@ fn membership_and_raw_strings_keep_their_form() {
     );
     assert_eq!(biggo_fmt::format(&formatted).unwrap(), formatted);
 }
+
+#[test]
+fn strings_with_values_and_of_several_lines() {
+    check(
+        "let s=f\"{a+1} of {f(x,y)}\"",
+        "let s = f\"{a+1} of {f(x,y)}\"\n",
+    );
+    // The lines of a string go with the program around it, and its text stays what it is.
+    check(
+        "let q=\"\"\"\nselect a\n  from t\n\n\"\"\"",
+        "let q = \"\"\"\n  select a\n    from t\n\n  \"\"\"\n",
+    );
+    check(
+        "let t=read(db,\"\"\"\n      select 1\n      \"\"\",timeout=5) |> take(1)",
+        "let t = read(db, \"\"\"\n  select 1\n  \"\"\", timeout = 5)\n  |> take(1)\n",
+    );
+    check(
+        "fn f() -> string { \"\"\"\n\ta\n\t\"\"\" }",
+        "fn f() -> string {\n  \"\"\"\n    a\n    \"\"\"\n}\n",
+    );
+    check(
+        "f([\"\"\"\na\n\"\"\", \"b\"],\n)",
+        "f(\n  [\n    \"\"\"\n      a\n      \"\"\",\n    \"b\",\n  ],\n)\n",
+    );
+    // Values can go over lines, with comments, which stay where they are.
+    check(
+        "print(f\"\"\"\n  {\n    a // why\n  }\n  \"\"\") // done\n// end",
+        "print(f\"\"\"\n  {\n    a // why\n  }\n  \"\"\")  // done\n// end\n",
+    );
+    // A line of a value may have less space than the text; then nothing is moved.
+    check(
+        "let s = f\"\"\"\n    {a +\n  b}\n    \"\"\"",
+        "let s = f\"\"\"\n    {a +\n  b}\n    \"\"\"\n",
+    );
+    // Spaces at the end of a line are part of the text, and so is what a string in it has.
+    check(
+        "let s = f\"\"\"\n a  \n   \n {\"\"\"\n   b\n  \"\"\"}\n \"\"\"",
+        "let s = f\"\"\"\n  a  \n    \n  {\"\"\"\n    b\n   \"\"\"}\n  \"\"\"\n",
+    );
+    for source in [
+        "x(\"\"\"\r\n  a\r\n    b\r\n  \"\"\", r\"\\d\")",
+        "g(\"\"\"\na\n\"\"\", \"\"\"\n  b\n\"\"\")",
+        "h( // first\n  \"\"\"\n  a\n  \"\"\", // second\n  b)",
+        "let r = { a: \"\"\"\n\n x\n \"\"\", b: f\"{x}\" }",
+        "t |> f(\"\"\"\n    a {{\n    \"\"\") |> g(f\"\"\"\n{x}}}\n\"\"\", 1)",
+    ] {
+        let formatted = format(source).unwrap();
+        assert_eq!(meaning(source), meaning(&formatted), "{formatted}");
+        assert_eq!(format(&formatted).unwrap(), formatted);
+    }
+}

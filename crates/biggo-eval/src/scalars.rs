@@ -4,6 +4,8 @@
 //! therefore computed here, in the same way the engine computes them, and the rest go to
 //! the engine. A test holds the two to the same answers.
 
+use std::fmt::Write;
+
 use biggo_plan::{Date, ScalarFn, scalar, text as strings};
 
 use crate::value::{Decimal, Key, Value};
@@ -32,6 +34,24 @@ fn recode(args: &[Value]) -> Option<Value> {
     Some(found.unwrap_or(default).clone())
 }
 
+/// Writes `value` at the end of `text` as `to_string` gives it, and nothing for a null. `None`
+/// leaves it to the engine.
+fn write(value: &Value, text: &mut String) -> Option<()> {
+    match value {
+        Value::Null => {}
+        Value::Str(value) => text.push_str(value),
+        Value::Int(value) => write!(text, "{value}").ok()?,
+        Value::Bool(value) => write!(text, "{value}").ok()?,
+        Value::Float(value) => text.push_str(&scalar::format_float(*value)),
+        Value::Decimal(value) => text.push_str(&scalar::format_decimal(value.scaled())),
+        Value::Date(days) => write!(text, "{}", Date::from_days(*days)?).ok()?,
+        Value::DateTime(micros) => text.push_str(&scalar::format_datetime(*micros)),
+        Value::Duration(micros) => text.push_str(&scalar::format_duration(*micros)),
+        _ => return None,
+    }
+    Some(())
+}
+
 /// Applies `func` to `args` if it is a case computed here: `None` sends the call to the
 /// engine. An error is the message to stop the program with.
 pub fn call(func: ScalarFn, args: &[Value]) -> Option<Result<Value, String>> {
@@ -39,10 +59,17 @@ pub fn call(func: ScalarFn, args: &[Value]) -> Option<Result<Value, String>> {
     if func == IsNull {
         return Some(Ok(Value::Bool(matches!(args[0], Value::Null))));
     }
-    // `null_if` keeps its value when what it looks for is null, and `concat` leaves nulls
-    // out; the engine works those out.
-    if matches!(func, NullIf | Concat) {
+    // `null_if` keeps its value when what it looks for is null; the engine works that out.
+    if func == NullIf {
         return None;
+    }
+    // Nulls are left out.
+    if func == Concat {
+        let mut text = String::new();
+        for arg in args {
+            write(arg, &mut text)?;
+        }
+        return Some(Ok(Value::Str(text.into())));
     }
     // A default that is null does not make the value of a key null.
     if func == Recode {
@@ -55,12 +82,11 @@ pub fn call(func: ScalarFn, args: &[Value]) -> Option<Result<Value, String>> {
     let text = |text: String| Value::Str(text.into());
     Some(Ok(match (func, args) {
         (ToString, [Value::Str(value)]) => Value::Str(value.clone()),
-        (ToString, [Value::Int(value)]) => text(value.to_string()),
-        (ToString, [Value::Bool(value)]) => text(value.to_string()),
-        (ToString, [Value::Date(days)]) => text(Date::from_days(*days)?.to_string()),
-        (ToString, [Value::DateTime(micros)]) => text(scalar::format_datetime(*micros)),
-        (ToString, [Value::Duration(micros)]) => text(scalar::format_duration(*micros)),
-        (ToString, [Value::Decimal(value)]) => text(scalar::format_decimal(value.scaled())),
+        (ToString, [value]) => {
+            let mut written = String::new();
+            write(value, &mut written)?;
+            text(written)
+        }
 
         (ToInt, [Value::Int(value)]) => Value::Int(*value),
         (ToInt, [Value::Bool(value)]) => Value::Int(i64::from(*value)),

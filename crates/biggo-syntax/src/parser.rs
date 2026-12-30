@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 
 use crate::ast::{
@@ -41,6 +42,7 @@ pub fn parse(source: &str, interner: &mut Interner) -> Parsed {
         tokens,
         diags,
         comments,
+        unfinished,
     } = lex(source);
     let mut parser = Parser {
         src: source,
@@ -59,8 +61,38 @@ pub fn parse(source: &str, interner: &mut Interner) -> Parsed {
     Parsed {
         ast: parser.ast,
         comments,
-        incomplete: parser.hit_eof && parser.diags.len() == 1,
+        incomplete: (parser.hit_eof || unfinished) && parser.diags.len() == 1,
         diagnostics: parser.diags,
+    }
+}
+
+/// How a string is written.
+#[derive(Clone, Copy)]
+struct Form {
+    /// `r"..."`: a backslash stands for itself.
+    raw: bool,
+    /// `f"..."`: values stand in it, in braces.
+    holds: bool,
+    /// Between `"""`, over several lines.
+    block: bool,
+}
+
+impl Form {
+    /// The form of the string that `text` begins with.
+    fn of(text: &str) -> Form {
+        let (raw, holds) = (text.starts_with('r'), text.starts_with('f'));
+        let block = text.trim_start_matches(['r', 'f']).starts_with("\"\"\"");
+        Form { raw, holds, block }
+    }
+
+    /// How long the quotes at either end are.
+    fn quotes(self) -> usize {
+        if self.block { 3 } else { 1 }
+    }
+
+    /// How long what stands before the text is.
+    fn opening(self) -> usize {
+        self.quotes() + usize::from(self.raw || self.holds)
     }
 }
 
@@ -119,6 +151,7 @@ fn starts_expr(kind: TokenKind) -> bool {
             | Int
             | Float
             | Str
+            | FStrStart
             | Decimal
             | Date
             | Match
@@ -195,7 +228,7 @@ impl<'a> Parser<'a> {
         let Some(body) = quoted else {
             return self.interner.intern(text);
         };
-        let name = self.unescape(body, span.start as usize + 1);
+        let name = self.unescape(body, span.start as usize + 1, false);
         let name = name.unwrap_or(body.into());
         // The compiler gives such names to what it adds to a query itself.
         if name.contains('\0') {
@@ -204,9 +237,10 @@ impl<'a> Parser<'a> {
         self.interner.intern(&name)
     }
 
-    /// The text that `body`, which starts at `start`, stands for with its escapes.
-    fn unescape(&mut self, body: &'a str, start: usize) -> PResult<Cow<'a, str>> {
-        unescape(body).map_err(|(place, message)| {
+    /// The text that `body`, which starts at `start`, stands for with its escapes. With
+    /// `holds`, values can stand in it in braces.
+    fn unescape(&mut self, body: &'a str, start: usize, holds: bool) -> PResult<Cow<'a, str>> {
+        unescape(body, holds).map_err(|(place, message)| {
             let span = Span::new((start + place.start) as u32, (start + place.end) as u32);
             self.error(span, message)
         })
@@ -249,12 +283,19 @@ impl<'a> Parser<'a> {
                 self.error(Span::new(end, end), message)
             }
             _ => {
-                let mut message = format!("expected {what}, found `{}`", self.text(tok.span));
+                let span = match tok.kind {
+                    // Of a string that goes on after a value, only the `}` is in the way.
+                    TokenKind::FStrMiddle | TokenKind::FStrEnd => {
+                        Span::new(tok.span.start, tok.span.start + 1)
+                    }
+                    _ => tok.span,
+                };
+                let mut message = format!("expected {what}, found `{}`", self.text(span));
                 if let Some(advice) = self.advice(what) {
                     message.push_str("; ");
                     message.push_str(&advice);
                 }
-                self.error(tok.span, message)
+                self.error(span, message)
             }
         }
     }
@@ -265,8 +306,8 @@ impl<'a> Parser<'a> {
         let mut open = Vec::new();
         for token in &self.tokens {
             match token.kind {
-                LParen | LBracket | LBrace => open.push(token.span),
-                RParen | RBracket | RBrace => drop(open.pop()),
+                LParen | LBracket | LBrace | FStrStart => open.push(token.span),
+                RParen | RBracket | RBrace | FStrEnd => drop(open.pop()),
                 _ => {}
             }
         }
@@ -282,7 +323,18 @@ impl<'a> Parser<'a> {
         let text = self.text(tok.span);
         let after_value = matches!(
             before.kind,
-            Ident | Int | Float | Str | Decimal | Date | True | False | Null | RParen | RBracket
+            Ident
+                | Int
+                | Float
+                | Str
+                | FStrEnd
+                | Decimal
+                | Date
+                | True
+                | False
+                | Null
+                | RParen
+                | RBracket
         );
         let advice = match tok.kind {
             // `map(xs, lambda x: x + 1)`
@@ -315,8 +367,19 @@ impl<'a> Parser<'a> {
                 ));
             }
             Gt if before.kind == Percent => "a pipeline is written with `|>`",
+            // `F"{x}"`, `rf"{x}"`
             Str if before.kind == Ident && before.span.end == tok.span.start => {
-                "texts are put together with `+` or with `concat(a, b)`"
+                match self.text(before.span).to_lowercase().as_str() {
+                    "f" => "a string with values in it is written `f\"{x}\"`, with a small `f`",
+                    "r" => {
+                        "a string that takes `\\` as it is, is written `r\"\\d\"`, with a small `r`"
+                    }
+                    "rf" | "fr" => "a string has one letter before it, `f` or `r`",
+                    _ => "a string with values in it is written `f\"{x}\"`",
+                }
+            }
+            Str | FStrStart if after_value && !tok.newline_before => {
+                "texts are put together with `+`, or in one, as in `f\"{a} {b}\"`"
             }
             Eq if matches!(before.kind, Plus | Minus | Star | Slash) => {
                 "a variable does not change; `let x = x + 1` makes a new one of that name"
@@ -480,8 +543,8 @@ impl<'a> Parser<'a> {
                 Let | Type | Fn | Import if tok.newline_before => return,
                 RBrace if depth == 0 => return,
                 kind if depth == 0 && tok.newline_before && starts_expr(kind) => return,
-                LParen | LBracket | LBrace => depth += 1,
-                RParen | RBracket | RBrace => depth = depth.saturating_sub(1),
+                LParen | LBracket | LBrace | FStrStart => depth += 1,
+                RParen | RBracket | RBrace | FStrEnd => depth = depth.saturating_sub(1),
                 _ => {}
             }
             self.bump();
@@ -836,6 +899,7 @@ impl<'a> Parser<'a> {
             TokenKind::Int => Expr::Int(self.int_value(tok.span)?),
             TokenKind::Float => Expr::Float(self.float_value(tok.span)?),
             TokenKind::Str => Expr::Str(self.str_value(tok.span)?),
+            TokenKind::FStrStart => return self.interpolated(),
             TokenKind::Decimal => Expr::Decimal(self.decimal_value(tok.span)?),
             TokenKind::Date if self.text(tok.span).contains('T') => {
                 Expr::DateTime(self.datetime_value(tok.span)?)
@@ -1084,14 +1148,196 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The text of a string in which no value stands.
     fn str_value(&mut self, span: Span) -> PResult<Arc<str>> {
-        let raw = self.src.as_bytes()[span.start as usize] == b'r';
-        let body_start = span.start as usize + 1 + usize::from(raw);
-        let body = &self.src[body_start..span.end as usize - 1];
-        match raw {
-            true => Ok(body.into()),
-            false => self.unescape(body, body_start).map(Arc::from),
+        let form = Form::of(self.text(span));
+        let (start, end) = (span.start as usize + form.opening(), span.end as usize);
+        let body = start..end - form.quotes();
+        if form.block {
+            let mut texts = self.block_texts(&[body], form)?;
+            return Ok(texts.remove(0));
         }
+        self.string_text(body, form)
+    }
+
+    /// Parses a string with values in it, from the part before the first one on.
+    fn interpolated(&mut self) -> PResult<ExprId> {
+        let (outer, reported) = (self.depth, self.diags.len());
+        let first = self.peek().span;
+        let form = Form::of(self.text(first));
+        let mut values = Vec::new();
+        let bodies = self.values_in_string(form, &mut values).inspect_err(|_| {
+            // Where the lexer gave up, which it has reported, the string is over, and what was
+            // open in it.
+            if let Some(end) = self.given_up() {
+                self.diags.truncate(reported);
+                self.pos = end;
+                self.depth = outer;
+            }
+        })?;
+        let texts = match form.block {
+            true => self.block_texts(&bodies, form)?,
+            false => {
+                let texts = bodies.into_iter().map(|body| self.string_text(body, form));
+                texts.collect::<PResult<_>>()?
+            }
+        };
+        let span = Span::new(first.start, self.prev_end());
+        Ok(self.ast.alloc(Expr::Interpolated { texts, values }, span))
+    }
+
+    /// Parses the values of a string up to its end. Returns where the texts before, between and
+    /// after them are, without the quotes and the braces.
+    fn values_in_string(
+        &mut self,
+        form: Form,
+        values: &mut Vec<ExprId>,
+    ) -> PResult<Vec<Range<usize>>> {
+        let first = self.bump().span;
+        let mut bodies = Vec::new();
+        bodies.push(first.start as usize + form.opening()..first.end as usize - 1);
+        self.depth += 1;
+        loop {
+            let tok = self.peek();
+            if matches!(tok.kind, TokenKind::FStrMiddle | TokenKind::FStrEnd) {
+                let brace = Span::new(self.prev_end() - 1, tok.span.start + 1);
+                let message = "a value has to stand between these braces; a brace of the text is \
+                               written twice, as in `{{`";
+                return Err(self.error(brace, message));
+            }
+            values.push(self.expr()?);
+            let part = self.peek();
+            let end = match part.kind {
+                TokenKind::FStrMiddle => 1,
+                TokenKind::FStrEnd => form.quotes(),
+                _ => return Err(self.expected("`}`")),
+            };
+            self.bump();
+            bodies.push(part.span.start as usize + 1..part.span.end as usize - end);
+            if part.kind == TokenKind::FStrEnd {
+                self.depth -= 1;
+                return Ok(bodies);
+            }
+        }
+    }
+
+    /// Where the lexer gave up on the string that the parser is in a value of, if it did.
+    fn given_up(&self) -> Option<usize> {
+        let mut inner = 0;
+        for (at, token) in self.tokens.iter().enumerate().skip(self.pos) {
+            match token.kind {
+                TokenKind::Error => return Some(at),
+                TokenKind::FStrStart => inner += 1,
+                TokenKind::FStrEnd if inner == 0 => return None,
+                TokenKind::FStrEnd => inner -= 1,
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The text that a part of a string stands for, as it is written in one line.
+    fn string_text(&mut self, body: Range<usize>, form: Form) -> PResult<Arc<str>> {
+        let start = body.start;
+        let body = &self.src[body];
+        match form.raw {
+            true => Ok(body.into()),
+            false => self.unescape(body, start, form.holds).map(Arc::from),
+        }
+    }
+
+    /// The texts of a string in `"""`, which stands in `bodies` with values between them. It
+    /// begins in the line after the quotes. Those that close it stand in a line of their own,
+    /// and the space before them, which is there for the sake of the program, is taken off
+    /// every line.
+    fn block_texts(&mut self, bodies: &[Range<usize>], form: Form) -> PResult<Vec<Arc<str>>> {
+        let first = &self.src[bodies[0].clone()];
+        let opening = first
+            .find('\n')
+            .filter(|end| first[..*end].trim().is_empty());
+        let Some(opening) = opening else {
+            let start = bodies[0].start;
+            let line = first.find('\n').unwrap_or(first.len());
+            let message = "the text of a string in `\"\"\"` begins in the line after them";
+            return Err(self.error(Span::new(start as u32, (start + line) as u32), message));
+        };
+        let last = bodies.last().expect("a string has a text").clone();
+        let closing = self.src[last.clone()]
+            .rfind('\n')
+            .map(|end| last.start + end + 1);
+        let indent = closing.map(|start| &self.src[start..last.end]);
+        let Some(indent) = indent.filter(|indent| indent.trim().is_empty()) else {
+            let message = "the `\"\"\"` that close a string stand in a line of their own, and \
+                           the space before them is taken off every line";
+            return Err(self.error(Span::new(last.end as u32, last.end as u32 + 3), message));
+        };
+        let mut texts = Vec::with_capacity(bodies.len());
+        for (index, body) in bodies.iter().enumerate() {
+            let mut body = body.clone();
+            if index == 0 {
+                body.start += opening + 1;
+            }
+            let last = index + 1 == bodies.len();
+            if let Some(closing) = closing.filter(|_| last) {
+                // The line break before the closing quotes is not part of the text.
+                let text = &self.src[..closing - 1];
+                let text = text.strip_suffix('\r').unwrap_or(text);
+                body.end = text.len().max(body.start);
+            }
+            texts.push(self.block_text(body, [index == 0, last], indent, form)?);
+        }
+        Ok(texts)
+    }
+
+    /// One text of a string in `"""`. `ends` says whether it is the first one, which begins at
+    /// the start of a line, and whether it is the last, which no value follows.
+    fn block_text(
+        &mut self,
+        body: Range<usize>,
+        ends: [bool; 2],
+        indent: &str,
+        form: Form,
+    ) -> PResult<Arc<str>> {
+        let [first, last] = ends;
+        let mut text = String::with_capacity(body.len());
+        let mut start = body.start;
+        for (number, line) in self.src[body.clone()].split('\n').enumerate() {
+            let next = start + line.len() + 1;
+            let ended = next <= body.end;
+            let mut line = start..start + line.len();
+            if number > 0 {
+                text.push('\n');
+            }
+            // The text is the same however the file ends its lines.
+            if ended && self.src[line.clone()].ends_with('\r') {
+                line.end -= 1;
+            }
+            if number > 0 || first {
+                let written = &self.src[line.clone()];
+                if written.starts_with(indent) {
+                    line.start += indent.len();
+                } else if written.trim().is_empty() && (ended || last) {
+                    line.start = line.end;
+                } else {
+                    let space = written.len() - written.trim_start().len();
+                    let message = match space < indent.len() {
+                        true => {
+                            "this line begins before the `\"\"\"` that close the string, whose \
+                             space is taken off every line"
+                        }
+                        false => {
+                            "this line begins with other space than the `\"\"\"` that close the \
+                             string: tabs in the one place, spaces in the other"
+                        }
+                    };
+                    let at = Span::new(line.start as u32, (line.start + space.max(1)) as u32);
+                    return Err(self.error(at, message));
+                }
+            }
+            text.push_str(&self.string_text(line, form)?);
+            start = next;
+        }
+        Ok(text.into())
     }
 
     fn decimal_value(&mut self, span: Span) -> PResult<i128> {
@@ -1188,6 +1434,107 @@ mod tests {
             "(|> (+ a b) (call f) (call g 1))"
         );
         assert_eq!(dump("(t |> count()) > 1"), "(> (|> t (call count)) 1)");
+    }
+
+    #[test]
+    fn strings_with_values() {
+        assert_eq!(dump(r#"f"{a}""#), r#"(text "" a "")"#);
+        assert_eq!(
+            dump(r#"f"{n + 1} of {{{total}}}\n" + "x""#),
+            r#"(+ (text "" (+ n 1) " of {" total "}\n") "x")"#
+        );
+        assert_eq!(dump(r#"f"{{}} \u{e3f}""#), r#""{} ฿""#);
+        assert_eq!(
+            dump(r#"f"{m["k"]} {f"{x}"}" |> print()"#),
+            r#"(|> (text "" (index m "k") " " (text "" x "") "") (call print))"#
+        );
+        // A line that begins with a string begins a statement.
+        assert_eq!(dump("a\nf\"{b}\""), "a\n(text \"\" b \"\")");
+    }
+
+    #[test]
+    fn strings_of_several_lines() {
+        let text = |source: &str| dump(source);
+        assert_eq!(text("\"\"\"\nabc\n\"\"\""), r#""abc""#);
+        // The space of the closing quotes is taken off every line, and no more.
+        assert_eq!(
+            text("\"\"\"\n  a\n    b \n\n \n  \\\"\"\"\n  \"\"\""),
+            r#""a\n  b \n\n\n\"\"\"""#
+        );
+        assert_eq!(text("\"\"\"\n\"\"\""), r#""""#);
+        assert_eq!(text("\"\"\"  \n\n  \"\"\""), r#""""#);
+        assert_eq!(text("\"\"\"\n\n\n\"\"\""), r#""\n""#);
+        // The text does not depend on how the file ends its lines.
+        assert_eq!(text("\"\"\"\r\n\ta\r\n\t\tb\r\n\t\"\"\""), r#""a\n\tb""#);
+        assert_eq!(text("r\"\"\"\n \\d \"x\"\n \"\"\""), r#""\\d \"x\"""#);
+        assert_eq!(
+            text("f\"\"\"\n  {a}: {\n b +\nc}\n\n  {{d}}\n    {e}\n  \"\"\""),
+            r#"(text "" a ": " (+ b c) "\n\n{d}\n  " e "")"#
+        );
+    }
+
+    #[test]
+    fn mistakes_in_strings_have_one_message() {
+        let begins = "the text of a string in `\"\"\"` begins in the line after them";
+        assert_eq!(errors("\"\"\"abc\"\"\""), [begins]);
+        assert_eq!(errors("f\"\"\"{a}\n\"\"\""), [begins]);
+        assert_eq!(errors("\"\"\"\"\"\""), [begins]);
+        let closes = "the `\"\"\"` that close a string stand in a line of their own, and the space \
+                      before them is taken off every line";
+        assert_eq!(errors("\"\"\"\nabc\"\"\""), [closes]);
+        assert_eq!(errors("f\"\"\"\n{a}\"\"\""), [closes]);
+        let before = "this line begins before the `\"\"\"` that close the string, whose space is \
+                      taken off every line";
+        assert_eq!(errors("\"\"\"\n  a\n b\n  \"\"\""), [before]);
+        assert_eq!(errors("f\"\"\"\n {a}\n  \"\"\""), [before]);
+        let other = "this line begins with other space than the `\"\"\"` that close the string: \
+                     tabs in the one place, spaces in the other";
+        assert_eq!(errors("\"\"\"\n    a\n\t\"\"\""), [other]);
+        let empty = "a value has to stand between these braces; a brace of the text is written \
+                     twice, as in `{{`";
+        assert_eq!(errors("f\"a {} b\""), [empty]);
+        assert_eq!(errors("print(f\"{ }\")\nlet x = 1"), [empty]);
+        assert_eq!(errors("f\"{a b}\""), ["expected `}`, found `b`"]);
+        assert_eq!(errors("f\"{a +}\""), ["expected an expression, found `}`"]);
+        let open = "this `{` has no `}`; a value stands in braces, and a brace of the text is \
+                    written twice, as in `{{`";
+        for source in [
+            "f\"{a b {c}\"",
+            "f\"{f(a b\"",
+            "f\"{f\"{a b\"} {c}\"",
+            "f\"{a b\n",
+        ] {
+            assert_eq!(errors(source), [open], "{source}");
+        }
+        assert_eq!(
+            errors("f\"\\{a\\}\""),
+            ["a brace of the text is written `{{`"]
+        );
+        assert_eq!(
+            errors("\"\"\"\na \\\nb\n\"\"\""),
+            ["a line cannot end with a `\\`; the text goes on in the next line as it is"]
+        );
+        for (source, advice) in [
+            (
+                "F\"{a}\"",
+                "a string with values in it is written `f\"{x}\"`, with a small `f`",
+            ),
+            ("rf\"{a}\"", "a string has one letter before it, `f` or `r`"),
+            (
+                "\"a\" \"b\"",
+                "texts are put together with `+`, or in one, as in `f\"{a} {b}\"`",
+            ),
+        ] {
+            let messages = errors(source);
+            assert_eq!(messages.len(), 1, "{messages:?}");
+            assert!(messages[0].ends_with(advice), "{messages:?}");
+        }
+        // The next statement is read again, whatever was open in the string.
+        let parsed = parse("f\"{f(a\nlet x = 1\nprint(x)", &mut Interner::new());
+        assert_eq!((parsed.diagnostics.len(), parsed.ast.stmts.len()), (1, 2));
+        assert!(parse("print(\"\"\"\nabc", &mut Interner::new()).incomplete);
+        assert!(parse("print(f\"\"\"\n{a", &mut Interner::new()).incomplete);
+        assert!(!parse("print(f\"{a", &mut Interner::new()).incomplete);
     }
 
     #[test]

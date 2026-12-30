@@ -11,3 +11,5 @@ let in = 5
 let odd = 1 not 2
 let twice = 1 in [1] in [true]
 let raw = r"unterminated
+let lines = """
+  never closed

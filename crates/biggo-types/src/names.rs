@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use biggo_plan::{Schema, nearest, scalar};
-use biggo_syntax::ast::Date;
+use biggo_syntax::ast::{BinaryOp, Date};
 use biggo_syntax::{Name, Quoted, Span, Symbol, foreign};
 
 use crate::check::{Cx, Top};
@@ -110,7 +110,7 @@ impl Cx<'_> {
 
     /// What to add to the message that an operator does not take these two types: how to
     /// write what a string stands for.
-    pub(crate) fn literal_hint(&self, left: &Expr, right: &Expr) -> String {
+    pub(crate) fn literal_hint(&self, op: BinaryOp, left: &Expr, right: &Expr) -> String {
         for (text, other) in [(left, right), (right, left)] {
             if *text.ty.split_null().0 != Type::Str {
                 continue;
@@ -122,15 +122,28 @@ impl Cx<'_> {
                 ExprKind::Str(text) => Some(text),
                 _ => None,
             };
+            // `"total: " + total`
+            let added = op == BinaryOp::Add;
+            const PUT: &str = "`f\"{a} {b}\"` puts values of any type into one string";
+            let day = |text: &str| {
+                let day = Date::parse(text).map(|date| format!("@{date}"));
+                day.or_else(|| {
+                    let moment = scalar::parse_datetime(text)?;
+                    Some(format!("@{}", scalar::format_datetime(moment)))
+                })
+            };
             let hint = match (other.ty.split_null().0, written) {
-                (Type::Date | Type::DateTime, Some(text)) => {
-                    let day = Date::parse(text).map(|date| format!("@{date}"));
-                    let moment = || {
-                        let moment = scalar::parse_datetime(text)?;
-                        Some(format!("@{}", scalar::format_datetime(moment)))
-                    };
-                    let literal = day.or_else(moment).unwrap_or("@2026-01-31".into());
+                (Type::Date | Type::DateTime | Type::Duration, Some(text))
+                    if day(text).is_some() =>
+                {
+                    let literal = day(text).unwrap_or_default();
                     format!("; a date is written without quotes, as in `{literal}`")
+                }
+                (Type::Date | Type::DateTime, Some(_)) if !added => {
+                    "; a date is written without quotes, as in `@2026-01-31`".to_string()
+                }
+                (Type::Date | Type::DateTime | Type::Duration | Type::Bool, _) if added => {
+                    format!("; {PUT}")
                 }
                 (Type::Date | Type::DateTime, None) => {
                     "; `to_date(s)` makes a date of a string".to_string()
@@ -139,6 +152,9 @@ impl Cx<'_> {
                     if text.trim().parse::<f64>().is_ok() =>
                 {
                     format!("; a number is written without quotes: `{}`", text.trim())
+                }
+                (Type::Int | Type::Float | Type::Decimal, _) if added => {
+                    format!("; {PUT}, and `to_int(s)` and `to_float(s)` make a number of a string")
                 }
                 (Type::Int | Type::Float | Type::Decimal, _) => {
                     "; `to_int(s)` and `to_float(s)` make a number of a string, and \

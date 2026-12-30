@@ -294,11 +294,11 @@ impl fmt::Display for Repr<'_> {
             Value::Null => f.write_str("null"),
             Value::Bool(value) => write!(f, "{value}"),
             Value::Int(value) => write!(f, "{value}"),
-            // `{:?}` keeps the `.0` on whole numbers, so floats stay distinct from ints.
-            Value::Float(value) => match self.decimals {
-                Some(decimals) => f.write_str(&text::format_float(*value, decimals, "")),
-                None => write!(f, "{value:?}"),
-            },
+            Value::Float(value) => f.write_str(&match self.decimals {
+                Some(decimals) => text::format_float(*value, decimals, ""),
+                // A whole one keeps its `.0`, which tells it from an int.
+                None => scalar::format_float(*value),
+            }),
             Value::Str(text) => write!(f, "{}", Quoted(text)),
             Value::Date(days) => {
                 f.write_str("@")?;

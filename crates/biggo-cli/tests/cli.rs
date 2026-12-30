@@ -54,7 +54,7 @@ fn run_reports_syntax_errors_without_running() {
     let (stdout, stderr, code) = biggo(&["run", "testdata/errors/syntax.bgo"], "");
     assert_eq!(stdout, "");
     assert!(
-        stderr.ends_with("12 errors in testdata/errors/syntax.bgo\n"),
+        stderr.ends_with("13 errors in testdata/errors/syntax.bgo\n"),
         "{stderr}"
     );
     assert_eq!(code, Some(1));
@@ -77,6 +77,45 @@ add_one(x)
     let (stdout, stderr, code) = biggo(&["repl"], session);
     assert_eq!(stdout, "42\n\"hi\"\nhi\n3\n[1, 2]\n");
     assert_eq!((stderr.as_str(), code), ("", Some(0)));
+}
+
+#[test]
+fn repl_reads_strings_of_several_lines() {
+    let session = "\
+let query = \"\"\"
+  select 1
+
+    from t
+  \"\"\"
+print(query)
+f\"\"\"
+{
+  1 +
+
+  2}
+\"\"\"
+\"abc
+print(f\"{1\")
+f\"{1 + 1}\"
+\"\"\"
+never closed
+";
+    let (stdout, stderr, code) = biggo(&["repl"], session);
+    assert_eq!(stdout, "select 1\n\n  from t\n\"3\"\n\"2\"\n");
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("error"))
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "error: unterminated string literal",
+            "error: this `{` has no `}`; a value stands in braces, and a brace of the text is \
+             written twice, as in `{{`",
+            "error: this string is never closed; it ends with `\"\"\"`",
+        ]
+    );
+    assert_eq!(code, Some(0));
 }
 
 #[test]

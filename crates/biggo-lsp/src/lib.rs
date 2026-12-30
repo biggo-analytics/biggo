@@ -167,10 +167,10 @@ fn owes(kind: TokenKind) -> bool {
     matches!(kind, Let | If | Match | Fn)
 }
 
-/// Follows `token` to what is open after it: the brackets that are not closed yet, and the
-/// keywords of the statements that still wait for their rest. Returns what the token leaves
-/// behind for good without its closing, innermost first.
-fn follow(open: &mut Vec<TokenKind>, token: &Token) -> Vec<TokenKind> {
+/// Follows `token` to what is open after it: the brackets and the values in strings that are
+/// not closed yet, and the keywords of the statements that still wait for their rest. Returns
+/// what the token leaves behind for good without its closing, innermost first.
+fn follow(open: &mut Vec<Token>, token: &Token) -> Vec<Token> {
     use TokenKind::*;
     let mut left = Vec::new();
     if token.newline_before {
@@ -181,33 +181,41 @@ fn follow(open: &mut Vec<TokenKind>, token: &Token) -> Vec<TokenKind> {
             // A statement that its line leaves unfinished never gets its rest.
             _ => owes(kind),
         };
-        while let Some(kind) = open.pop_if(|kind| over(*kind)) {
-            left.push(kind);
+        while let Some(opened) = open.pop_if(|opened| over(opened.kind)) {
+            left.push(opened);
         }
     }
     match token.kind {
-        LParen | LBracket | Let | If | Match | Fn => open.push(token.kind),
+        LParen | LBracket | FStrStart | Let | If | Match | Fn => open.push(*token),
         LBrace => {
             // The block that an `if`, a `match`, or a `fn` waited for.
-            while let Some(If | Match | Fn) = open.last() {
+            while let Some(If | Match | Fn) = open.last().map(|opened| opened.kind) {
                 open.pop();
             }
-            open.push(LBrace);
+            open.push(*token);
         }
         Eq => {
             // A `fn` between a `let` and its `=` is in the type of the variable.
-            let last = open.iter().rposition(|kind| !owes(*kind) || *kind == Let);
-            if let Some(last) = last.filter(|last| open[*last] == Let) {
+            let kinds = |opened: &Token| !owes(opened.kind) || opened.kind == Let;
+            let last = open.iter().rposition(kinds);
+            if let Some(last) = last.filter(|last| open[*last].kind == Let) {
                 open.truncate(last);
             }
         }
-        RParen | RBracket | RBrace => {
+        // The next value of a string leaves what was open in the last one.
+        FStrMiddle => {
+            if let Some(string) = open.iter().rposition(|opened| opened.kind == FStrStart) {
+                left.extend(open.drain(string + 1..).rev());
+            }
+        }
+        RParen | RBracket | RBrace | FStrEnd => {
             let opener = match token.kind {
                 RParen => LParen,
                 RBracket => LBracket,
+                FStrEnd => FStrStart,
                 _ => LBrace,
             };
-            if let Some(opened) = open.iter().rposition(|kind| *kind == opener) {
+            if let Some(opened) = open.iter().rposition(|opened| opened.kind == opener) {
                 left.extend(open.drain(opened + 1..).rev());
                 open.pop();
             }
@@ -264,6 +272,46 @@ fn whole_at(text: &str, cursor: u32, in_type: bool) -> Option<(String, u32)> {
     };
     follow(&mut open, &stand_in);
 
+    let closer = |opened: &Token| match opened.kind {
+        LParen => ")",
+        LBracket => "]",
+        LBrace => "}",
+        FStrStart if text[opened.span.range()].starts_with("f\"\"\"") => "}\n\"\"\"",
+        FStrStart => "}\"",
+        Let => " = 0",
+        _ => " {}",
+    };
+    // What is added goes on the line of the cursor, before a comment that ends the line.
+    let line = end + text[end..].find('\n').unwrap_or(text.len() - end);
+    let mut comments = lexed.comments.iter().map(|comment| comment.start as usize);
+    let line_end = comments
+        .find(|comment| (end..line).contains(comment))
+        .unwrap_or(line);
+    // From where on the text after the cursor is kept.
+    let mut copied = end;
+    // The cursor may be in a value of a string that is still being written.
+    if let Some(string) = open.iter().rposition(|opened| opened.kind == FStrStart) {
+        let mut open_later = open.clone();
+        for token in after {
+            if token.kind == Error && text[token.span.range()].starts_with('"') {
+                // Only the `}` is missing: these quotes close the string, and do not begin one
+                // in the value.
+                let left: String = open[string + 1..].iter().rev().map(closer).collect();
+                let whole = format!("{}{left}}}{}", &text[..end], &text[end..]);
+                return whole_at(&whole, cursor, in_type);
+            }
+            if token.kind == Error {
+                copied = line_end;
+                break;
+            }
+            follow(&mut open_later, token);
+            if open_later.len() <= string + usize::from(token.kind == FStrMiddle) {
+                break;
+            }
+        }
+    }
+    let after = &after[after.partition_point(|token| (token.span.start as usize) < copied)..];
+
     let mut whole = String::from(&text[..start]);
     whole.push_str(WANTED);
     // A stage of a pipeline is a call.
@@ -274,20 +322,6 @@ fn whole_at(text: &str, cursor: u32, in_type: bool) -> Option<(String, u32)> {
     if in_type {
         whole.push('>');
     }
-    let closer = |kind| match kind {
-        LParen => ")",
-        LBracket => "]",
-        LBrace => "}",
-        Let => " = 0",
-        _ => " {}",
-    };
-    // What is added goes on the line of the cursor, before a comment that ends the line.
-    let line = end + text[end..].find('\n').unwrap_or(text.len() - end);
-    let mut comments = lexed.comments.iter().map(|comment| comment.start as usize);
-    let line_end = comments
-        .find(|comment| (end..line).contains(comment))
-        .unwrap_or(line);
-    let mut copied = end;
     // How many of the open things were opened before the cursor.
     let mut ours = open.len();
     for token in after {
@@ -296,23 +330,23 @@ fn whole_at(text: &str, cursor: u32, in_type: bool) -> Option<(String, u32)> {
         // What the token opens itself came after the cursor.
         let opens = matches!(
             token.kind,
-            LParen | LBracket | LBrace | Let | If | Match | Fn
+            LParen | LBracket | LBrace | FStrStart | Let | If | Match | Fn
         );
         ours = ours.min(open.len() - usize::from(opens));
         // What a later token leaves unclosed is closed just before it.
         let upto = (token.span.start as usize).clamp(copied, line_end);
         whole.push_str(&text[copied..upto]);
-        whole.extend(left.into_iter().skip(later).map(closer));
+        whole.extend(left.iter().skip(later).map(closer));
         copied = upto;
     }
     // A block that is never closed ends with the file, so that the statements after the
     // cursor stay in it. Everything else ends with the line.
     let blocks = open[..ours]
         .iter()
-        .take_while(|kind| **kind == LBrace)
+        .take_while(|opened| opened.kind == LBrace)
         .count();
     whole.push_str(&text[copied..line_end]);
-    whole.extend(open[blocks..ours].iter().rev().copied().map(closer));
+    whole.extend(open[blocks..ours].iter().rev().map(closer));
     whole.push_str(&text[line_end..]);
     whole.push_str(&"\n}".repeat(blocks));
     Some((whole, name.start + 1))

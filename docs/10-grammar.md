@@ -15,6 +15,10 @@ exponent  = ("e" | "E") [ "+" | "-" ] digit { digit }
 DECIMAL   = INT [ "." INT ] "d"
 STRING    = '"' { char | escape } '"'                    on a single line
           | 'r"' { any char other than '"' or a newline } '"'
+          | [ "r" ] '"""' newline { line newline } '"""'
+FSTRING   = 'f"' { part } '"'                            on a single line
+          | 'f"""' newline { part | newline } '"""'
+part      = char | escape | "{{" | "}}" | "{" expr "}"
 escape    = "\n" | "\t" | "\r" | "\0" | "\\" | '\"' | "\`" | "\u{" hex{1,6} "}"
 DATE      = "@" YYYY "-" MM "-" DD
 DATETIME  = DATE "T" HH ":" MM [ ":" SS [ "." digit{1,6} ] ]
@@ -28,6 +32,11 @@ comment   = "//" to end of line
   that follows stands for any character that can continue one (XID_Continue), so names can be
   written in any script, such as Thai. Everywhere else, `digit` is one of `0` to `9`
 - Keywords: `let` `fn` `type` `import` `if` `else` `match` `and` `or` `not` `in` `true` `false` `null`
+- A `line` of a string in `"""` has any character but `"""` in it, and escapes unless there is an `r`
+  before the quotes. Only spaces and tabs stand in the line of the opening quotes after them, and in
+  the line of the closing quotes before them. Those before the closing quotes are taken off every line,
+  as are they off a line that has only spaces and tabs
+- In an `FSTRING` on a single line, the values are on that line too
 - A single `_` is an ordinary name, except in a `match` pattern, where it means "any value"
 - A number followed immediately by a letter (`5days`) is an error
 - `DATE` and `DATETIME` must be a date and time that really exist (`@2026-02-30` is an error)
@@ -112,7 +121,7 @@ arg        = [ NAME "=" ] expr
   in any order
 
 ```text
-primary = INT | FLOAT | DECIMAL | STRING | DATE | DATETIME
+primary = INT | FLOAT | DECIMAL | STRING | FSTRING | DATE | DATETIME
         | "true" | "false" | "null"
         | NAME
         | "(" expr ")"

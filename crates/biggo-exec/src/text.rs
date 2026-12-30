@@ -2,6 +2,7 @@
 //! a time with the functions the virtual machine also uses.
 
 use std::cell::RefCell;
+use std::fmt::Write;
 use std::sync::Arc;
 
 use arrow::array::{
@@ -86,17 +87,22 @@ fn written(func: ScalarFn, args: &[Col], rows: usize) -> Result<Col> {
             .zip(args)
             .map(|(text, arg)| (text.as_string::<i32>(), arg.is_scalar()))
             .collect();
-        let joined = strings(rows, |row| {
-            let mut joined = String::new();
+        // The parts of a row go one after the other to where its text will be.
+        let mut joined = StringBuilder::new();
+        for row in 0..rows {
             for (part, single) in &parts {
                 let row = if *single { 0 } else { row };
                 if part.is_valid(row) {
-                    joined.push_str(part.value(row));
+                    let part = part.value(row);
+                    if i32::try_from(joined.values_slice().len() + part.len()).is_err() {
+                        return Err(Error::too_much_text());
+                    }
+                    joined.write_str(part).expect("a builder takes any text");
                 }
             }
-            Ok(Some(joined))
-        })?;
-        return Ok(result(single, joined));
+            joined.append_value("");
+        }
+        return Ok(result(single, Arc::new(joined.finish())));
     }
     // The checker lets neither the count of decimals nor the separator depend on a column.
     let decimals = match args.get(1) {

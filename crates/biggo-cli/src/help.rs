@@ -43,12 +43,21 @@ fn names(signatures: &str) -> impl Iterator<Item = &str> {
 /// The section whose rows are about the words and signs of the language, not functions.
 const SYNTAX: &str = "Keywords and operators";
 
-/// Whether the first cell of a row of `SYNTAX` has the keyword or the operator `name` in it.
-fn has_symbol(forms: &str, name: &str) -> bool {
-    let symbol = TokenKind::of_word(name) != TokenKind::Ident
-        || !name.contains(|ch: char| ch.is_alphanumeric());
-    let mut code = forms.split('`').skip(1).step_by(2);
-    symbol && code.any(|code| code.split([' ', '(']).any(|word| word == name))
+/// The keywords, the operators and the quotes in the first cell of a row of `SYNTAX`.
+fn symbols(forms: &str) -> impl Iterator<Item = &str> {
+    let code = forms.split('`').skip(1).step_by(2);
+    code.flat_map(|code| code.split([' ', '(', ',']))
+        .filter_map(|word| {
+            // `f"{x}` begins with the quotes of a string, `f"`.
+            let letter = usize::from(word.starts_with(['f', 'r']));
+            let quotes = word[letter..].chars().take_while(|ch| *ch == '"').count();
+            if quotes > 0 {
+                return Some(&word[..letter + quotes]);
+            }
+            let known = TokenKind::of_word(word) != TokenKind::Ident;
+            let sign = !word.is_empty() && !word.contains(|ch: char| ch.is_alphanumeric());
+            (known || sign).then_some(word)
+        })
 }
 
 /// The rows of the reference that describe functions, or the words and signs of the language:
@@ -103,7 +112,7 @@ pub fn entry(name: &str) -> Option<String> {
     let mut last = "";
     for (section, headings, row) in rows() {
         let found = match section {
-            SYNTAX => has_symbol(&row[0], name),
+            SYNTAX => symbols(&row[0]).any(|symbol| symbol == name),
             _ => names(&row[0]).any(|found| found == name),
         };
         if !found {
@@ -150,17 +159,11 @@ pub fn list() -> String {
     for (section, rows) in groups() {
         let mut found: Vec<&str> = Vec::new();
         for row in &rows {
-            let code = row[0].split('`').skip(1).step_by(2);
-            let syntax = code
-                .flat_map(|code| code.split([' ', '(', ',']))
-                .filter(|word| {
-                    let known = TokenKind::of_word(word) != TokenKind::Ident;
-                    let sign = !word.is_empty() && !word.contains(|ch: char| ch.is_alphanumeric());
-                    let filler = ["=", "{", "}", "...", "=>", "->", ")", "|", "_"];
-                    known || sign && !filler.contains(word)
-                });
+            let filler = ["=", "{", "}", "...", "=>", "->", ")", "|", "_", "\""];
             let words: Vec<&str> = match section {
-                SYNTAX => syntax.collect(),
+                SYNTAX => symbols(&row[0])
+                    .filter(|symbol| !filler.contains(symbol))
+                    .collect(),
                 _ => names(&row[0]).collect(),
             };
             for name in words {
@@ -280,7 +283,8 @@ mod tests {
     #[test]
     fn the_words_and_signs_of_the_language_have_entries() {
         let signs = [
-            "??", "|>", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=",
+            "??", "|>", "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "f\"", "r\"",
+            "\"\"\"", "f\"\"\"",
         ];
         let words = TokenKind::KEYWORDS.iter().map(|(word, _)| *word);
         for name in words.chain(signs) {

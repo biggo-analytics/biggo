@@ -77,10 +77,12 @@ pub fn visible(text: &str) -> Cow<'_, str> {
     shown.into()
 }
 
-/// The text that the inside of a string literal, or of a name in backticks, stands for. The
+/// The text that the inside of a string literal, or of a name in backticks, stands for. With
+/// `holds`, values can stand in the string, so that a brace of the text is written twice. The
 /// error has the place of an escape that there is not, and what to say of it.
-pub(crate) fn unescape(body: &str) -> Result<Cow<'_, str>, (Range<usize>, String)> {
-    let Some(first) = body.find('\\') else {
+pub(crate) fn unescape(body: &str, holds: bool) -> Result<Cow<'_, str>, (Range<usize>, String)> {
+    let special = |c: char| c == '\\' || (holds && matches!(c, '{' | '}'));
+    let Some(first) = body.find(special) else {
         return Ok(body.into());
     };
     let mut text = String::with_capacity(body.len());
@@ -90,13 +92,18 @@ pub(crate) fn unescape(body: &str) -> Result<Cow<'_, str>, (Range<usize>, String
         if c != '\\' {
             text.push(c);
             rest = &rest[c.len_utf8()..];
+            if holds && matches!(c, '{' | '}') {
+                rest = rest.strip_prefix(c).unwrap_or(rest);
+            }
             continue;
         }
         let at = body.len() - rest.len();
-        // The lexer ends the literal at a quote with no backslash before it, so that a
-        // character always follows one.
+        // The lexer ends a literal at a quote with no backslash before it, so that only a line
+        // of a string in `"""` can end with one.
         let Some(escape) = rest[1..].chars().next() else {
-            break;
+            let message = "a line cannot end with a `\\`; the text goes on in the next line as \
+                           it is";
+            return Err((at..at + 1, message.to_string()));
         };
         rest = &rest[1 + escape.len_utf8()..];
         text.push(match escape {
@@ -121,6 +128,10 @@ pub(crate) fn unescape(body: &str) -> Result<Cow<'_, str>, (Range<usize>, String
                 };
                 rest = after;
                 c
+            }
+            '{' | '}' if holds => {
+                let message = format!("a brace of the text is written `{escape}{escape}`");
+                return Err((at..at + 2, message));
             }
             _ => {
                 let end = at + 1 + escape.len_utf8();
@@ -155,7 +166,7 @@ mod tests {
                     true => &written[1..written.len() - 1],
                     false => &written,
                 };
-                assert_eq!(unescape(body).unwrap(), text, "{written}");
+                assert_eq!(unescape(body, false).unwrap(), text, "{written}");
                 assert!(!written.contains(unseen), "{written}");
             }
         }
@@ -184,9 +195,14 @@ mod tests {
 
     #[test]
     fn an_escape_stands_for_one_character() {
-        assert_eq!(unescape(r"a\n\u{e3f}\u{1F600}\\").unwrap(), "a\n฿😀\\");
-        let bad = |body| unescape(body).unwrap_err();
+        let read = |body, holds| unescape(body, holds).unwrap().into_owned();
+        assert_eq!(read(r"a\n\u{e3f}\u{1F600}\\", false), "a\n฿😀\\");
+        // Where values can stand in braces, a brace of the text is written twice.
+        assert_eq!(read(r"{{}} \u{e3f}{{a}}", true), "{} ฿{a}");
+        assert_eq!(read("{{}}", false), "{{}}");
+        let bad = |body| unescape(body, false).unwrap_err();
         assert_eq!(bad(r"ab\q"), (2..4, "unknown escape sequence `\\q`".into()));
+        assert_eq!(bad(r"ab\").0, 2..3);
         for body in [
             r"\u",
             r"\u{",

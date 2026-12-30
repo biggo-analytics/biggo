@@ -187,7 +187,9 @@ pub fn repl() -> u8 {
         }
 
         if !entry.trim().is_empty() {
-            if may_continue && session.incomplete(&entry) {
+            // In a string of several lines, a blank one belongs to its text.
+            let in_string = line.is_some() && biggo_syntax::lex(&entry).unfinished;
+            if in_string || may_continue && session.incomplete(&entry) {
                 continue;
             }
             input.remember(&entry);

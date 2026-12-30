@@ -434,6 +434,7 @@ dependencies = [
 name = "biggo-syntax"
 version = "0.3.0"
 dependencies = [
+ "ryu",
  "unicode-ident",
  "unicode-width",
 ]

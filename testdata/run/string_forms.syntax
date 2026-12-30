@@ -1,0 +1,56 @@
+(let n 3)
+(let price 5e-5)
+(call print
+  (text "" n " of " (+ n 4) ": " price ", " 1e16 ", " 1.5d ", " (> n 2) "")
+  (text "" @2026-01-31 " " (call hours 1.5) ""))
+(call print
+  (text "{" n "} ฿{}")
+  ""
+  "plain"
+  (text "" (+ "a" (text "" n "")) "" n ""))
+(let who: string? null)
+(let sizes (map ("tea" 4)))
+(call print
+  (text ""
+    (?? who "-")
+    "|"
+    (?? (call to_string (call null_if n 3)) "none")
+    "|"
+    (?? (index sizes "tea") 0)
+    ""))
+(call print
+  (text ""
+    (if (> n 2) (block "many") (block "few"))
+    ", "
+    (|> (call map (list 1 2) (lambda (x) (block (* x n)))) (call sum))
+    ""))
+(call print
+  (+ "total: " (text "" n ""))
+  (call len (list (text "" n "") "b"))
+  (== (text "" n "") "3")
+  0.0001
+  (list price))
+(let sales
+  (call from_rows
+    (list
+      (record (region: "north") (qty: 5) (note: "a"))
+      (record (region: "south") (qty: 7) (note: null)))))
+(fn tag(name: string, body: string) -> string
+  (block (text "<" name ">" body "</" name ">")))
+(|> sales
+  (call derive
+    (label: (text "" region ": " (/ qty 2) " (" (?? note "no note") "), " n ""))
+    (t: (call tag region (text "" qty ""))))
+  (call print))
+(|> sales
+  (call where (== (text "" region "" qty "") "south7"))
+  (call count)
+  (call print))
+(|> sales
+  (call agg (text: (text "" (call count) " rows, " (call sum qty) " pieces")))
+  (call print))
+(call print "select *\n  from t\n\nwhere a = \"x\" \\ ฿{n}")
+(call print (+ "\\d+ \"quoted\" {n}" "|"))
+(call print
+  (text "\n  " n " \"\"\"\n" (|> sales (call count)) " {rows}\n")
+  (== "" ""))

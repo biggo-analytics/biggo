@@ -1071,6 +1071,9 @@ that `biggo help match` and `biggo help '??'` find them.
 | `if condition { a } else { b }` | `a` or `b`, by a [condition](02-language.md#if). It works on columns too |
 | `match value { 1 => a, 2 \| 3 => b, _ => c }` | The arm of the first [pattern](02-language.md#match) that the value fits. It works on columns too |
 | `true`, `false`, `null` | The truth values, and a [value that is missing](02-language.md#null) |
+| `f"{x} of {y}"` | A [string with values](02-language.md#strings) in it. A brace of the text is written twice: `{{` |
+| `r"\d+"` | A [raw string](02-language.md#strings): a backslash is only a backslash |
+| `"""`, `f"""`, `r"""` | Open and close a [string of several lines](02-language.md#strings). With the `f` it has values in it, and with the `r` a backslash is only a backslash |
 | `a and b`, `a or b`, `not a` | Whether both, one or none of the conditions hold |
 | `x in list`, `x not in list` | Whether a list has the value |
 | `a == b`, `a != b`, `a < b`, `a <= b`, `a > b`, `a >= b` | Comparisons. Compared with null, a value gives null: use `is_null(x)` |

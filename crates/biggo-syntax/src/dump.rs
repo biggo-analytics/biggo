@@ -137,6 +137,14 @@ impl Dumper<'_> {
             Expr::Int(value) => atom(value.to_string()),
             Expr::Float(value) => atom(format!("{value:?}")),
             Expr::Str(value) => atom(format!("{value:?}")),
+            Expr::Interpolated { texts, values } => {
+                let text = |text: &str| atom(format!("{text:?}"));
+                let mut parts = vec![text(&texts[0])];
+                for (value, after) in values.iter().zip(&texts[1..]) {
+                    parts.extend([self.expr(*value), text(after)]);
+                }
+                list("text", parts)
+            }
             Expr::Bool(value) => atom(value.to_string()),
             Expr::Null => atom("null"),
             Expr::Date(date) => atom(format!("@{date}")),

@@ -6,6 +6,10 @@ What is new in each version, and what a program that was written for the one bef
 
 ### New
 
+- [Strings with values in them](docs/02-language.md#strings): `f"{region}: {qty} pieces"`, which works on
+  columns too. A value that can be null is an error before the program runs.
+- [Strings of several lines](docs/02-language.md#strings), between `"""`, such as the text of a query. The
+  space that sets them in with the program does not belong to them.
 - [Numbers and dates in the form a file has them](docs/05-data-sources.md#numbers-and-dates-in-another-form):
   `read_csv<Invoice>("invoices.csv", decimal = ",", date_format = "%d/%m/%Y")` reads `1.234,50 €` and
   `31/12/2026` straight into `decimal` and `date` columns. `datetime_format` does the same for times,
@@ -59,6 +63,7 @@ What is new in each version, and what a program that was written for the one bef
 - A pattern that cannot read any date, such as `"dd/mm/yyyy"` or `"%d/%m"`, is an error in `parse_date` and
   its like before the program runs. It used to be one for each value, or null in `try_parse_date`.
 - `%y` with `era = "buddhist"` reads two digits as a year from 2500 to 2599: `69` is 2569, which is 2026.
+- `print(0.00005)` shows `0.00005`, as a table and `to_string` do. It used to show `5e-5`.
 - `write_csv` and `write_json` work on all cores, and write a large table more than twice as fast.
 - `biggo infer` names the few values of a column that do not fit its type, and their place.
 

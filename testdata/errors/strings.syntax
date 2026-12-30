@@ -1,0 +1,131 @@
+error: this `{` has no `}`; a value stands in braces, and a brace of the text is written twice, as in `{{`
+ --> errors/strings.bgo:2:11
+  |
+2 | let a = f"{qty of {total}"
+  |           ^
+
+error: this `{` has no `}`; a value stands in braces, and a brace of the text is written twice, as in `{{`
+ --> errors/strings.bgo:3:15
+  |
+3 | let b = f"qty {"
+  |               ^
+
+error: a value has to stand between these braces; a brace of the text is written twice, as in `{{`
+ --> errors/strings.bgo:4:11
+  |
+4 | let c = f"{} pieces"
+  |           ^^
+
+error: expected `}`, found `b`
+ --> errors/strings.bgo:5:14
+  |
+5 | let d = f"{a b}"
+  |              ^
+
+error: there is no `{` to this `}`; a brace of the text is written twice, as in `}}`
+ --> errors/strings.bgo:6:13
+  |
+6 | let e = f"a } b"
+  |             ^
+
+error: expected an expression, found `}`
+ --> errors/strings.bgo:7:15
+  |
+7 | let f = f"{a +}"
+  |               ^
+
+error: unknown escape sequence `\q`
+ --> errors/strings.bgo:8:10
+  |
+8 | let g = "\q"
+  |          ^^
+
+error: a brace of the text is written `{{`
+ --> errors/strings.bgo:9:12
+  |
+9 | let gg = f"\{a} {b}"
+  |            ^^
+
+error: expected `,` or `)`, found `}`
+  --> errors/strings.bgo:10:19
+   |
+10 | let h = f"{upper(x} and {y}"
+   |                   ^
+
+error: a value in a string has no format after a `:`; write `{format_number(x, 1)}`
+  --> errors/strings.bgo:11:13
+   |
+11 | let i = f"{x:.1f} {n:,} {r:.2%} {day:%d/%m/%Y} {x!r} {x:>10}"
+   |             ^^^^
+
+error: a value in a string has no format after a `:`; write `{format_number(n, 0)}`
+  --> errors/strings.bgo:11:21
+   |
+11 | let i = f"{x:.1f} {n:,} {r:.2%} {day:%d/%m/%Y} {x!r} {x:>10}"
+   |                     ^^
+
+error: a value in a string has no format after a `:`; write `{format_percent(r, 2)}`
+  --> errors/strings.bgo:11:27
+   |
+11 | let i = f"{x:.1f} {n:,} {r:.2%} {day:%d/%m/%Y} {x!r} {x:>10}"
+   |                           ^^^^
+
+error: a value in a string has no format after a `:`; write `{format_date(day, "%d/%m/%Y")}`
+  --> errors/strings.bgo:11:37
+   |
+11 | let i = f"{x:.1f} {n:,} {r:.2%} {day:%d/%m/%Y} {x!r} {x:>10}"
+   |                                     ^^^^^^^^^
+
+error: a value in a string has no `!r`; leave it out
+  --> errors/strings.bgo:11:50
+   |
+11 | let i = f"{x:.1f} {n:,} {r:.2%} {day:%d/%m/%Y} {x!r} {x:>10}"
+   |                                                  ^^
+
+error: a value in a string has no format after a `:`; `format_number`, `format_percent`, `format_date`, `pad_left` and `pad_right` give a value its form
+  --> errors/strings.bgo:11:56
+   |
+11 | let i = f"{x:.1f} {n:,} {r:.2%} {day:%d/%m/%Y} {x!r} {x:>10}"
+   |                                                        ^^^^
+
+error: the text of a string in `"""` begins in the line after them
+  --> errors/strings.bgo:12:12
+   |
+12 | let j = """abc"""
+   |            ^^^
+
+error: the `"""` that close a string stand in a line of their own, and the space before them is taken off every line
+  --> errors/strings.bgo:14:6
+   |
+14 |   abc"""
+   |      ^^^
+
+error: this line begins before the `"""` that close the string, whose space is taken off every line
+  --> errors/strings.bgo:17:1
+   |
+17 |   def
+   | ^^
+
+error: this line begins before the `"""` that close the string, whose space is taken off every line
+  --> errors/strings.bgo:21:1
+   |
+21 | 	{b}
+   | ^^
+
+error: this `{` has no `}`; a value stands in braces, and a brace of the text is written twice, as in `{{`
+  --> errors/strings.bgo:23:14
+   |
+23 | let n = f"{f"{x"} {y}"
+   |              ^
+
+error: a line cannot end with a `\`; the text goes on in the next line as it is
+  --> errors/strings.bgo:26:5
+   |
+26 |   a \
+   |     ^
+
+error: this string is never closed; it ends with `"""`
+  --> errors/strings.bgo:31:3
+   |
+31 |   """
+   |   ^^^

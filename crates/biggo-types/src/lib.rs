@@ -12,6 +12,7 @@ mod lists;
 mod lookups;
 mod names;
 mod tables;
+mod texts;
 mod ty;
 mod unused;
 mod verbs;

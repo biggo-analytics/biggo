@@ -95,8 +95,8 @@ fn strings_concatenate() {
 fn operators_reject_mismatched_types() {
     assert_eq!(
         fails(r#"1 + "a""#),
-        "cannot apply `+` to int and string; `to_int(s)` and `to_float(s)` make a number of a \
-         string, and `to_string(x)` a string of a number"
+        "cannot apply `+` to int and string; `f\"{a} {b}\"` puts values of any type into one \
+         string, and `to_int(s)` and `to_float(s)` make a number of a string"
     );
     assert!(fails(r#"1 < "a""#).starts_with("cannot apply `<` to int and string; `to_int(s)`"));
     assert_eq!(fails("true < false"), "cannot apply `<` to bool and bool");
@@ -1076,6 +1076,18 @@ fn scalar_functions_agree_with_the_engine() {
         "to_string(1.50d)",
         "to_string(1.5)",
         "to_string(1e21)",
+        "to_string(0.00001)",
+        "to_string(0.000099)",
+        "to_string(0.0001)",
+        "to_string(0.0000099)",
+        "to_string(1e15)",
+        "to_string(1e16)",
+        "to_string(-0.0)",
+        "to_string(0.0 / 0.0)",
+        "to_string(-1.0 / 0.0)",
+        "concat(1, \"a\", 2.5, true, @2026-01-02, n, s)",
+        "concat(n)",
+        "concat(@2026-01-02T03:04:05, hours(1.5), 1.50d)",
         "to_string(n)",
         "to_int(3.9)",
         "to_int(-3.9)",

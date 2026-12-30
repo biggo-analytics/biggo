@@ -104,6 +104,12 @@ pub enum Expr {
     Int(i64),
     Float(f64),
     Str(Arc<str>),
+    /// `f"{n} of {total}"`: a string with values in it. There is one text more than there are
+    /// values: the one before each, and the one after the last.
+    Interpolated {
+        texts: Vec<Arc<str>>,
+        values: Vec<ExprId>,
+    },
     Bool(bool),
     Null,
     Date(Date),

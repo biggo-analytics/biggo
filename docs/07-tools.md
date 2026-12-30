@@ -194,7 +194,8 @@ error: cannot apply `>` to int and string
   literal form (strings have `"`).
 - A `let`, `fn`, `type`, or `import` that you enter stays available until the session ends.
 - An entry that is not finished (an unclosed bracket, a trailing operator) shows the `..` prompt
-  and waits for the next line. Enter a blank line to submit it even though it is not finished.
+  and waits for the next line. Enter a blank line to submit it even though it is not finished. In a string of several lines, a
+  blank one belongs to the text.
 - An error does not end the session. What you declared earlier is still there.
 - File paths are relative to the folder where you started the REPL.
 - It accepts input from a pipe: `echo 'print(1 + 1)' | biggo repl` (no prompt).
@@ -266,7 +267,9 @@ The style rules:
   into one).
 - Unnecessary parentheses are removed, except those the author put around a compound expression
   for clarity.
-- Literals are kept as written (`1_000`, `1.50d`).
+- Literals are kept as written (`1_000`, `1.50d`), and so is what stands in the braces of a string.
+- The lines of a string in `"""` stand one level further in than the line it begins in. Its closing
+  quotes go with them, so that the text stays the same.
 
 The formatter guarantees two things, which are tested against every example program in the
 project: the meaning of the program does not change (the syntax tree and the comments stay the
@@ -624,9 +627,10 @@ whatever is still open there is closed: brackets, an `if` that has no block yet,
 no value yet. A statement elsewhere in the file that does not parse is left out, so only the
 names it would declare are missing.
 
-The server offers nothing where no name can be completed: inside a string or a comment, at the
-name of something that is being declared, and in a statement that still does not parse with the
-cursor filled in.
+In the braces of a string such as `f"{region}: {`, the server offers what it does outside of one. It
+offers nothing where no name can be completed: in the text of a string or in a comment, at the name of
+something that is being declared, and in a statement that still does not parse with the cursor filled
+in.
 
 ### VS Code
 

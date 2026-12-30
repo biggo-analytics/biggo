@@ -139,6 +139,7 @@ into things that already exist:
 | What you write | What the checker builds |
 | --- | --- |
 | `match x { a => p, _ => q }` | `if x == a { p } else { q }` (the value of `x` is kept in a temporary variable) |
+| `f"{a}: {b}"` | `concat(a, ": ", b)`, for which none of the values can be null (`texts.rs`) |
 | `distinct()` | `group` by every column, then an `agg` with no aggregates |
 | `pivot(c, [v1, v2], sum(x))` | `agg(v1 = sum(if c == v1 { x } else { null }), v2 = ...)`. Below it, unless the call has `others`, is a filter that calls `listed`, a function of the engine that no program can call: it stops at a value that is not in the list |
 | `linreg(t, y, x)` | `agg(slope(y, x), intercept(y, x), corr(y, x))` + `project` + taking the single row |

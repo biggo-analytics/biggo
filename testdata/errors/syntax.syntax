@@ -69,3 +69,9 @@ error: unterminated string literal
    |
 13 | let raw = r"unterminated
    |           ^^^^^^^^^^^^^^
+
+error: this string is never closed; it ends with `"""`
+  --> errors/syntax.bgo:14:13
+   |
+14 | let lines = """
+   |             ^^^

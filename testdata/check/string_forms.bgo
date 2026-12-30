@@ -1,0 +1,15 @@
+// Values that cannot stand in a string, and texts put together with what is no text.
+let name: string? = null
+let qty: int? = null
+let person = { city: name }
+let xs = ["a"]
+let t = from_rows([{ a: 1, b: "x" }, { a: null, b: null }])
+print(f"{name} {qty} {person.city} {qty + 1}")
+print(f"{xs} {[1]} {person} {t} {print(1)} {null}")
+print(f"{nam} {1 + "a"}")
+t |> derive(c = f"{a}{b}{d}") |> print()
+print("total: " + 5, 5 + " pieces", "as of " + @2026-01-31, "x" + true, "2026-01-01" + days(1))
+print("5" + 1, "5" == 1)
+f"{1}"
+let n: int = f"{1}"
+print(length(f"{1}") + f"{1}")

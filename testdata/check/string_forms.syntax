@@ -1,0 +1,21 @@
+(let name: string? null)
+(let qty: int? null)
+(let person (record (city: name)))
+(let xs (list "a"))
+(let t
+  (call from_rows (list (record (a: 1) (b: "x")) (record (a: null) (b: null)))))
+(call print (text "" name " " qty " " (. person city) " " (+ qty 1) ""))
+(call print
+  (text "" xs " " (list 1) " " person " " t " " (call print 1) " " null ""))
+(call print (text "" nam " " (+ 1 "a") ""))
+(|> t (call derive (c: (text "" a "" b "" d ""))) (call print))
+(call print
+  (+ "total: " 5)
+  (+ 5 " pieces")
+  (+ "as of " @2026-01-31)
+  (+ "x" true)
+  (+ "2026-01-01" (call days 1)))
+(call print (+ "5" 1) (== "5" 1))
+(text "" 1 "")
+(let n: int (text "" 1 ""))
+(call print (+ (call length (text "" 1 "")) (text "" 1 "")))

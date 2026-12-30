@@ -1519,6 +1519,7 @@ impl<'a> Cx<'a> {
             ast::Expr::Int(value) => literal(ExprKind::Int(*value), Type::Int),
             ast::Expr::Float(value) => literal(ExprKind::Float(*value), Type::Float),
             ast::Expr::Str(value) => literal(ExprKind::Str(value.clone()), Type::Str),
+            ast::Expr::Interpolated { texts, values } => self.interpolated(span, texts, values),
             ast::Expr::Bool(value) => literal(ExprKind::Bool(*value), Type::Bool),
             ast::Expr::Null => literal(ExprKind::Null, Type::Null),
             ast::Expr::Date(date) => literal(ExprKind::Date(date.to_days()), Type::Date),
@@ -2003,7 +2004,7 @@ impl<'a> Cx<'a> {
                 op.symbol(),
                 left.ty,
                 right.ty,
-                cx.literal_hint(&left, &right)
+                cx.literal_hint(op, &left, &right)
             );
             cx.error(span, message)
         };

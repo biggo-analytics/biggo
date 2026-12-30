@@ -19,10 +19,11 @@ pub fn format(source: &str) -> Result<String, Vec<Diagnostic>> {
     if !parsed.diagnostics.is_empty() {
         return Err(parsed.diagnostics);
     }
+    let comments = outside_strings(&parsed.comments, &parsed.ast);
     let mut formatter = Formatter {
         src: source,
         ast: &parsed.ast,
-        comments: &parsed.comments,
+        comments: &comments,
         next_comment: 0,
     };
     let file_end = source.len() as u32;
@@ -33,6 +34,26 @@ pub fn format(source: &str) -> Result<String, Vec<Diagnostic>> {
     } else {
         formatted
     })
+}
+
+/// The comments but for those in the values of a string, which is kept as it is written.
+fn outside_strings(comments: &[Span], ast: &Ast) -> Vec<Span> {
+    let strings = ast
+        .expr_ids()
+        .filter(|id| matches!(ast.expr(*id), Expr::Interpolated { .. }));
+    let mut strings: Vec<Span> = strings.map(|id| ast.span(id)).collect();
+    strings.sort_by_key(|string| string.start);
+    let mut strings = strings.into_iter().peekable();
+    // How far the strings reach that begin before a comment.
+    let mut reached = 0;
+    let mut outside = comments.to_vec();
+    outside.retain(|comment| {
+        while let Some(string) = strings.next_if(|string| string.start < comment.start) {
+            reached = reached.max(string.end);
+        }
+        reached <= comment.start
+    });
+    outside
 }
 
 /// How tightly an expression holds together: an operand whose strength is below what its
@@ -360,6 +381,43 @@ impl<'a> Formatter<'a> {
         }
     }
 
+    /// The lines of a string in `"""`, the first one with the quotes that open it and the last
+    /// one with those that close it, each without the space that is there for the program's
+    /// sake. `None` for any other string, and for one whose values have lines with less space.
+    fn string_lines(&self, id: ExprId) -> Option<Vec<&'a str>> {
+        if !matches!(self.ast.expr(id), Expr::Str(_) | Expr::Interpolated { .. }) {
+            return None;
+        }
+        let written = self.text(self.ast.span(id));
+        if !written.trim_start_matches(['r', 'f']).starts_with("\"\"\"") {
+            return None;
+        }
+        let (first, rest) = written.split_once('\n')?;
+        let space = rest.rsplit('\n').next()?.strip_suffix("\"\"\"")?;
+        let mut lines = vec![first.trim_end()];
+        for line in rest.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            lines.push(match line.strip_prefix(space) {
+                Some(line) => line,
+                None if line.trim().is_empty() => "",
+                None => return None,
+            });
+        }
+        Some(lines)
+    }
+
+    /// A string, which is kept as it is written. The lines of one in `"""` go one level further
+    /// in than the line that it begins in. As the closing quotes go with them, the text stays
+    /// the same.
+    fn string(&self, id: ExprId) -> Doc {
+        let Some(lines) = self.string_lines(id) else {
+            return text(self.text(self.ast.span(id)));
+        };
+        // An empty line gets no space, not even that of the lines around it.
+        let line = |line: &str| concat((!line.is_empty()).then(|| text(line)));
+        indent(join(lines.into_iter().map(line), || Doc::HardLine))
+    }
+
     /// Whether the expression is directly inside parentheses in the source.
     fn is_parenthesized(&self, id: ExprId) -> bool {
         let span = self.ast.span(id);
@@ -373,9 +431,9 @@ impl<'a> Formatter<'a> {
         let span = ast.span(id);
         match ast.expr(id) {
             // Literals and names are kept exactly as written.
+            Expr::Str(_) | Expr::Interpolated { .. } => self.string(id),
             Expr::Int(_)
             | Expr::Float(_)
-            | Expr::Str(_)
             | Expr::Bool(_)
             | Expr::Null
             | Expr::Date(_)
@@ -495,7 +553,8 @@ impl<'a> Formatter<'a> {
                     let types = type_args.iter().map(|ty| self.type_expr(ty)).collect();
                     parts.push(self.list("<", types, ">", false));
                 }
-                if let Some(hugged) = self.hugged_args(args) {
+                let hugged = self.hugged_args(args);
+                if let Some(hugged) = hugged.or_else(|| self.args_around_lines(span, args)) {
                     parts.push(hugged);
                     return concat(parts);
                 }
@@ -582,6 +641,42 @@ impl<'a> Formatter<'a> {
         parts.push(self.expr(last.value, 0));
         parts.push(text(")"));
         Some(concat(parts))
+    }
+
+    /// The arguments of a call one of which is a string in `"""`, as in `query(db, """`: the
+    /// others stay on the lines of its quotes, if they are short enough for that.
+    fn args_around_lines(&mut self, call: Span, args: &[Arg]) -> Option<Doc> {
+        const WIDTH_BESIDE: usize = 60;
+        let mut strings = args
+            .iter()
+            .enumerate()
+            .filter(|(_, arg)| self.string_lines(arg.value).is_some());
+        let (at, string) = strings.next()?;
+        if strings.next().is_some() || self.has_comment_before(call.end) {
+            return None;
+        }
+        let string = self.ast.span(string.value);
+        let start = |arg: &Arg| match arg.name {
+            Some(name) => name.span.start,
+            None => self.extent(arg.value).0,
+        };
+        let before = self.text(Span::new(start(&args[0]), string.start));
+        let after = self.text(Span::new(string.end, call.end));
+        let short = |beside: &str| !beside.contains('\n') && beside.chars().count() <= WIDTH_BESIDE;
+        // A comma after the last argument may stand on a line of its own with the bracket.
+        let last = at + 1 == args.len();
+        if !short(before) || !(last || short(after)) {
+            return None;
+        }
+        let args = args.iter().map(|arg| {
+            let value = self.expr(arg.value, 0);
+            match arg.name {
+                Some(name) => concat([text(format!("{} = ", self.text(name.span))), value]),
+                None => value,
+            }
+        });
+        let args: Vec<Doc> = args.collect();
+        Some(concat([text("("), join(args, || text(", ")), text(")")]))
     }
 
     /// A `match`: its arms one per line, with the comments written among them.

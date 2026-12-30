@@ -160,7 +160,7 @@ impl fmt::Display for Scalar {
             Scalar::Null => f.write_str("null"),
             Scalar::Bool(value) => write!(f, "{value}"),
             Scalar::Int(value) => write!(f, "{value}"),
-            Scalar::Float(value) => write!(f, "{value:?}"),
+            Scalar::Float(value) => f.write_str(&scalar::format_float(*value)),
             Scalar::Str(value) => write!(f, "{}", Quoted(value)),
             Scalar::Date(days) => match Date::from_days(*days) {
                 Some(date) => write!(f, "{date}"),

@@ -105,17 +105,67 @@ true false null
 | `int` | `42`, `1_000_000` | 64-bit integer. `_` can separate digits |
 | `float` | `3.14`, `2.5e3` | 64-bit floating point (IEEE 754) |
 | `decimal` | `19.99d`, `5d` | Exact decimal with 6 decimal places. Ends with `d` |
-| `string` | `"text"`, `r"\d+"` | UTF-8. Supported escapes: `\n` `\t` `\r` `\0` `\\` `\"` `` \` ``, and `\u{e3f}` for the character with that number in Unicode, here `฿`. In a raw string, written with `r` in front, a backslash is only a backslash, and the string ends at the first `"` |
+| `string` | `"text"`, `f"{n} rows"`, `r"\d+"` | UTF-8. Supported escapes: `\n` `\t` `\r` `\0` `\\` `\"` `` \` ``, and `\u{e3f}` for the character with that number in Unicode, here `฿`. More under [Strings](#strings) |
 | `bool` | `true`, `false` | |
 | `date` | `@2026-01-31` | A calendar date. It must be a date that exists. The `@` tells it from a subtraction |
 | `datetime` | `@2026-01-31T18:30:00` | Seconds are optional. Up to 6 digits of fractional seconds. No time zone |
 | null | `null` | "No value". Allowed only with a type that ends in `?` |
 
-A string cannot span lines. If you need a newline, use `\n`.
-
 `duration` (a span of time) has no literal. You create one with the functions `days(n)`, `hours(n)`,
 `minutes(n)`, `seconds(n)`, or by subtracting two datetime values. See
 [The type system](03-types.md#dates-and-times-date-datetime-duration).
+
+### Strings
+
+With an `f` before its quotes, a string has values in it. Each stands in braces:
+
+```biggo
+let region = "north"
+let units = [5, 7]
+print(f"{region}: {len(units)} orders, {sum(units)} units")
+print(f"{@2026-01-31}: {format_number(sum(units) * 99.5, 2, ",")} baht")
+print(f"{{region}} stands for {region}")
+```
+
+```text output
+north: 2 orders, 12 units
+2026-01-31: 1,194.00 baht
+{region} stands for north
+```
+
+- A value is any expression. In a table operation it can read columns:
+  `derive(label = f"{region}: {qty}")`.
+- It is written as `to_string` writes it. For another form use
+  [`format_number`, `format_percent` or `format_date`](06-builtins.md#string).
+- A value that can be null is an error before the program runs. Say what stands in the text then:
+  `{name ?? "-"}`, or `{to_string(qty) ?? "-"}` for what is not a string.
+- A brace of the text is written twice: `{{` and `}}`.
+
+A text of several lines stands between `"""`:
+
+```biggo
+let query = """
+  select region, sum(qty) as units
+    from sales
+   group by region
+  """
+print(query)
+```
+
+```text output
+select region, sum(qty) as units
+  from sales
+ group by region
+```
+
+- The text begins in the line after the quotes that open it, and those that close it stand in a line
+  of their own. The line break before them does not belong to the text.
+- The space before the closing quotes is taken off every line, so that the text can be set in with
+  the program around it. A line with less space than that is an error.
+- A `"` needs no backslash in it. With an `f` before the quotes, it has values in it too.
+
+In a raw string, with an `r` before the quotes, a backslash is only a backslash, as in the pattern
+`r"\d+"`. It ends at the first `"`, or in `r"""` at the first `"""`.
 
 ## Variables
 
@@ -179,7 +229,7 @@ Rules worth knowing:
   `9223372036854775807 + 1` is the runtime error `integer overflow`, and `x % 0` is
   `division by zero`. Dividing a `float` by zero gives `inf`.
 - **Comparisons cannot be chained**: `1 < x < 10` is a syntax error. Write `1 < x and x < 10`.
-- `+` can concatenate strings and concatenate lists.
+- `+` also puts two strings together, and two lists. `f"{a} {b}"` does it with values of any type.
 - You can mix `int` and `float`. The `int` side is converted to `float` automatically. The full
   rules are in [The type system](03-types.md#automatic-conversions).
 - `and` / `or` evaluate the right side only when necessary.

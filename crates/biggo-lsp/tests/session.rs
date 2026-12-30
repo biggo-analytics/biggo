@@ -498,6 +498,40 @@ fn completion_works_on_a_half_typed_last_line() {
 }
 
 #[test]
+fn completion_works_in_the_values_of_a_string() {
+    let columns = ["region: string", "units: int", "price: float"];
+    for label in [
+        "f\"{$",
+        "f\"{re$}\")\n",
+        "f\"{region}: {un$}\")\nlet x = 1\n",
+        "f\"{region}: {upper($",
+        "f\"{units} {un$} of {{{price}}}\") |> print()\n",
+        // The `}` is still to be written, or the quotes.
+        "f\"{re$}\nlet x = 1\n",
+        "f\"{re$} \\\nlet x = 1\n",
+        "f\"{re$ § \nlet x = 1\n",
+        "f\"{re$\")\nlet x = 1\n",
+        "f\"{upper(re$\", other = f\"{units}\")\n",
+        "f\"{units}: {re$ is {upper(region)}\", other = \"x\")\n",
+        "f\"{units} {concat(upper(region), un$ + 1\")\n",
+        "f\"\"\"\n  {region}\n  {re$}\n  \"\"\")\n",
+        "f\"\"\"\n  {units} {re$\n  \"\"\")\n",
+        "f\"\"\"\n  {region} {$",
+        "f\"\"\"\n  {region} {upper(re$)} of\nlet x = 1\n",
+        "f\"{upper(f\"{re$",
+        "f\"\"\"\n{f\"{re$\"}\n\"\"\")\n",
+    ] {
+        let items = completions(&format!("{SALES}sales |> derive(label = {label}"));
+        assert_eq!(fields(&items), columns, "{label}");
+    }
+    let program = "let total = 3\nlet first = { id: 7 }\n".to_string();
+    let items = completions(&(program.clone() + "print(f\"{first.$}\")\n"));
+    assert_eq!(fields(&items), ["id: int"]);
+    let items = completions(&(program + "print(f\"{first.id} {to$}\")\n"));
+    assert_eq!(labels(&items, VARIABLE), ["first", "total"]);
+}
+
+#[test]
 fn completion_offers_the_fields_of_a_record() {
     let columns = ["region: string", "units: int", "price: float"];
     for access in [
@@ -630,6 +664,11 @@ fn completion_offers_the_names_of_an_imported_file() {
 fn completion_offers_nothing_where_no_name_fits() {
     for place in [
         "print(sales |> where(region == \"no$\"))\n",
+        "print(f\"a $\")\n",
+        "print(f\"to$ {1} of {2}\")\n",
+        "print(f\"{1} to$ {2}\")\n",
+        "print(f\"{1} of {2} to$\")\n",
+        "print(\"\"\"\n  to$\n  \"\"\")\n",
         "print(sales) // the sa$\n",
         "print(sales |> take(1$))\n",
         "let to$",
