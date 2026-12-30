@@ -143,7 +143,7 @@ fn shown_columns(expr: &Expr) -> Vec<Arc<str>> {
 }
 
 /// The values that the only row of `row` has in the columns `names`.
-fn shown_row(names: &[Arc<str>], row: &RecordBatch) -> Option<String> {
+pub(crate) fn shown_row(names: &[Arc<str>], row: &RecordBatch) -> Option<String> {
     const LETTERS: usize = 60;
     let mut values = Vec::new();
     for name in names {
@@ -727,6 +727,20 @@ fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Res
             };
             check_listed(listed.as_boolean(), &values, column)?;
             Ok(Col::Array(listed))
+        }
+        ScalarFn::Present => {
+            let missing = first.into_array(rows)?;
+            if missing.as_boolean().true_count() > 0 {
+                let column = match args.first() {
+                    Some(Col::Scalar(name)) => name.as_string::<i32>().value(0),
+                    _ => "",
+                };
+                return Err(Error::new(format!(
+                    "`{column}` is null in a row that has come since `assert_no_nulls` looked at \
+                     the table"
+                )));
+            }
+            Ok(Col::Array(Arc::new(boolean::not(missing.as_boolean())?)))
         }
         ScalarFn::IsNull => first.map(|array| Ok(Arc::new(boolean::is_null(array)?))),
         ScalarFn::Abs => first.map(|array| match array.data_type() {

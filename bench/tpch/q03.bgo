@@ -6,8 +6,8 @@ let buyers = customer |> where(c_mktsegment == "BUILDING")
 
 orders
   |> where(o_orderdate < day)
-  |> join(buyers, left_on = o_custkey, right_on = c_custkey, how = "semi")
-  |> join(lineitem |> where(l_shipdate > day), left_on = o_orderkey, right_on = l_orderkey)
+  |> join(buyers, on = o_custkey == c_custkey, how = "semi")
+  |> join(lineitem |> where(l_shipdate > day), on = o_orderkey == l_orderkey)
   |> group(l_orderkey, o_orderdate, o_shippriority)
   |> agg(revenue = sum(net(l_extendedprice, l_discount)))
   |> select(l_orderkey, revenue, o_orderdate, o_shippriority)

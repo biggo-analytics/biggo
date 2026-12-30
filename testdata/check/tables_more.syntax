@@ -46,3 +46,13 @@
 (call hash 1 2 3)
 (call hash 1 "seed")
 (|> sales (call derive (h: (call hash region qty))))
+(|> sales (call sort qty (nulls: "first") (nulls: "last")))
+(|> sales (call join other (on: region) (how: "left") (how: "inner")))
+(|> sales (call sample 2 (seed: 1) (seed: 2)))
+(|> sales (call window (by: region) (by: qty) (n: (call row_number))))
+(|> sales (call window (order: qty) (order: region) (n: (call row_number))))
+(|> sales
+  (call group region)
+  (call agg (total: (call sum qty)) (totals: true) (totals: false)))
+(call read_csv <Sale> "sales.csv" (encoding: "utf-8") (encoding: "utf-16"))
+(|> sales (call rename (a: qty) (b: qty)))

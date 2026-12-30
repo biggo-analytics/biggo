@@ -1,0 +1,19 @@
+// Mistakes in `agg` with `totals`.
+type Sale = { region: string, shop: string?, qty: int }
+let sales = read_csv<Sale>("sales.csv")
+
+sales |> agg(qty = sum(qty), totals = true)
+sales |> group(shop, region) |> agg(qty = sum(qty), totals = true)
+sales |> group(region, name = shop) |> agg(qty = sum(qty), totals = true)
+sales |> group(region) |> agg(totals = true)
+sales |> group(region) |> agg(qty = sum(qty), totals = 1)
+let wanted = true
+sales |> group(region) |> agg(qty = sum(qty), totals = wanted)
+sales |> group(region) |> agg(qty = sum(qty), totals = true, totals = false)
+sales |> group(region) |> agg(qty = sum(qty), margins = true)
+// In a total the region is null.
+fn shout(text: string) -> string { upper(text) + "!" }
+sales |> group(region) |> agg(label = shout(region), totals = false)
+sales |> group(region) |> agg(label = shout(region), totals = true)
+let rows: list<{ region: string, qty: int }> =
+  sales |> group(region) |> agg(qty = sum(qty), totals = true) |> to_rows()

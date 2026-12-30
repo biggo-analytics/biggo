@@ -13,16 +13,11 @@ let alone = late
   |> where(sellers == 1)
 
 late
-  |> join(
-    orders |> where(o_orderstatus == "F"),
-    left_on = l_orderkey,
-    right_on = o_orderkey,
-    how = "semi",
-  )
+  |> join(orders |> where(o_orderstatus == "F"), on = l_orderkey == o_orderkey, how = "semi")
   |> join(shared, on = l_orderkey, how = "semi")
   |> join(alone, on = l_orderkey, how = "semi")
-  |> join(supplier, left_on = l_suppkey, right_on = s_suppkey)
-  |> join(nation |> where(n_name == "SAUDI ARABIA"), left_on = s_nationkey, right_on = n_nationkey)
+  |> join(supplier, on = l_suppkey == s_suppkey)
+  |> join(nation |> where(n_name == "SAUDI ARABIA"), on = s_nationkey == n_nationkey)
   |> group(s_name)
   |> agg(numwait = count())
   |> sort(desc(numwait), s_name)

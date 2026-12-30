@@ -243,7 +243,7 @@ let totals = lineitem
     all = count(),
   )
 placed
-  |> join(totals, left_on = o_orderkey, right_on = l_orderkey)
+  |> join(totals, on = o_orderkey == l_orderkey)
   |> select(
     o_orderkey,
     o_custkey,

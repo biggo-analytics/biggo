@@ -6,10 +6,10 @@ let sold = lineitem
   |> group(l_suppkey)
   |> agg(total_revenue = sum(net(l_extendedprice, l_discount)))
   |> collect()
-let most = to_rows(sold |> agg(most = max(total_revenue)))[0].most
+let most = scalar(sold |> agg(most = max(total_revenue)))
 
 supplier
-  |> join(sold |> where(total_revenue == most), left_on = s_suppkey, right_on = l_suppkey)
+  |> join(sold |> where(total_revenue == most), on = s_suppkey == l_suppkey)
   |> select(s_suppkey, s_name, s_address, s_phone, total_revenue)
   |> sort(s_suppkey)
   |> print()

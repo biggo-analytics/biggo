@@ -1,0 +1,76 @@
+(type Sale {region: string, product: string, year: int, qty: int, price: float?, by: string?})
+(let some
+  (call from_rows <Sale>
+    (list
+      (record
+        (region: "north")
+        (product: "pen")
+        (year: 2025)
+        (qty: 2)
+        (price: 0.1)
+        (by: "ann"))
+      (record
+        (region: "south")
+        (product: "pen")
+        (year: 2025)
+        (qty: 1)
+        (price: 0.2)
+        (by: null))
+      (record
+        (region: "north")
+        (product: "ink")
+        (year: 2026)
+        (qty: 4)
+        (price: 0.3)
+        (by: "bob"))
+      (record
+        (region: "north")
+        (product: "pen")
+        (year: 2025)
+        (qty: 5)
+        (price: null)
+        (by: "bob"))
+      (record
+        (region: "south")
+        (product: "ink")
+        (year: 2026)
+        (qty: 3)
+        (price: 0.7)
+        (by: "ann")))))
+(|> some
+  (call group region)
+  (call agg (rows: (call count)) (qty: (call sum qty)) (totals: true))
+  (call print))
+(|> some
+  (call group region product)
+  (call agg
+    (qty: (call sum qty))
+    (price: (call mean price))
+    (who: (call string_agg by "+"))
+    (label: (+ (+ (?? region "all") "/") (?? product "all")))
+    (totals: true))
+  (call print))
+(|> some
+  (call group region product)
+  (call agg (qty: (call sum qty)) (totals: true))
+  (call sort region product)
+  (call print))
+(|> some
+  (call group (kind: (call upper product)) year)
+  (call agg (n: (call count_distinct by)) (totals: true))
+  (call print))
+(|> some
+  (call group region)
+  (call agg (qty: (call sum qty)) (totals: true))
+  (call where (or (== region "south") (> qty 11)))
+  (call print))
+(|> some
+  (call where (> qty 100))
+  (call group region)
+  (call agg (qty: (call sum qty)) (totals: true))
+  (call print))
+(|> some (call group region) (call agg (totals: (call sum qty))) (call print))
+(|> some
+  (call group region)
+  (call agg (qty: (call sum qty)) (totals: false))
+  (call print))

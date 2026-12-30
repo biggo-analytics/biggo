@@ -451,9 +451,28 @@ fn completion_offers_the_columns_of_a_join() {
         "manager: string?",
     ];
     assert_eq!(fields(&items), columns);
-    // A key is a column of both tables.
-    let items = completions(&format!("{SALES}{tables}sales |> join(managers, on = $"));
-    assert_eq!(fields(&items), ["region: string"]);
+    // A key is a column of both tables, or one of the left table that is compared with one of
+    // the right.
+    let of_left = ["region: string", "units: int", "price: float"];
+    for on in ["on = $", "on = re$", "on = [region, $", "asof = $"] {
+        let items = completions(&format!("{SALES}{tables}sales |> join(managers, {on}"));
+        assert_eq!(fields(&items), of_left, "{on}");
+    }
+    let other = tables.replace("{ region", "{ units: int, area");
+    let items = completions(&format!("{SALES}{other}sales |> join(managers, on = $"));
+    assert_eq!(
+        fields(&items),
+        ["units: int", "region: string", "price: float"]
+    );
+    for on in [
+        "on = region == $",
+        "on = units and region == ar$",
+        "asof = units >= $",
+    ] {
+        let items = completions(&format!("{SALES}{other}sales |> join(managers, {on}"));
+        let of_right = ["units: int", "area: string", "manager: string"];
+        assert_eq!(fields(&items), of_right, "{on}");
+    }
     let key = "sales |> join(managers, left_on = region, right_on = $";
     let items = completions(&format!("{SALES}{tables}{key}"));
     assert_eq!(fields(&items), ["region: string", "manager: string"]);

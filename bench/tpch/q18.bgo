@@ -7,8 +7,8 @@ let large = lineitem
   |> where(quantity > 270d)
 
 orders
-  |> join(large, left_on = o_orderkey, right_on = l_orderkey)
-  |> join(customer, left_on = o_custkey, right_on = c_custkey)
+  |> join(large, on = o_orderkey == l_orderkey)
+  |> join(customer, on = o_custkey == c_custkey)
   |> select(c_name, o_custkey, o_orderkey, o_orderdate, o_totalprice, quantity)
   |> sort(desc(o_totalprice), o_orderdate, o_orderkey)
   |> take(100)

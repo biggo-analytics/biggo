@@ -20,7 +20,9 @@ pub use expr::{
     variable, variable_name,
 };
 pub use optimize::{Fold, optimize};
-pub use plan::{Format, Join, JoinColumn, JoinKind, Memory, Notes, Plan, Scan, TableOp, schema_of};
+pub use plan::{
+    AsOf, Format, Join, JoinColumn, JoinKind, Memory, Notes, Plan, Scan, TableOp, schema_of,
+};
 pub use schema::{ColType, DataType, Field, Scalar, Schema, describe_schema, histogram_schema};
 pub use spelling::Spelling;
 pub use text::nearest;

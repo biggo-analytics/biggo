@@ -199,7 +199,7 @@ type Sale = { date: date, region: string, product: string, qty: int, price: floa
 let sales = read_csv<Sale>("data/sales.csv")
 
 fn units(t: table<{ qty: int }>) -> int {
-  to_rows(t |> agg(total = sum(qty)))[0].total
+  scalar(t |> agg(total = sum(qty)))
 }
 
 // the table may have more columns than the function names

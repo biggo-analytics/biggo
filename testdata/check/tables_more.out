@@ -124,19 +124,19 @@ error: `how` must be one of "inner", "left", "right", "full", "semi", "anti", or
 26 | sales |> join(other, how = "sideways")
    |                            ^^^^^^^^^^
 
-error: `on` names columns that both tables have; for these write `left_on = region, right_on = area`
-  --> check/tables_more.bgo:27:27
+error: the right table of the join has no column `area`; its columns are region, qty
+  --> check/tables_more.bgo:27:37
    |
 27 | sales |> join(other, on = region == area)
-   |                           ^^^^^^^^^^^^^^
+   |                                     ^^^^
 
-error: `on` names columns that both tables have; for these write `left_on = [region, region, region], right_on = [region, area, region]`
-  --> check/tables_more.bgo:28:27
+error: the left table of the join has no column `area`; its columns are region, qty, price, count
+  --> check/tables_more.bgo:28:36
    |
 28 | sales |> join(other, on = [region, area == region and region == region])
-   |                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |                                    ^^^^
 
-error: `join` pairs the rows whose keys are equal, and `on` names the keys; any other condition goes into a `where` after it
+error: `join` pairs the rows whose keys are equal, and `on` names the keys; `asof = a >= b` picks the nearest row, and any other condition goes into a `where` after it
   --> check/tables_more.bgo:29:27
    |
 29 | sales |> join(other, on = region < area)
@@ -148,13 +148,13 @@ error: both tables have a column `qty`; rename or drop one before the join
 30 | sales |> join(other, on = region)
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `on` names a column of both tables, as `left_on` and `right_on` do for a key with two names, and neither has a column `area`; both have region, qty
+error: a name alone is a column of both tables, and neither has a column `area`; both have region, qty; two names are compared, as in `customer_id == id`
   --> check/tables_more.bgo:31:27
    |
 31 | sales |> join(other, on = area)
    |                           ^^^^
 
-error: `on` names a column of both tables, as `left_on` and `right_on` do for a key with two names, and neither has a column `regoin`; did you mean `region`?
+error: a name alone is a column of both tables, and neither has a column `regoin`; did you mean `region`?
   --> check/tables_more.bgo:32:27
    |
 32 | sales |> join(other, on = regoin)
@@ -255,3 +255,51 @@ error: the seed of `hash` cannot depend on a column
    |
 48 | sales |> derive(h = hash(region, qty))
    |                     ^^^^^^^^^^^^^^^^^
+
+error: `nulls` is given twice
+  --> check/tables_more.bgo:50:37
+   |
+50 | sales |> sort(qty, nulls = "first", nulls = "last")
+   |                                     ^^^^^
+
+error: `how` is given twice
+  --> check/tables_more.bgo:51:49
+   |
+51 | sales |> join(other, on = region, how = "left", how = "inner")
+   |                                                 ^^^
+
+error: `seed` is given twice
+  --> check/tables_more.bgo:52:30
+   |
+52 | sales |> sample(2, seed = 1, seed = 2)
+   |                              ^^^^
+
+error: `by` is given twice
+  --> check/tables_more.bgo:53:30
+   |
+53 | sales |> window(by = region, by = qty, n = row_number())
+   |                              ^^
+
+error: `order` is given twice
+  --> check/tables_more.bgo:54:30
+   |
+54 | sales |> window(order = qty, order = region, n = row_number())
+   |                              ^^^^^
+
+error: `totals` is given twice
+  --> check/tables_more.bgo:55:64
+   |
+55 | sales |> group(region) |> agg(total = sum(qty), totals = true, totals = false)
+   |                                                                ^^^^^^
+
+error: `encoding` is given twice
+  --> check/tables_more.bgo:56:49
+   |
+56 | read_csv<Sale>("sales.csv", encoding = "utf-8", encoding = "utf-16")
+   |                                                 ^^^^^^^^
+
+error: column `qty` is renamed twice; `derive(b = qty)` makes a second one of it
+  --> check/tables_more.bgo:57:30
+   |
+57 | sales |> rename(a = qty, b = qty)
+   |                              ^^^

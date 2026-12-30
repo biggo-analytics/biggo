@@ -44,8 +44,10 @@ runs when the program needs an actual result, that is, when you call:
 | `count(t)` | Runs the plan and gives the number of rows (`int`) |
 | `collect(t)` | Runs the plan and keeps the result in memory, giving a new table |
 | `to_rows(t)` | Runs the plan and gives a `list` of records |
+| `scalar(t)` | Runs the plan and gives the value of a table that has one column and one row |
 | `describe(t)` `histogram(t, ...)` `linreg(t, ...)` | Run the plan to compute statistics |
 | `assert_eq(t1, t2)` | Runs both tables and compares them |
+| `assert_unique(t, ...)` `assert_no_nulls(t, ...)` | Run what they need of the plan to [check it](#checking-a-table), and give the table back |
 
 Before a plan runs, the whole plan is optimized: it filters as early as possible, reads only the
 columns that are used, and stops reading once it has enough rows. You can see this with `explain(t)`
@@ -487,6 +489,52 @@ Rules of `agg`:
 - The result of `group` (before any `agg`) can be used only with `agg` and `pivot`, but you can keep
   it in a variable and apply `agg` to it in several ways
 
+### Totals
+
+`totals = true` adds the rows that a report ends its parts with: one for each value of the first group
+column, and a last one for the whole table.
+
+```biggo
+sales
+  |> group(region, product)
+  |> agg(units = sum(qty), avg_price = round(mean(price), 2), totals = true)
+  |> sort(region, product)
+  |> print()
+```
+
+```text output
++--------+---------+-------+-----------+
+| region | product | units | avg_price |
++--------+---------+-------+-----------+
+| east   | gadget  |     1 |     10.0  |
+| east   | gizmo   |     2 |     99.9  |
+| east   | widget  |     4 |      2.5  |
+| east   | null    |     7 |     37.47 |
+| north  | gadget  |     3 |     10.0  |
+| north  | gizmo   |     1 |    100.0  |
+| north  | widget  |    17 |      2.5  |
+| north  | null    |    21 |     28.75 |
+| south  | gadget  |     5 |      null |
+| south  | widget  |    12 |      2.5  |
+| south  | null    |    17 |      2.5  |
+| null   | null    |    45 |     25.82 |
++--------+---------+-------+-----------+
+```
+
+A total has null in the group columns that it adds up. As nulls go last in a `sort`, each total comes
+after its parts. To give them a name, replace the null: `derive(region = region ?? "all regions")`.
+
+- With more group columns there is a total for each step on the way: `group(year, month, day)` gives
+  the days, then the months, the years, and the whole. There is none for a month over all years: that is
+  a `group(month)` of its own.
+- A total is computed from the rows, not from the results above it, so the mean of a region is that of
+  all its rows, and `count_distinct` counts a product once.
+- A `where` after the `agg` leaves out rows of the result, and the totals stay as they are. A `where`
+  before it changes what is added up.
+- A group column that can be null has to get a value for it first, as in
+  `group(region = region ?? "unknown")`, so that no group looks like a total.
+- An empty table has no totals.
+
 ## join
 
 `join` matches the rows of two tables where the keys are equal.
@@ -560,8 +608,11 @@ print(customers |> join(orders, on = customer_id, how = "anti"))
 Specifying the key:
 
 - `on = key` when the column has the same name in both tables. The result has a single key column.
-- `on = [a, b]` when the key has several columns
-- `left_on = a, right_on = b` when the names differ. The result keeps both columns.
+- `on = a == b` when the names differ: `a` is the column of the left table, and `b` that of the right
+  one. The result keeps both columns.
+- `on = [key, a == b]` when the key has several columns, or `on = a == b and c == d`
+
+`left_on = a, right_on = b` is an older way to write `on = a == b`, and works as before.
 
 ```biggo
 type Order = { order_id: int, customer_id: int?, amount: float }
@@ -570,14 +621,14 @@ let orders = read_csv<Order>("data/orders.csv")
 let people = read_csv<Customer>("data/customers.csv") |> rename(id = customer_id)
 
 orders
-  |> join(people, left_on = customer_id, right_on = id)
+  |> join(people, on = customer_id == id)
   |> select(order_id, id, name, amount)
   |> sort(order_id)
   |> print()
 
 // total per city, including customers that have no order yet
 people
-  |> join(orders, left_on = id, right_on = customer_id, how = "left")
+  |> join(orders, on = id == customer_id, how = "left")
   |> group(city)
   |> agg(orders = count(order_id), total = sum(amount))
   |> sort(city)
@@ -610,6 +661,80 @@ Rules of `join`:
 - The right table is held in memory, and the left one is read past it, so a table that is much larger
   than the other is best on the left. When the left one has few rows, the engine reads the right one
   past it instead, whatever its size
+
+### A join that must not repeat rows
+
+When the right table has a key twice, each matching row on the left comes out twice, and a sum over the
+result counts it twice. Nothing looks wrong: the number is only too large. `expect = "one"` says what the
+query relies on, and the program stops where that is not so:
+
+```biggo error
+let sold = from_rows([{ item: "pen", qty: 2 }, { item: "ink", qty: 1 }])
+let prices = from_rows([
+  { item: "pen", price: 1.5 }, { item: "ink", price: 7.0 }, { item: "ink", price: 8.0 },
+])
+sold |> join(prices, on = item, how = "left", expect = "one") |> print()
+```
+
+```text output
+error: a row of the left table has 2 partners in the right one, and gives as many rows; `assert_unique` finds the keys that a table has more than once
+ --> example.bgo:5:56
+  |
+5 | sold |> join(prices, on = item, how = "left", expect = "one") |> print()
+  |                                                        ^^^^^
+  = in the row with item = "ink"
+```
+
+Each row of the left table has to give exactly one row. In an inner join that means one partner; in a
+left or a full join a row without a partner is fine, as it gives one row all the same. It takes no time
+worth mentioning, so it can stand wherever you look something up. It looks at the rows that the query
+needs: a left row that a later `where` leaves out is not asked about.
+
+### The nearest row: asof
+
+Prices, exchange rates and staff lists change, and each row of such a table says since when it holds.
+`asof = day >= since` takes, for each row of the left table, the last row of the right one that is not
+later:
+
+```biggo
+let rates = from_rows([
+  { currency: "EUR", since: @2026-01-01, rate: 36.5 },
+  { currency: "EUR", since: @2026-02-01, rate: 37.0 },
+  { currency: "USD", since: @2026-01-15, rate: 34.0 },
+])
+let payments = from_rows([
+  { day: @2026-01-20, paid_in: "EUR", amount: 100.0 },
+  { day: @2026-02-01, paid_in: "EUR", amount: 50.0 },
+  { day: @2026-01-10, paid_in: "USD", amount: 80.0 },
+])
+payments
+  |> join(rates, on = paid_in == currency, asof = day >= since, how = "left")
+  |> derive(baht = amount * rate)
+  |> print()
+```
+
+```text output
++------------+---------+--------+----------+------------+------+--------+
+| day        | paid_in | amount | currency | since      | rate |   baht |
++------------+---------+--------+----------+------------+------+--------+
+| 2026-01-20 | EUR     |  100.0 | EUR      | 2026-01-01 | 36.5 | 3650.0 |
+| 2026-02-01 | EUR     |   50.0 | EUR      | 2026-02-01 | 37.0 | 1850.0 |
+| 2026-01-10 | USD     |   80.0 | null     | null       | null |   null |
++------------+---------+--------+----------+------------+------+--------+
+```
+
+On 10 January there was no rate for the dollar yet. A left join keeps the payment and gives null; an
+inner join, which is the default, would leave it out.
+
+- `asof = a >= b` takes the last row up to the same moment, and `a > b` the last one before it.
+  `a <= b` and `a < b` look the other way, for the first row from then on. `asof = day` is short for
+  `day >= day`, and gives one column.
+- `on` names what has to be equal, as in any join. Without it the nearest of all rows is taken.
+- The columns hold dates, times, durations or numbers, of the same type on both sides. A null is near
+  nothing.
+- Each left row gets one row at most. Of right rows with the same value, `>=` and `>` take the last one in
+  the table, and `<=` and `<` the first.
+- The right table can be in any order.
 
 ## window
 
@@ -780,6 +905,104 @@ print(intersect(north, east) |> count(), except(sales |> select(product), east) 
 ```text output
 3 0
 ```
+
+## Rows for what did not happen
+
+A table of sales has no row for a month without a sale, so a chart of it draws a line past the gap, and
+a mean over its rows is that of the months with a sale. `complete` adds the rows that are missing:
+
+```biggo
+let gizmos = sales
+  |> where(product == "gizmo")
+  |> group(month = start_of_month(date), region)
+  |> agg(units = sum(qty))
+
+gizmos
+  |> complete(month = date_range(@2026-01-01, @2026-03-31, every = "month"), region)
+  |> fill_nulls(units = 0)
+  |> print()
+```
+
+```text output
++------------+--------+-------+
+| month      | region | units |
++------------+--------+-------+
+| 2026-01-01 | east   |     0 |
+| 2026-01-01 | north  |     0 |
+| 2026-02-01 | east   |     2 |
+| 2026-02-01 | north  |     0 |
+| 2026-03-01 | east   |     0 |
+| 2026-03-01 | north  |     1 |
++------------+--------+-------+
+```
+
+`complete(t, a, b)` gives a row for every value of `a` with every value of `b`. A combination that `t`
+has no row for gets one, with null in the other columns, which `fill_nulls` can then fill.
+
+- A name alone, like `region` above, stands for the values that the column has in the table. `a = values`
+  gives them: a list, as in `size = ["S", "M", "L"]`, or a table of one column.
+- No row of `t` is lost. Those whose value is not among the ones given come at the end, and so do those
+  with a null.
+- The rows are in the order of the values, those of the first column first.
+- It makes as many rows as there are combinations: a column of 10,000 customers with one of 365 days is
+  3,650,000.
+
+`date_range(first, last)` is a table with a column `date` that has every day from the first to the last,
+both of them included. `every` is `"day"`, `"week"`, `"month"`, `"quarter"` or `"year"`, or a duration such
+as `days(10)`. Months are counted from the first day: from 31 January they are 28 February, then 31 March.
+Between two datetimes it gives moments, where `every` can also be `"hour"`, `"minute"`, `"second"`, or
+`minutes(15)`.
+
+## Checking a table
+
+A query often relies on something that the types do not say: that there is one row for each customer, or
+that every sale has a price. Two operations say it in the program. If it is not so, the program stops,
+and the message shows a row to look at:
+
+```biggo error
+let prices = from_rows([
+  { item: "pen", price: 1.5 }, { item: "ink", price: 7.0 }, { item: "ink", price: 8.0 },
+])
+prices |> assert_unique(item) |> print()
+```
+
+```text output
+error: 2 rows have the same `item`
+ --> example.bgo:4:11
+  |
+4 | prices |> assert_unique(item) |> print()
+  |           ^^^^^^^^^^^^^^^^^^^
+  = the rows with item = "ink"
+```
+
+- `assert_unique(t, a, b)`: no two rows have the same values in these columns. Without names it is about
+  whole rows. A null counts as a value, as in `distinct`.
+- `assert_no_nulls(t, a, b)`: these columns have a value in every row. Without names it is about all
+  columns. After it, their type is no longer nullable, so that `price * 2` needs no `??`.
+
+Both give the table back, so that they fit between other steps, or stand on a line of their own. They
+look at the table at once, before the rest of the query runs, and read only the columns that they are
+about. A table that takes long to make is best kept with `collect` first, or it is made once for the check
+and once for the rest.
+
+```biggo
+sales
+  |> assert_unique(date, region, product)
+  |> assert_no_nulls(qty)
+  |> agg(units = sum(qty))
+  |> print()
+```
+
+```text output
++-------+
+| units |
++-------+
+|    45 |
++-------+
+```
+
+For any other condition, count the rows that break it:
+`assert(count(sales |> where(qty < 0)) == 0, "a sale has a negative quantity")`.
 
 ## Reshaping: pivot, unpivot, explode
 
@@ -1046,10 +1269,13 @@ widget sold 10
 
 `to_rows` loads every row into memory as interpreter values, so it suits small results
 (summaries, top-n, config values). Work on large amounts of data should stay in the form of table
-operations for as long as possible. An example of using the result of one query as a value in another query:
+operations for as long as possible.
+
+`scalar` gives the value of a table that has one column and one row, which is how the result of one query
+becomes a value in another:
 
 ```biggo
-let average = to_rows(sales |> agg(m = mean(qty)))[0].m ?? 0.0
+let average = scalar(sales |> agg(m = mean(qty))) ?? 0.0
 print(average)
 print(sales |> where(qty > average) |> select(product, qty))
 ```
@@ -1108,7 +1334,7 @@ serves every table that has those columns.
 
 ```biggo
 fn units(t: table<{ qty: int }>) -> int {
-  to_rows(t |> agg(total = sum(qty)))[0].total
+  scalar(t |> agg(total = sum(qty)))
 }
 
 let returns = from_rows([{ product: "widget", qty: 2, reason: "broken" }])

@@ -11,6 +11,7 @@ mod database;
 mod dates;
 mod draft;
 mod excel;
+mod expects;
 mod expr;
 mod fields;
 mod guard;
@@ -42,6 +43,7 @@ pub use compare::{Difference, difference};
 pub use database::write_server;
 pub use draft::{Target, remove_unfinished, write_file};
 pub use excel::write_excel;
+pub use expects::{check_no_nulls, check_unique};
 pub use histogram::histogram;
 pub use print::format_table;
 pub use report::{to_html, to_markdown, write_html, write_markdown};
@@ -232,8 +234,9 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
             input,
             keys,
             aggs,
+            totals,
             schema,
-        } => aggregate::aggregate(execute(input)?, keys, aggs, schema)?,
+        } => aggregate::aggregate(execute(input)?, keys, aggs, *totals, schema)?,
         Plan::Join(join) => join::join(execute(&join.left)?, execute(&join.right)?, join)?,
         Plan::Window { .. } => run_window(plan, None)?,
         // Each input is run when the rows of those before it are used up, so that only one
@@ -332,6 +335,14 @@ pub fn to_rows(plan: &Arc<Plan>) -> Result<Vec<Vec<Scalar>>> {
         }
     }
     Ok(rows)
+}
+
+/// Builds a table in memory of one column, whose name and type `schema` has.
+pub fn from_column(schema: &Arc<Schema>, values: Vec<Scalar>) -> Result<Plan> {
+    let count = values.len();
+    let column = convert::scalars_to_array(values.into_iter(), schema.fields[0].ty.dtype)?;
+    let batch = convert::batch(schema, vec![column], count)?;
+    Ok(memory(schema.clone(), vec![batch]))
 }
 
 /// Builds a table in memory from rows of values, each in the column order of `schema`.
@@ -485,6 +496,7 @@ fn aggregate_plan(plan: &Arc<Plan>, aggs: Vec<(Arc<str>, AggCall)>) -> Arc<Plan>
         input: plan.clone(),
         keys: Vec::new(),
         aggs,
+        totals: false,
         schema,
     })
 }

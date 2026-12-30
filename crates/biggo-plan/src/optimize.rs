@@ -95,6 +95,7 @@ fn map_plan(
             input: source,
             keys,
             aggs,
+            totals,
             schema,
         } => {
             let mut aggs = aggs.clone();
@@ -106,6 +107,7 @@ fn map_plan(
                 input: input(source),
                 keys: map_named(keys, expr),
                 aggs,
+                totals: *totals,
                 schema: schema.clone(),
             }
         }
@@ -113,6 +115,7 @@ fn map_plan(
             left: input(&join.left),
             right: input(&join.right),
             on: join.on.iter().map(|(l, r)| (expr(l), expr(r))).collect(),
+            asof: join.asof.as_ref().map(|asof| asof.map(expr)),
             ..join.clone()
         }),
         Plan::Window {
@@ -321,11 +324,13 @@ fn push_filters(plan: &Arc<Plan>, mut predicates: Vec<Expr>) -> Arc<Plan> {
             input,
             keys,
             aggs,
+            totals,
             schema,
         } => {
             // A condition on the grouping columns selects whole groups. Without any, there is
-            // one row even for an empty input, so every condition has to look at that row.
-            let (pushed, kept) = match keys.is_empty() {
+            // one row even for an empty input, so every condition has to look at that row. A
+            // total is one of all groups, also of those that a condition then leaves out.
+            let (pushed, kept) = match keys.is_empty() || *totals {
                 true => (none(), predicates),
                 false => split(predicates, |predicate| {
                     retarget(predicate, |name| copied_from(keys, name))
@@ -335,6 +340,7 @@ fn push_filters(plan: &Arc<Plan>, mut predicates: Vec<Expr>) -> Arc<Plan> {
                 input: push_filters(input, pushed),
                 keys: keys.clone(),
                 aggs: aggs.clone(),
+                totals: *totals,
                 schema: schema.clone(),
             };
             filtered(aggregate, kept)
@@ -397,8 +403,11 @@ fn push_filters(plan: &Arc<Plan>, mut predicates: Vec<Expr>) -> Arc<Plan> {
                 JoinKind::Full => (none(), predicates),
                 _ => split(predicates, |p| below(p, true)),
             };
+            // Without some of the right rows another one would be the nearest, and a left row
+            // that has one partner would have none.
+            let among_all = join.asof.is_some() || join.once.is_some();
             let (mut to_right, kept) = match join.kind {
-                JoinKind::Inner => split(rest, |p| below(p, false)),
+                JoinKind::Inner if !among_all => split(rest, |p| below(p, false)),
                 // Partners have equal keys, so that a condition on the key itself drops both
                 // or none of them, and either side can be asked first.
                 JoinKind::Full => {
@@ -426,10 +435,11 @@ fn push_filters(plan: &Arc<Plan>, mut predicates: Vec<Expr>) -> Arc<Plan> {
             };
             // What is known of the keys of one side holds for the partners on the other, where
             // rows that fail it can be left out: they would find no partner. The right rows
-            // say nothing about a left row that the join keeps without one.
+            // say nothing about a left row that the join keeps without one, or that the
+            // program has to stop at when it has none.
             let (mut of_left, mut of_right) = (conditions_of(&join.left), none());
             of_left.extend(to_left.iter().cloned());
-            if matches!(join.kind, JoinKind::Inner | JoinKind::Semi) {
+            if matches!(join.kind, JoinKind::Inner | JoinKind::Semi) && join.once.is_none() {
                 of_right = conditions_of(&join.right);
                 of_right.extend(to_right.iter().cloned());
             }
@@ -679,8 +689,12 @@ fn drop_sorts(plan: &Arc<Plan>, seen: bool) -> Arc<Plan> {
             input, fetch: None, ..
         } if !seen => return drop_sorts(input, false),
         Plan::Join(join) => {
-            // All that a semi join asks of the right rows is whether they are there.
-            let right_seen = seen && !matches!(join.kind, JoinKind::Semi | JoinKind::Anti);
+            // All that a semi join asks of the right rows is whether they are there. Which of
+            // them is the nearest can depend on their order.
+            let right_seen = match join.kind {
+                JoinKind::Semi | JoinKind::Anti => false,
+                _ => seen || join.asof.is_some(),
+            };
             return Arc::new(Plan::Join(Join {
                 left: drop_sorts(&join.left, seen),
                 right: drop_sorts(&join.right, right_seen),
@@ -812,7 +826,11 @@ fn prune(plan: &Arc<Plan>, required: &Columns) -> Arc<Plan> {
             })
         }
         Plan::Aggregate {
-            input, keys, aggs, ..
+            input,
+            keys,
+            aggs,
+            totals,
+            schema,
         } => {
             let aggs: Vec<_> = aggs
                 .iter()
@@ -826,10 +844,8 @@ fn prune(plan: &Arc<Plan>, required: &Columns) -> Arc<Plan> {
                     .flat_map(|(_, call)| call.arg.iter().chain(&call.arg2)),
                 &mut needed,
             );
-            let mut fields: Vec<Field> = keys
-                .iter()
-                .map(|(name, expr)| Field::new(name.clone(), expr.ty))
-                .collect();
+            // The keys come first, and may be null in a total where the input has no nulls.
+            let mut fields = schema.fields[..keys.len()].to_vec();
             fields.extend(
                 aggs.iter()
                     .map(|(name, call)| Field::new(name.clone(), call.ty)),
@@ -838,6 +854,7 @@ fn prune(plan: &Arc<Plan>, required: &Columns) -> Arc<Plan> {
                 input: prune(input, &needed),
                 keys: keys.clone(),
                 aggs,
+                totals: *totals,
                 schema: Arc::new(Schema::new(fields)),
             })
         }
@@ -890,6 +907,10 @@ fn prune(plan: &Arc<Plan>, required: &Columns) -> Arc<Plan> {
             let (mut left, mut right) = (Columns::new(), Columns::new());
             read_by(join.on.iter().map(|(l, _)| l), &mut left);
             read_by(join.on.iter().map(|(_, r)| r), &mut right);
+            if let Some(asof) = &join.asof {
+                read_by([&asof.left], &mut left);
+                read_by([&asof.right], &mut right);
+            }
             for (_, column) in &columns {
                 match column {
                     JoinColumn::Left(name) => drop(left.insert(name.clone())),

@@ -1,0 +1,102 @@
+(type Sale {id: int, item: string, day: date, qty: int})
+(type Price {product: string, since: date, price: decimal})
+(let sales
+  (call from_rows <Sale>
+    (list
+      (record (id: 1) (item: "pen") (day: @2026-01-05) (qty: 2))
+      (record (id: 2) (item: "pen") (day: @2026-02-01) (qty: 1))
+      (record (id: 3) (item: "ink") (day: @2026-02-10) (qty: 4))
+      (record (id: 4) (item: "cap") (day: @2026-02-11) (qty: 3))
+      (record (id: 5) (item: "pen") (day: @2025-12-31) (qty: 9)))))
+(let prices
+  (call from_rows <Price>
+    (list
+      (record (product: "pen") (since: @2026-02-01) (price: 1.75d))
+      (record (product: "pen") (since: @2026-01-01) (price: 1.5d))
+      (record (product: "ink") (since: @2026-02-10) (price: 7d))
+      (record (product: "ink") (since: @2026-02-10) (price: 8d))
+      (record (product: "ink") (since: @2026-03-10) (price: 9d)))))
+(|> sales (call join prices (on: (== item product))) (call count) (call print))
+(|> sales
+  (call join prices (on: (list (== item product) (== day since))))
+  (call print))
+(|> sales
+  (call join prices (on: (and (== item product) (== day since))) (how: "anti"))
+  (call print))
+(|> sales
+  (call join prices (on: (== item product)) (asof: (>= day since)))
+  (call print))
+(|> sales
+  (call join prices
+    (on: (== item product))
+    (asof: (>= day since))
+    (how: "left"))
+  (call print))
+(|> sales
+  (call join prices (on: (== item product)) (asof: (> day since)))
+  (call print))
+(|> sales
+  (call join prices (on: (== item product)) (asof: (<= day since)))
+  (call print))
+(|> sales
+  (call join prices (on: (== item product)) (asof: (< day since)))
+  (call print))
+(let quotes (|> prices (call select (item: product) (day: since) price)))
+(|> sales (call join quotes (on: item) (asof: day)) (call print))
+(|> sales
+  (call join (|> quotes (call drop item)) (asof: day) (how: "left"))
+  (call print))
+(|> sales
+  (call join quotes (on: item) (asof: day))
+  (call where (or (> price 7.5d) (< qty 2)))
+  (call select id price)
+  (call print))
+(let steps
+  (call from_rows <{from: float?, rate: float}>
+    (list
+      (record (from: 0.0) (rate: 0.0))
+      (record (from: 1000.0) (rate: 0.1))
+      (record (from: null) (rate: 0.5))
+      (record (from: (/ 0.0 0.0)) (rate: 0.6)))))
+(|>
+  (call from_rows <{income: float?}>
+    (list
+      (record (income: 999.5))
+      (record (income: 1000.0))
+      (record (income: (- 1.0)))
+      (record (income: null))
+      (record (income: (/ 0.0 0.0)))))
+  (call join steps (asof: (>= income from)) (how: "left"))
+  (call print))
+(let shifts
+  (call from_rows
+    (list
+      (record (start: @2026-01-01T06:00:00) (shift: "early"))
+      (record (start: @2026-01-01T14:00:00) (shift: "late")))))
+(|>
+  (call from_rows
+    (list
+      (record (at: @2026-01-01T13:59:59))
+      (record (at: @2026-01-01T14:00:00))))
+  (call join shifts (asof: (>= at start)))
+  (call print))
+(let products
+  (call from_rows
+    (list
+      (record (product: "pen") (kind: "office"))
+      (record (product: "ink") (kind: "office")))))
+(|> sales
+  (call join products (on: (== item product)) (how: "left") (expect: "one"))
+  (call print))
+(|> sales
+  (call where (!= item "cap"))
+  (call join products (on: (== item product)) (expect: "one"))
+  (call count)
+  (call print))
+(|> products
+  (call join
+    (|> sales (call rename (product: item)) (call distinct product))
+    (on: product)
+    (how: "full")
+    (expect: "one"))
+  (call print))

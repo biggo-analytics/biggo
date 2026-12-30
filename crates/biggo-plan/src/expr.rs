@@ -32,7 +32,7 @@ impl Origin {
         }
     }
 
-    fn within(self, source: u32) -> Self {
+    pub(crate) fn within(self, source: u32) -> Self {
         Self { source, ..self }
     }
 }
@@ -558,6 +558,9 @@ functions! {
     /// Whether the value of a row, the second argument, is one that `pivot` has a column for,
     /// which the first says. It stops the program where it is not. The third is the column.
     Listed => "listed",
+    /// Whether a column, whose name is the second argument, has a value in a row. It stops the
+    /// program where the first argument says that it has none.
+    Present => "present",
     }
 }
 

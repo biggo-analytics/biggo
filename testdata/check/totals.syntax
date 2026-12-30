@@ -1,0 +1,29 @@
+(type Sale {region: string, shop: string?, qty: int})
+(let sales (call read_csv <Sale> "sales.csv"))
+(|> sales (call agg (qty: (call sum qty)) (totals: true)))
+(|> sales
+  (call group shop region)
+  (call agg (qty: (call sum qty)) (totals: true)))
+(|> sales
+  (call group region (name: shop))
+  (call agg (qty: (call sum qty)) (totals: true)))
+(|> sales (call group region) (call agg (totals: true)))
+(|> sales (call group region) (call agg (qty: (call sum qty)) (totals: 1)))
+(let wanted true)
+(|> sales (call group region) (call agg (qty: (call sum qty)) (totals: wanted)))
+(|> sales
+  (call group region)
+  (call agg (qty: (call sum qty)) (totals: true) (totals: false)))
+(|> sales (call group region) (call agg (qty: (call sum qty)) (margins: true)))
+(fn shout(text: string) -> string (block (+ (call upper text) "!")))
+(|> sales
+  (call group region)
+  (call agg (label: (call shout region)) (totals: false)))
+(|> sales
+  (call group region)
+  (call agg (label: (call shout region)) (totals: true)))
+(let rows: list<{region: string, qty: int}>
+  (|> sales
+    (call group region)
+    (call agg (qty: (call sum qty)) (totals: true))
+    (call to_rows)))

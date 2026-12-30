@@ -218,6 +218,77 @@ pub fn time_bucket(micros: i64, size: i64) -> Result<i64, String> {
     }
 }
 
+/// How far apart the days, or the moments, of a range are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Every {
+    Micros(i64),
+    Months(i64),
+}
+
+/// The most days or moments that a range has.
+const MOST: usize = 10_000_000;
+
+impl Every {
+    pub fn named(unit: &str) -> Result<Every, String> {
+        Ok(match unit {
+            "second" => Every::Micros(SECOND),
+            "minute" => Every::Micros(60 * SECOND),
+            "hour" => Every::Micros(3600 * SECOND),
+            "day" => Every::Micros(DAY),
+            "week" => Every::Micros(7 * DAY),
+            "month" => Every::Months(1),
+            "quarter" => Every::Months(3),
+            "year" => Every::Months(12),
+            _ => {
+                return Err(format!(
+                    "`every` is \"day\", \"week\", \"month\", \"quarter\", \"year\", \"hour\", \
+                     \"minute\", \"second\", or a duration such as `days(10)`, not {}",
+                    Quoted(unit)
+                ));
+            }
+        })
+    }
+
+    /// The moments from `first` to `last`, both of them included. For a range of days,
+    /// `whole_days`, they have to be whole days apart.
+    pub fn range(self, first: i64, last: i64, whole_days: bool) -> Result<Vec<i64>, String> {
+        let step = match self {
+            Every::Months(months) => {
+                // From the first each time, so that the day after 28 February is 31 March.
+                let steps = (0..).map(|step: i64| {
+                    on_day(first, |day| add_months(day, step.checked_mul(months)?))
+                });
+                let moments = steps.map_while(|moment| moment.filter(|moment| *moment <= last));
+                return Ok(moments.take(MOST).collect());
+            }
+            Every::Micros(step) if step <= 0 => {
+                return Err("`every` must be more than zero".into());
+            }
+            Every::Micros(step) if whole_days && step % DAY != 0 => {
+                return Err(format!(
+                    "a range of dates goes by whole days, not by {}; between datetimes, as in \
+                     `to_datetime(first)`, it goes by any time",
+                    crate::scalar::format_duration(step)
+                ));
+            }
+            Every::Micros(step) => step,
+        };
+        if last < first {
+            return Ok(Vec::new());
+        }
+        let more = last.abs_diff(first) / step.unsigned_abs();
+        match usize::try_from(more) {
+            Ok(more) if more < MOST => Ok((0..=more as i64)
+                .map(|index| first + index * step)
+                .collect()),
+            _ => Err(format!(
+                "the range would have {} rows; the most is {MOST}",
+                u128::from(more) + 1
+            )),
+        }
+    }
+}
+
 /// Seconds since 1970-01-01T00:00:00, and a moment that many seconds after it.
 pub fn to_unix(micros: i64) -> i64 {
     micros.div_euclid(SECOND)
@@ -676,6 +747,40 @@ mod tests {
             on_day(at("2026-01-31T10:30:00"), |d| add_months(d, 1)),
             Some(at("2026-02-28T10:30:00"))
         );
+    }
+
+    #[test]
+    fn ranges_have_both_of_their_ends() {
+        let midnight = |text: &str| i64::from(day(text)) * DAY;
+        let days = |first: &str, last: &str, every: &str| -> Vec<String> {
+            let every = Every::named(every).unwrap();
+            let (first, last) = (midnight(first), midnight(last));
+            let moments = every.range(first, last, true).unwrap();
+            let shown = moments
+                .iter()
+                .map(|moment| crate::scalar::format_datetime(*moment));
+            shown.map(|text| text[..10].to_string()).collect()
+        };
+        let months = ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"];
+        assert_eq!(days("2026-01-31", "2026-05-30", "month"), months);
+        assert_eq!(
+            days("2026-02-27", "2026-03-01", "day"),
+            ["2026-02-27", "2026-02-28", "2026-03-01"]
+        );
+        assert_eq!(days("2026-02-27", "2026-02-27", "day"), ["2026-02-27"]);
+        assert_eq!(days("9999-10-01", "9999-12-31", "quarter"), ["9999-10-01"]);
+        assert!(days("2026-02-27", "2026-02-26", "day").is_empty());
+        assert!(days("2026-02-27", "2026-02-26", "year").is_empty());
+
+        let hours = Every::Micros(6 * 3600 * SECOND);
+        let (first, last) = (at("2026-01-01T03:00"), at("2026-01-01T21:00"));
+        assert_eq!(hours.range(first, last, false).unwrap().len(), 4);
+        assert!(hours.range(first, last, true).is_err());
+        assert!(Every::Micros(0).range(first, last, false).is_err());
+        assert!(Every::Micros(1).range(first, last, false).is_err());
+        let (first, last) = (midnight("0000-01-01"), midnight("9999-12-31"));
+        let days = Every::Micros(DAY).range(first, last, true).unwrap();
+        assert_eq!(days.len(), 3_652_425);
     }
 
     #[test]

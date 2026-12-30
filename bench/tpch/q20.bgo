@@ -7,23 +7,13 @@ let sold = lineitem
   |> agg(quantity = sum(l_quantity))
 
 let ample = partsupp
-  |> join(
-    part |> where(starts_with(p_name, "forest")),
-    left_on = ps_partkey,
-    right_on = p_partkey,
-    how = "semi",
-  )
-  |> join(sold, left_on = [ps_partkey, ps_suppkey], right_on = [l_partkey, l_suppkey])
+  |> join(part |> where(starts_with(p_name, "forest")), on = ps_partkey == p_partkey, how = "semi")
+  |> join(sold, on = [ps_partkey == l_partkey, ps_suppkey == l_suppkey])
   |> where(to_decimal(ps_availqty) > 0.5d * quantity)
 
 supplier
-  |> join(
-    nation |> where(n_name == "CANADA"),
-    left_on = s_nationkey,
-    right_on = n_nationkey,
-    how = "semi",
-  )
-  |> join(ample, left_on = s_suppkey, right_on = ps_suppkey, how = "semi")
+  |> join(nation |> where(n_name == "CANADA"), on = s_nationkey == n_nationkey, how = "semi")
+  |> join(ample, on = s_suppkey == ps_suppkey, how = "semi")
   |> select(s_name, s_address)
   |> sort(s_name)
   |> print(rows = 100000)

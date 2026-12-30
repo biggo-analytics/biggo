@@ -1,0 +1,27 @@
+// `agg` with a row for each group of groups, and one for all.
+type Sale = { region: string, product: string, year: int, qty: int, price: float?, by: string? }
+let some = from_rows<Sale>([
+  { region: "north", product: "pen", year: 2025, qty: 2, price: 0.1, by: "ann" },
+  { region: "south", product: "pen", year: 2025, qty: 1, price: 0.2, by: null },
+  { region: "north", product: "ink", year: 2026, qty: 4, price: 0.3, by: "bob" },
+  { region: "north", product: "pen", year: 2025, qty: 5, price: null, by: "bob" },
+  { region: "south", product: "ink", year: 2026, qty: 3, price: 0.7, by: "ann" },
+])
+
+some |> group(region) |> agg(rows = count(), qty = sum(qty), totals = true) |> print()
+// The columns that a row sums over are null in it, which an expression can ask for.
+some
+  |> group(region, product)
+  |> agg(qty = sum(qty), price = mean(price), who = string_agg(by, "+"),
+         label = (region ?? "all") + "/" + (product ?? "all"), totals = true)
+  |> print()
+// Sorted, each total comes after what it adds up.
+some |> group(region, product) |> agg(qty = sum(qty), totals = true) |> sort(region, product) |> print()
+some |> group(kind = upper(product), year) |> agg(n = count_distinct(by), totals = true) |> print()
+
+// A condition on a group leaves the totals as they are.
+some |> group(region) |> agg(qty = sum(qty), totals = true) |> where(region == "south" or qty > 11) |> print()
+some |> where(qty > 100) |> group(region) |> agg(qty = sum(qty), totals = true) |> print()
+// An aggregate of that name is a column like any other.
+some |> group(region) |> agg(totals = sum(qty)) |> print()
+some |> group(region) |> agg(qty = sum(qty), totals = false) |> print()

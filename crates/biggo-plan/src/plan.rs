@@ -3,9 +3,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use biggo_syntax::ast::BinaryOp;
+
 use crate::csv::{CsvOptions, ReadOptions};
 use crate::dates::{Era, Pattern};
-use crate::expr::{AggCall, Expr, SortKey, WindowCall};
+use crate::expr::{AggCall, Expr, Origin, SortKey, WindowCall};
 use crate::schema::{ColType, Field, Scalar, Schema};
 use crate::zone::Zone;
 use crate::{Name, Quoted, shown_path, source, text};
@@ -44,10 +46,15 @@ pub enum Plan {
     },
     /// One row per distinct combination of `keys`, in order of first appearance. Without keys,
     /// exactly one row.
+    ///
+    /// With `totals`, these rows are followed by those that leave out the last key, then the
+    /// last two, and so on, and at the end by one for all rows of the input, unless it is empty.
+    /// The keys left out are null.
     Aggregate {
         input: Arc<Plan>,
         keys: Vec<(Arc<str>, Expr)>,
         aggs: Vec<(Arc<str>, AggCall)>,
+        totals: bool,
         schema: Arc<Schema>,
     },
     Join(Join),
@@ -242,8 +249,32 @@ pub struct Join {
     pub kind: JoinKind,
     /// Left and right key expressions, compared pairwise.
     pub on: Vec<(Expr, Expr)>,
+    /// If given, only the nearest of the right rows with equal keys is a partner.
+    pub asof: Option<AsOf>,
+    /// Where the program asks that each left row gives one row of the result, if it does.
+    pub once: Option<Origin>,
     pub columns: Vec<(Arc<str>, JoinColumn)>,
     pub schema: Arc<Schema>,
+}
+
+/// Which right row is the nearest: of those for which `left op right` holds, where `op` is one
+/// of `<`, `<=`, `>` and `>=`, the one whose value is the closest. Of several with that value
+/// it is the last for `>` and `>=`, and the first for `<` and `<=`, as they stand in the table.
+#[derive(Clone, Debug)]
+pub struct AsOf {
+    pub left: Expr,
+    pub op: BinaryOp,
+    pub right: Expr,
+}
+
+impl AsOf {
+    pub fn map(&self, f: &mut impl FnMut(&Expr) -> Expr) -> Self {
+        AsOf {
+            left: f(&self.left),
+            op: self.op,
+            right: f(&self.right),
+        }
+    }
 }
 
 impl Plan {
@@ -334,11 +365,14 @@ pub enum TableOp {
     /// The input is a `Group`, or a table to aggregate as a single group.
     Aggregate {
         aggs: Vec<(Arc<str>, AggCall)>,
+        totals: bool,
         schema: Arc<Schema>,
     },
     Join {
         kind: JoinKind,
         on: Vec<(Expr, Expr)>,
+        asof: Option<AsOf>,
+        once: Option<Origin>,
         columns: Vec<(Arc<str>, JoinColumn)>,
         schema: Arc<Schema>,
     },
@@ -548,7 +582,11 @@ impl TableOp {
                 input: input(),
                 keys: bind_named(keys),
             },
-            TableOp::Aggregate { aggs, schema } => {
+            TableOp::Aggregate {
+                aggs,
+                totals,
+                schema,
+            } => {
                 let aggs = aggs
                     .iter()
                     .map(|(name, call)| (name.clone(), call.bind(params, source)));
@@ -562,12 +600,15 @@ impl TableOp {
                     input,
                     keys,
                     aggs,
+                    totals: *totals,
                     schema: schema.clone(),
                 }
             }
             TableOp::Join {
                 kind,
                 on,
+                asof,
+                once,
                 columns,
                 schema,
             } => {
@@ -578,6 +619,8 @@ impl TableOp {
                     right,
                     kind: *kind,
                     on: on.iter().map(|(l, r)| (bind(l), bind(r))).collect(),
+                    asof: asof.as_ref().map(|asof| asof.map(&mut |expr| bind(expr))),
+                    once: once.map(|origin| origin.within(source)),
                     columns: columns.clone(),
                     schema: schema.clone(),
                 })
@@ -710,12 +753,14 @@ impl Plan {
                 f.write_str("Group: ")?;
                 write_list(f, keys, |f, (name, expr)| write_named(f, name, expr))
             }
-            Plan::Aggregate { keys, aggs, .. } => {
+            Plan::Aggregate {
+                keys, aggs, totals, ..
+            } => {
                 f.write_str("Aggregate: ")?;
                 if !keys.is_empty() {
                     f.write_str("by ")?;
                     write_list(f, keys, |f, (name, expr)| write_named(f, name, expr))?;
-                    f.write_str("; ")?;
+                    f.write_str(if *totals { " with totals; " } else { "; " })?;
                 }
                 write_list(f, aggs, |f, (name, call)| {
                     write!(f, "{} = {call}", Name(name))
@@ -725,7 +770,14 @@ impl Plan {
                 write!(f, "Join {}: ", join.kind.name())?;
                 write_list(f, &join.on, |f, (left, right)| {
                     write!(f, "{left} == {right}")
-                })
+                })?;
+                if let Some(AsOf { left, op, right }) = &join.asof {
+                    write!(f, ", nearest {left} {} {right}", op.symbol())?;
+                }
+                match join.once {
+                    Some(_) => f.write_str(" (one row each)"),
+                    None => Ok(()),
+                }
             }
             Plan::Window {
                 partition,

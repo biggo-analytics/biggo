@@ -1,0 +1,37 @@
+// Mistakes in what a program asks of a table, and in the tables that it makes up.
+type Sale = { id: int, region: string, qty: int?, price: float? }
+let sales = read_csv<Sale>("sales.csv")
+
+print(scalar(sales))
+print(scalar(sales, id))
+print(scalar(3))
+let total: string = scalar(sales |> agg(total = sum(qty)))
+sales |> derive(share = qty / scalar(qty))
+sales |> assert_unique(ide)
+sales |> assert_unique(qty > 1)
+sales |> assert_unique(column = id)
+assert_unique()
+sales |> assert_no_nulls("qty")
+assert_no_nulls(3)
+// Without `price`, only `qty` has a value everywhere.
+fn cost(qty: int, price: float) -> float { qty * price }
+sales |> assert_no_nulls(qty) |> derive(cost = cost(qty, price))
+
+date_range(@2026-01-01)
+date_range(@2026-01-01, "2026-02-01")
+date_range(@2026-01-01, @2026-02-01, "month")
+date_range(@2026-01-01, @2026-02-01, every = "fortnight")
+date_range(@2026-01-01, @2026-02-01, every = 2)
+date_range(@2026-01-01, @2026-02-01, step = "day")
+date_range(from = @2026-01-01, to = @2026-02-01)
+sales |> derive(day = date_range(@2026-01-01, @2026-02-01))
+
+sales |> complete()
+sales |> complete(region)
+sales |> complete(region, regin)
+sales |> complete(region, region)
+sales |> complete(regin = ["north"])
+sales |> complete(region = [1, 2])
+sales |> complete(region = sales)
+sales |> complete(region = "north")
+sales |> complete(region + "!", id)
