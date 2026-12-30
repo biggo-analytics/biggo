@@ -1,0 +1,17 @@
+error: a column must be aggregated, as in `sum(x)`, unless it is a group column
+ --> check/agg_names.bgo:3:54
+  |
+3 | print(t |> group(k) |> agg(name = count(), z = upper(name)))
+  |                                                      ^^^^
+
+error: a column must be aggregated, as in `sum(x)`, unless it is a group column
+ --> check/agg_names.bgo:4:35
+  |
+4 | print(t |> group(k) |> agg(name = name))
+  |                                   ^^^^
+
+error: a column must be aggregated, as in `sum(x)`, unless it is a group column
+ --> check/agg_names.bgo:5:38
+  |
+5 | print(t |> group(k) |> agg(z = upper(name) + k, n = count()))
+  |                                      ^^^^

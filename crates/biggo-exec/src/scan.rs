@@ -361,18 +361,75 @@ fn open(scan: &Scan) -> Result<File> {
     crate::open(&scan.path, &scan.display_path)
 }
 
-/// The end of the row that starts at `start`: the first line break outside quotes.
-pub(crate) fn row_end(data: &[u8], start: usize, mut quoted: bool) -> usize {
-    let mut pos = start;
-    while pos < data.len() {
-        match data[pos] {
-            b'"' => quoted = !quoted,
-            b'\n' if !quoted => return pos + 1,
-            _ => {}
+/// Where a reader of CSV text stands between two characters.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Place {
+    /// Outside quotes, where a line break ends the row.
+    Outside,
+    /// Inside a quoted field.
+    Inside,
+    /// After a quote inside a quoted field, which ends the field unless a quote follows.
+    AfterQuote,
+}
+
+impl Place {
+    /// The place after the quote at `at`. A quote opens a field only as its first
+    /// character: the one in `24" wide` is text, as it is to the reader of the fields.
+    fn after_quote(self, data: &[u8], at: usize, delimiter: u8) -> Place {
+        let first = || match at {
+            0 => true,
+            _ if data[at - 1] == delimiter || matches!(data[at - 1], b'\n' | b'\r') => true,
+            _ => data[..at] == *b"\xef\xbb\xbf",
+        };
+        match self {
+            Place::Inside => Place::AfterQuote,
+            Place::AfterQuote => Place::Inside,
+            Place::Outside if first() => Place::Inside,
+            Place::Outside => Place::Outside,
         }
-        pos += 1;
+    }
+
+    /// The place after a character that is no quote.
+    fn after_other(self) -> Place {
+        match self {
+            Place::Inside => Place::Inside,
+            _ => Place::Outside,
+        }
+    }
+}
+
+/// The end of the row that `start` is in: the first line break outside quotes, where
+/// `place` says how things stand at `start`.
+pub(crate) fn row_end(data: &[u8], start: usize, mut place: Place, delimiter: u8) -> usize {
+    for (pos, &byte) in data.iter().enumerate().skip(start) {
+        match byte {
+            b'"' => place = place.after_quote(data, pos, delimiter),
+            b'\n' if place != Place::Inside => return pos + 1,
+            _ => place = place.after_other(),
+        }
     }
     data.len()
+}
+
+/// The place at the end of `block` for each place there can be at its start, in the order of
+/// `Place`. Only the quotes in it matter, so the rest is passed over quickly.
+fn through(data: &[u8], block: Range<usize>, delimiter: u8) -> [Place; 3] {
+    let mut places = [Place::Outside, Place::Inside, Place::AfterQuote];
+    let mut next = block.start;
+    for at in memchr::memchr_iter(b'"', &data[block.clone()]) {
+        let at = block.start + at;
+        for place in &mut places {
+            if at != next {
+                *place = place.after_other();
+            }
+            *place = place.after_quote(data, at, delimiter);
+        }
+        next = at + 1;
+    }
+    if next != block.end {
+        places = places.map(Place::after_other);
+    }
+    places
 }
 
 /// The end of the line that starts at `start`, whatever is in it.
@@ -414,7 +471,9 @@ pub(crate) fn header_names(line: &[u8], delimiter: u8) -> Vec<String> {
                 chars.next();
                 name.push('"');
             }
-            '"' => quoted = !quoted,
+            '"' if quoted => quoted = false,
+            // As in a row, a quote opens a name only as its first character.
+            '"' if name.is_empty() => quoted = true,
             c if c == delimiter && !quoted => names.push(std::mem::take(&mut name)),
             _ => name.push(c),
         }
@@ -424,37 +483,32 @@ pub(crate) fn header_names(line: &[u8], delimiter: u8) -> Vec<String> {
 }
 
 /// Cuts `data[start..]` into ranges of whole rows of about `target` bytes each.
-fn split_rows(data: &[u8], start: usize, target: usize) -> Vec<Range<usize>> {
-    let body = &data[start..];
-    let cuts: Vec<usize> = (0..body.len().div_ceil(target))
-        .map(|i| i * target)
-        .collect();
-    // A line break inside a quoted field does not end a row. Whether a position is inside
-    // quotes depends on how many quotes come before it, which is counted on all cores.
-    let quotes: Vec<usize> = cuts
+fn split_rows(data: &[u8], start: usize, target: usize, delimiter: u8) -> Vec<Range<usize>> {
+    let cuts: Vec<usize> = (start..data.len()).step_by(target).collect();
+    // A line break inside a quoted field does not end a row. What a position is inside of
+    // depends on all the text before it, so each block is read, on all cores, for every
+    // place that it can start in, and the blocks are then put together in order.
+    let blocks: Vec<[Place; 3]> = cuts
         .par_iter()
-        .map(|&cut| {
-            let part = &body[cut..(cut + target).min(body.len())];
-            part.iter().filter(|&&byte| byte == b'"').count()
-        })
+        .map(|&cut| through(data, cut..(cut + target).min(data.len()), delimiter))
         .collect();
     let mut ranges = Vec::with_capacity(cuts.len());
-    let mut row_start = 0;
-    let mut quotes_before = 0;
+    let mut row_start = start;
+    let mut place = Place::Outside;
     for (index, &cut) in cuts.iter().enumerate().skip(1) {
-        quotes_before += quotes[index - 1];
+        place = blocks[index - 1][place as usize];
         if cut < row_start {
             continue;
         }
-        let end = row_end(body, cut, quotes_before % 2 == 1);
+        let end = row_end(data, cut, place, delimiter);
         // `row_end` started in the middle of a row, so it found where that row stops.
-        if end > row_start && end < body.len() {
-            ranges.push(start + row_start..start + end);
+        if end > row_start && end < data.len() {
+            ranges.push(row_start..end);
             row_start = end;
         }
     }
-    if row_start < body.len() {
-        ranges.push(start + row_start..data.len());
+    if row_start < data.len() {
+        ranges.push(row_start..data.len());
     }
     ranges
 }
@@ -651,7 +705,7 @@ fn csv_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
             scan.display_path, scan.read.skip
         )));
     }
-    let first_end = row_end(&data, start, false);
+    let first_end = row_end(&data, start, Place::Outside, delimiter);
     if std::str::from_utf8(&data[start..first_end]).is_err() {
         return Err(not_utf8(&scan.display_path));
     }
@@ -709,7 +763,7 @@ fn csv_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
     }
     let file_schema: SchemaRef = Arc::new(ArrowSchema::new(fields));
 
-    let ranges = split_rows(&data, body, PIECE_BYTES);
+    let ranges = split_rows(&data, body, PIECE_BYTES, delimiter);
     let names = Arc::new(names);
     let nulls = null_texts(&scan.read.nulls)?;
     // Where the texts that mean null are text all the same: the columns of strings that
@@ -726,11 +780,15 @@ fn csv_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
         let (nulls, kept) = (nulls.clone(), kept.clone());
         let header = scan.read.header;
         Box::new(move || {
+            // A field takes a byte at least, its separator, so a piece of a file with many
+            // columns holds few rows. The reader sets memory aside for all the rows and all
+            // the columns that it is told of.
+            let most_rows = BATCH_ROWS.min(range.len() / names.len().max(1) + 1);
             let reader = |nulls: Option<Regex>, projection: Vec<usize>| {
                 let builder = ReaderBuilder::new(file_schema.clone())
                     .with_header(false)
                     .with_delimiter(delimiter)
-                    .with_batch_size(BATCH_ROWS)
+                    .with_batch_size(most_rows)
                     .with_projection(projection);
                 let builder = match nulls {
                     Some(nulls) => builder.with_null_regex(nulls),
@@ -750,7 +808,7 @@ fn csv_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
                     let line_of = |row: usize| {
                         let (mut start, mut rows) = (range.start, 0);
                         while start < range.end {
-                            let end = row_end(&data, start, false);
+                            let end = row_end(&data, start, Place::Outside, delimiter);
                             let blank = data[start..end].iter().all(|byte| b"\r\n".contains(byte));
                             if !blank && rows == row {
                                 break;
@@ -1110,9 +1168,9 @@ mod tests {
     #[test]
     fn splits_at_row_boundaries_only() {
         let data = b"h1,h2\na,\"x\ny\"\nb,2\nc,\"say \"\"hi\"\"\n\"\nd,4\n";
-        let start = row_end(data, 0, false);
+        let start = row_end(data, 0, Place::Outside, b',');
         for target in 1..data.len() {
-            let ranges = split_rows(data, start, target);
+            let ranges = split_rows(data, start, target, b',');
             let rows: Vec<&[u8]> = ranges.iter().map(|range| &data[range.clone()]).collect();
             assert_eq!(rows.concat(), &data[start..], "target {target}");
             for row in rows {
@@ -1121,6 +1179,42 @@ mod tests {
                     quotes % 2 == 0 && row.ends_with(b"\n"),
                     "target {target}: {row:?}"
                 );
+            }
+        }
+    }
+
+    /// The rows of a CSV text as the library that decodes the fields finds them.
+    fn records(data: &[u8]) -> Vec<Vec<Vec<u8>>> {
+        let mut builder = csv::ReaderBuilder::new();
+        let reader = builder.has_headers(false).flexible(true).from_reader(data);
+        let records = reader.into_byte_records();
+        records
+            .map(|record| record.unwrap().iter().map(<[u8]>::to_vec).collect())
+            .collect()
+    }
+
+    #[test]
+    fn pieces_have_the_rows_of_the_whole() {
+        let parts = [
+            "a", "b", ",", ",", "\"", "\"", "\n", "\n", "\r\n", "\r", "\"\"",
+        ];
+        let mut seed = 1u64;
+        let mut below = |limit: usize| {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % limit
+        };
+        for _ in 0..1_000 {
+            let count = below(40) + 1;
+            let text: String = (0..count).map(|_| parts[below(parts.len())]).collect();
+            let data = text.as_bytes();
+            for target in [1, 2, 3, 5, 8, 13] {
+                let ranges = split_rows(data, 0, target, b',');
+                let pieces = ranges.iter().map(|range| &data[range.clone()]);
+                assert_eq!(pieces.clone().collect::<Vec<_>>().concat(), data);
+                let rows: Vec<_> = pieces.flat_map(records).collect();
+                assert_eq!(rows, records(data), "{text:?} cut at {target}");
             }
         }
     }

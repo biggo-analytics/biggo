@@ -11,13 +11,15 @@ use arrow::array::{
 use arrow::compute::cast;
 use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
 use arrow::row::{RowConverter, SortField};
-use biggo_plan::{AggCall, AggFn, ColType, DataType, Expr, ExprKind, Extra, Scalar, Schema};
+use biggo_plan::{
+    AggCall, AggFn, ColType, DataType, Expr, ExprKind, Extra, Scalar, Schema, scalar,
+};
 use hashbrown::{DefaultHashBuilder, HashSet, HashTable};
 use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch, decimals, scalar_at, scalars_to_array};
 use crate::expr::{canonical, eval_array};
-use crate::{BatchIter, Error, Result};
+use crate::{BatchIter, Error, Result, in_order};
 
 /// The distinct keys seen so far, each with a dense id in order of first appearance.
 #[derive(Default)]
@@ -77,6 +79,12 @@ pub enum Acc {
     Mean {
         sums: Vec<f64>,
         counts: Vec<u64>,
+    },
+    /// The mean of ints or decimals, whose sums are exact.
+    ExactMean {
+        sums: Vec<i128>,
+        counts: Vec<u64>,
+        decimal: bool,
     },
     /// Count, mean, and sum of squared distances from the mean, kept up to date per value.
     /// The standard deviation and the variance, of a sample or of a population, follow
@@ -196,6 +204,10 @@ fn overflow() -> Error {
     Error("integer overflow".into())
 }
 
+fn decimal_overflow() -> Error {
+    Error("decimal overflow".into())
+}
+
 /// Calls `f` with the group and value of every non-null element.
 fn each_valid<T: ArrowPrimitiveType>(
     values: &PrimitiveArray<T>,
@@ -245,6 +257,11 @@ impl Acc {
             (AggFn::Sum, _) => Acc::SumFloat {
                 sums: Vec::new(),
                 seen: Vec::new(),
+            },
+            (AggFn::Mean, Some(dtype @ (DataType::Int | DataType::Decimal))) => Acc::ExactMean {
+                sums: Vec::new(),
+                counts: Vec::new(),
+                decimal: dtype == DataType::Decimal,
             },
             (AggFn::Mean, _) => Acc::Mean {
                 sums: Vec::new(),
@@ -371,6 +388,10 @@ impl Acc {
             }
             Acc::Mean { sums, counts } => {
                 sums.resize(groups, 0.0);
+                counts.resize(groups, 0);
+            }
+            Acc::ExactMean { sums, counts, .. } => {
+                sums.resize(groups, 0);
                 counts.resize(groups, 0);
             }
             Acc::Stddev {
@@ -594,7 +615,30 @@ impl Acc {
                     },
                 );
                 if overflowed {
-                    return Err(Error("decimal overflow".into()));
+                    return Err(decimal_overflow());
+                }
+            }
+            Acc::ExactMean {
+                sums,
+                counts,
+                decimal,
+            } => {
+                let mut overflowed = false;
+                let mut add = |group: usize, value: i128| {
+                    let (sum, wrapped) = sums[group].overflowing_add(value);
+                    sums[group] = sum;
+                    counts[group] += 1;
+                    overflowed |= wrapped;
+                };
+                match decimal {
+                    true => each_valid(values.as_primitive::<Decimal128Type>(), groups, add),
+                    false => {
+                        let ints = values.as_primitive::<Int64Type>();
+                        each_valid(ints, groups, |group, value| add(group, value.into()));
+                    }
+                }
+                if overflowed {
+                    return Err(decimal_overflow());
                 }
             }
             Acc::ExtremeDecimal { best, seen, max } => {
@@ -808,6 +852,20 @@ impl Acc {
                 }
             }
             (
+                Acc::ExactMean { sums, counts, .. },
+                Acc::ExactMean {
+                    sums: other,
+                    counts: other_counts,
+                    ..
+                },
+            ) => {
+                for (from, to) in pairs() {
+                    let sum = sums[to].checked_add(other[from]);
+                    sums[to] = sum.ok_or_else(decimal_overflow)?;
+                    counts[to] += other_counts[from];
+                }
+            }
+            (
                 Acc::Stddev {
                     counts,
                     means,
@@ -992,7 +1050,7 @@ impl Acc {
             ) => {
                 for (from, to) in pairs() {
                     let sum = sums[to].checked_add(other[from]);
-                    sums[to] = sum.ok_or_else(|| Error("decimal overflow".into()))?;
+                    sums[to] = sum.ok_or_else(decimal_overflow)?;
                     seen[to] |= other_seen[from];
                 }
             }
@@ -1083,6 +1141,17 @@ impl Acc {
             Acc::Mean { sums, counts } => {
                 let means = sums.into_iter().zip(counts);
                 let means = means.map(|(sum, count)| (count > 0).then(|| sum / count as f64));
+                Arc::new(means.collect::<Float64Array>())
+            }
+            Acc::ExactMean {
+                sums,
+                counts,
+                decimal,
+            } => {
+                let means = sums.into_iter().zip(counts);
+                let means = means.map(|(sum, count)| {
+                    (count > 0).then(|| scalar::exact_mean(sum, count, decimal))
+                });
                 Arc::new(means.collect::<Float64Array>())
             }
             Acc::Stddev {
@@ -1389,7 +1458,7 @@ pub fn aggregate(
             }
             Ok(state)
         });
-        runs.extend(aggregated.collect::<Result<Vec<_>>>()?);
+        runs.extend(in_order(aggregated.collect())?);
     }
 
     let groups: usize = runs.iter().map(|run| run.groups.len()).sum();
@@ -1429,7 +1498,7 @@ fn merge_partitioned(
 
     // For each part: its rows, and for each row where its group first appears, as the number
     // of the run and the group's id in that run.
-    let merged: Vec<(RecordBatch, Vec<u64>)> = (0..partitions as u32)
+    let merged = (0..partitions as u32)
         .into_par_iter()
         .map(|part| -> Result<(RecordBatch, Vec<u64>)> {
             let mut total = new_state()?;
@@ -1440,7 +1509,8 @@ fn merge_partitioned(
             }
             Ok((total.finish(aggs, schema)?, first_seen))
         })
-        .collect::<Result<_>>()?;
+        .collect::<Vec<_>>();
+    let merged = in_order(merged)?;
 
     let batches: Vec<&RecordBatch> = merged.iter().map(|(batch, _)| batch).collect();
     let all = arrow::compute::concat_batches(&batches[0].schema(), batches)?;

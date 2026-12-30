@@ -721,6 +721,34 @@ impl<'a> Cx<'a> {
     }
 
     /// A variable of the function being checked that no name refers to.
+    /// For a value that is read more than once: an expression that reads it, and the variable
+    /// that it is computed into, once, which goes to `Expr::holding`. There is no variable
+    /// when reading the value again costs nothing, or when it reads a column, which a variable
+    /// cannot hold.
+    pub(crate) fn held(&mut self, value: Expr) -> (Option<(u32, Expr)>, Expr) {
+        let cheap = matches!(
+            value.kind,
+            ExprKind::Local(_)
+                | ExprKind::Capture(_)
+                | ExprKind::Global(..)
+                | ExprKind::Column(_)
+                | ExprKind::Bool(_)
+                | ExprKind::Int(_)
+                | ExprKind::Float(_)
+                | ExprKind::Str(_)
+                | ExprKind::Date(_)
+                | ExprKind::DateTime(_)
+                | ExprKind::Decimal(_)
+                | ExprKind::Null
+        );
+        if cheap || value.find_column_use().is_some() {
+            return (None, value);
+        }
+        let local = self.fresh_local();
+        let read = Expr::new(ExprKind::Local(local), value.ty.clone(), value.span);
+        (Some((local, value)), read)
+    }
+
     fn fresh_local(&mut self) -> u32 {
         let frame = self.frame();
         frame.locals += 1;
@@ -1658,28 +1686,9 @@ impl<'a> Cx<'a> {
             failed = true;
         }
         let nullable = subject.ty.split_null().1;
-        // The value is computed once and held in a variable, unless reading it again costs
-        // nothing. A column is read again too: a variable cannot hold one.
-        let cheap = matches!(
-            subject.kind,
-            ExprKind::Local(_)
-                | ExprKind::Capture(_)
-                | ExprKind::Global(..)
-                | ExprKind::Column(_)
-                | ExprKind::Bool(_)
-                | ExprKind::Int(_)
-                | ExprKind::Float(_)
-                | ExprKind::Str(_)
-                | ExprKind::Date(_)
-                | ExprKind::DateTime(_)
-                | ExprKind::Decimal(_)
-        );
-        let (binding, subject) = if failed || cheap || subject.find_column_use().is_some() {
-            (None, subject)
-        } else {
-            let local = self.fresh_local();
-            let read = Expr::new(ExprKind::Local(local), subject.ty.clone(), subject.span);
-            (Some((local, subject)), read)
+        let (held, subject) = match failed {
+            true => (None, subject),
+            false => self.held(subject),
         };
 
         // What the arms without `_` cover, to tell whether a bool is matched in full.
@@ -1787,13 +1796,7 @@ impl<'a> Cx<'a> {
             let kind = ExprKind::If(Box::new(cond), Box::new(body), Some(Box::new(value)));
             value = Expr::new(kind, ty.clone(), span);
         }
-        match binding {
-            Some((local, subject)) => {
-                let kind = ExprKind::Block(vec![Stmt::Let(local, subject)], Some(Box::new(value)));
-                Expr::new(kind, ty, span)
-            }
-            None => value,
-        }
+        value.holding(held)
     }
 
     fn name(&mut self, span: Span, name: Symbol) -> Expr {

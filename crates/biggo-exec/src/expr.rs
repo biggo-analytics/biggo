@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use arrow::array::{
     Array, ArrayRef, AsArray, BooleanArray, Datum, Decimal128Array, DurationMicrosecondArray,
-    Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array,
+    Float64Array, Int64Array, RecordBatch, StringArray, UInt32Array, new_empty_array,
 };
 use arrow::buffer::BooleanBuffer;
 use arrow::compute::kernels::concat_elements::concat_elements_utf8;
@@ -120,6 +120,11 @@ pub fn eval(expr: &Expr, batch: &RecordBatch) -> Result<Col> {
 
 /// Evaluates `expr` to one value per row.
 pub fn eval_array(expr: &Expr, batch: &RecordBatch) -> Result<ArrayRef> {
+    // A part that reads no column, such as `12 % 0`, can fail even where there is no row that
+    // needs its value.
+    if batch.num_rows() == 0 {
+        return Ok(new_empty_array(&arrow_type(expr.ty.dtype)));
+    }
     let array = eval(expr, batch)?.into_array(batch.num_rows())?;
     Ok(match settled(expr) {
         true => array,

@@ -1,0 +1,34 @@
+// Sums and means that are exact, or whose error comes only from the values in them.
+
+type Fee = { id: int, day: date, at: datetime, fee: decimal?, x: float, took: duration }
+let fees: table<Fee> = from_rows([
+  { id: 1, day: @2026-01-01, at: @2026-01-01T10:00, fee: 0.1d, x: 100000000000000000.0, took: seconds(90) },
+  { id: 2, day: @2026-01-03, at: @2026-01-01T10:05, fee: 0.2d, x: 1.0, took: seconds(30) },
+  { id: 3, day: @2026-01-04, at: @2026-01-02T10:05, fee: null, x: 1.0, took: seconds(60) },
+  { id: 4, day: @2026-01-10, at: @2026-01-02T11:05, fee: 0.4d, x: 2.0, took: seconds(5) },
+])
+
+// A very large value takes no part in the windows that it is not in.
+print(fees |> window(order = id, s = moving_sum(x, 2), m = moving_avg(x, 2)) |> select(id, x, s, m))
+
+// Decimals and lengths of time add up in windows too, and moments have a difference.
+print(fees
+  |> window(order = id, run = cumsum(fee), mean = cum_mean(fee), s = moving_sum(fee, 2),
+    m = moving_avg(fee, 3), hi = moving_max(fee, 2), change = diff(fee), time = cumsum(took))
+  |> drop(day, at, x, took))
+print(fees |> window(order = id, days = diff(day), wait = diff(at), since = moving_min(day, 2)) |> select(id, days, wait, since))
+print(fees |> agg(mean = mean(fee), ids = mean(id), all = sum(fee)))
+
+// A sum of nothing has the type of what would be added.
+let none: list<float> = []
+let nothing: list<decimal> = []
+print(sum(none), round(sum(none), 2), sum(nothing) + 1.5d, mean(none))
+print(sum([1.5, 2]), sum([null, 2d]), sum([seconds(90), seconds(30)]), mean([0.1d, 0.2d]), mean([1, 2]))
+
+// What a function reads twice is computed once.
+fn noisy(xs: list<int>) -> list<int> {
+  print("computed")
+  xs
+}
+print(sort_by(noisy([3, 1, 2]), fn(x) { 0 - x }), all(noisy([3, 1]), fn(x) { x > 0 }))
+print(between(len(noisy([3, 1])), 1, 3))

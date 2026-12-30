@@ -1,0 +1,34 @@
+// The steps of a pipeline mean what they mean one by one, however the optimizer moves them.
+// `collect` stands in the way of the optimizer, so with it a step is computed as written.
+
+type Row = { id: int, n: int, k: string, raw: string }
+let t: table<Row> = from_rows([
+  { id: 1, n: 0, k: "b", raw: "n/a" },
+  { id: 2, n: 3, k: "a", raw: "7" },
+  { id: 3, n: 9, k: "b", raw: "12" },
+  { id: 4, n: 0, k: "a", raw: "n/a" },
+])
+let names = from_rows([{ id: 2, w: "two" }, { id: 3, w: "three" }])
+
+// A condition keeps later ones from failing, also across a join, an aggregate or a window.
+print(t |> where(n != 0) |> where(10 % n == 1))
+print(t |> derive(ok = n != 0) |> where(ok and 10 % n == 1) |> select(id))
+print(t |> join(names, on = id) |> where(10 % n == 1) |> select(id, w))
+print(t |> join(names, on = id, how = "left") |> where(not is_null(w)) |> where(to_int(raw) > 7) |> select(id))
+print(t |> group(n) |> agg(rows = count()) |> where(rows == 1 and 10 % n == 1))
+print(t |> window(by = n, rows = count()) |> where(rows == 1) |> where(10 % n == 1) |> select(id))
+
+// The second of two sorts keeps the order that the first gave to rows with equal keys.
+print(to_rows(t |> sort(desc(n)) |> sort(k) |> select(k, n)))
+print(to_rows(t |> sort(desc(n)) |> where(id < 4) |> sort(k) |> take(2) |> select(k, n)))
+print(t |> sort(desc(n)) |> sort(k) |> group(k) |> agg(first = first(n), last = last(n)))
+write_csv(t |> sort(desc(id)) |> sort(k), "out/step_order.csv")
+print(read_csv<Row>("out/step_order.csv") |> select(k, id))
+
+// An aggregate of a whole table is one row, which a condition sees even if it names no column.
+let wanted = false
+print(t |> agg(rows = count()) |> where(wanted))
+print(count(t |> agg(rows = count()) |> where(rows > 9)))
+
+// A part that names no column fails only for a row that needs it.
+print(t |> where(id > 9) |> derive(zero = 0) |> where(1 % zero == 0) |> count())

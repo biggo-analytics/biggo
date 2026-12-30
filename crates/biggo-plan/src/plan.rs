@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::csv::{CsvOptions, ReadOptions};
 use crate::expr::{AggCall, Expr, SortKey, WindowCall};
-use crate::schema::{Field, Name, Scalar, Schema};
+use crate::schema::{ColType, Field, Name, Scalar, Schema};
 use crate::shown_path;
 
 /// A query: a tree of relational operators, each producing a table from its inputs. Plans are
@@ -204,7 +204,23 @@ impl Plan {
             | Plan::Window { schema, .. }
             | Plan::Unpivot { schema, .. } => schema.clone(),
             Plan::Join(join) => join.schema.clone(),
-            Plan::Union { inputs } => inputs[0].schema(),
+            // The names and types are the same in every input. A column can be null in the
+            // union if it can be in one of them.
+            Plan::Union { inputs } => {
+                let mut schema = inputs[0].schema();
+                for input in &inputs[1..] {
+                    let other = input.schema();
+                    let wider = schema.fields.iter().zip(&other.fields);
+                    if wider.clone().any(|(a, b)| b.ty.nullable && !a.ty.nullable) {
+                        let fields = wider.map(|(a, b)| {
+                            let nullable = a.ty.nullable || b.ty.nullable;
+                            Field::new(a.name.clone(), ColType::new(a.ty.dtype, nullable))
+                        });
+                        schema = Arc::new(Schema::new(fields.collect()));
+                    }
+                }
+                schema
+            }
         }
     }
 

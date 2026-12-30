@@ -237,6 +237,14 @@ pub fn decimal_to_float(value: i128) -> f64 {
     value as f64 / DECIMAL_ONE as f64
 }
 
+/// The mean of `count` ints with the sum `sum`, or of as many decimals when `decimal` is
+/// true. The sum is exact, so the mean does not depend on the order of the values, nor on
+/// how many of them are added up at a time.
+pub fn exact_mean(sum: i128, count: u64, decimal: bool) -> f64 {
+    let unit = if decimal { DECIMAL_ONE as f64 } else { 1.0 };
+    sum as f64 / (count as f64 * unit)
+}
+
 /// The decimal nearest to `value`; `None` if it is not finite or out of range.
 pub fn decimal_from_float(value: f64) -> Option<i128> {
     let scaled = (value * DECIMAL_ONE as f64).round();

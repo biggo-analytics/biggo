@@ -1598,21 +1598,27 @@ impl Cx<'_> {
             for (text, test) in &picks {
                 // The aggregate sees the value only in the rows the test picks; in the
                 // others it sees null, which every aggregate leaves out.
+                let picked = |value: Expr| {
+                    let (ty, span) = (value.ty.clone().or_null(), value.span);
+                    let nothing = Expr::new(ExprKind::Null, ty.clone(), span);
+                    let kind = ExprKind::If(
+                        Box::new(test.clone()),
+                        Box::new(coerce(value, &ty).unwrap_or_else(|value| value)),
+                        Some(Box::new(nothing)),
+                    );
+                    Expr::new(kind, ty, span)
+                };
                 let mut args = args.clone().into_iter();
                 let counted = Expr::new(ExprKind::Bool(true), Type::Bool, expr.span);
-                let value = args.next().unwrap_or(counted);
-                let picked_ty = value.ty.clone().or_null();
-                let nothing = Expr::new(ExprKind::Null, picked_ty.clone(), value.span);
-                let span = value.span;
-                let kind = ExprKind::If(
-                    Box::new(test.clone()),
-                    Box::new(coerce(value, &picked_ty).unwrap_or_else(|value| value)),
-                    Some(Box::new(nothing)),
-                );
-                let picked = Expr::new(kind, picked_ty.clone(), span);
-                let second = args.next();
+                let value = picked(args.next().unwrap_or(counted));
+                // The same goes for a second column. A second argument that is no column is
+                // a setting, such as the share of `quantile`.
+                let second = args.next().map(|second| match func.extra() {
+                    Extra::Column => picked(second),
+                    _ => second,
+                });
 
-                let Some(picked_col) = self.col_type(&picked_ty, span) else {
+                let Some(picked_col) = self.col_type(&value.ty, value.span) else {
                     return Expr::error(call.span);
                 };
                 let second_col = second.as_ref().and_then(|second| second.ty.to_col());
@@ -1620,7 +1626,7 @@ impl Cx<'_> {
                     Ok(ty) => ty,
                     Err(message) => return self.error(expr.span, message),
                 };
-                let Some(arg) = self.plan_expr(picked, &mut params) else {
+                let Some(arg) = self.plan_expr(value, &mut params) else {
                     return Expr::error(call.span);
                 };
                 let arg2 = match second {
@@ -2098,9 +2104,20 @@ impl Cx<'_> {
                 failed = true;
                 continue;
             };
+            // The names that the aggregates in an expression get are not those of columns, so
+            // a column is one that the program names, and has to be a group column.
+            let grouped = |column: &str| keys.iter().any(|key| &*key.name == column);
+            let direct = matches!(expr.kind, ExprKind::Agg(..));
+            if let Some(stray) = find_free_column(&expr, &|column| !grouped(column)) {
+                let message =
+                    "a column must be aggregated, as in `sum(x)`, unless it is a group column";
+                self.error(stray.span, message);
+                failed = true;
+                continue;
+            }
             let mut extract = Extract {
                 taken: &taken,
-                direct: matches!(expr.kind, ExprKind::Agg(..)).then(|| text.clone()),
+                direct: direct.then(|| text.clone()),
                 aggs: &mut aggs,
                 windows: &mut no_windows,
                 params: &mut params,
@@ -2146,11 +2163,6 @@ impl Cx<'_> {
         let mut columns: Vec<_> = keys.iter().map(pass_through).collect();
         let mut post_params = Vec::new();
         for (name, expr) in outputs {
-            if let Some(stray) = find_column(&expr, &|column| schema.field(column).is_none()) {
-                let message =
-                    "a column must be aggregated, as in `sum(x)`, unless it is a group column";
-                return self.error(stray.span, message);
-            }
             match self.plan_expr(expr, &mut post_params) {
                 Some(expr) => columns.push((name, expr)),
                 None => return Expr::error(call.span),
@@ -2459,7 +2471,7 @@ impl Cx<'_> {
             },
             None => None,
         };
-        let numeric = arg_ty.is_some_and(|ty| matches!(ty.dtype, DataType::Int | DataType::Float));
+        let numeric = arg_ty.is_some_and(is_number);
         let ty = match (func, arg_ty) {
             (RowNumber | Rank | DenseRank | Ntile | CumCount, _) => {
                 Ok(ColType::required(DataType::Int))
@@ -2467,21 +2479,32 @@ impl Cx<'_> {
             (PercentRank, _) => Ok(ColType::required(DataType::Float)),
             (Lag | Lead, Some(arg)) => Ok(ColType::nullable(arg.dtype)),
             (FillForward | FillBackward, Some(arg)) => Ok(arg),
-            (CumMin | CumMax, Some(arg)) if arg.dtype == DataType::Bool => {
+            (CumMin | CumMax | MovingMin | MovingMax, Some(arg)) if arg.dtype == DataType::Bool => {
                 Err(format!("`{name}` does not work on bool"))
             }
-            (CumMin | CumMax, Some(arg)) => Ok(arg),
-            (CumSum | MovingSum | MovingMin | MovingMax, Some(arg)) if numeric => Ok(arg),
+            (CumMin | CumMax | MovingMin | MovingMax, Some(arg)) => Ok(arg),
+            // Lengths of time add up too.
+            (CumSum | MovingSum, Some(arg)) if numeric || arg.dtype == DataType::Duration => {
+                Ok(arg)
+            }
             (MovingAvg | CumMean, Some(arg)) if numeric => {
                 Ok(ColType::new(DataType::Float, arg.nullable))
             }
             // The first rows of a partition have no earlier row to compare with.
             (Diff, Some(arg)) if numeric => Ok(ColType::nullable(arg.dtype)),
+            // The time from one moment to the next, as subtracting them gives.
+            (Diff, Some(ColType { dtype, .. }))
+                if matches!(
+                    dtype,
+                    DataType::Date | DataType::DateTime | DataType::Duration
+                ) =>
+            {
+                Ok(ColType::nullable(DataType::Duration))
+            }
             (PctChange, Some(_)) if numeric => Ok(ColType::nullable(DataType::Float)),
-            (
-                CumSum | MovingAvg | MovingSum | MovingMin | MovingMax | CumMean | Diff | PctChange,
-                Some(arg),
-            ) => Err(format!("`{name}` needs numbers, found {arg}")),
+            (CumSum | MovingAvg | MovingSum | CumMean | Diff | PctChange, Some(arg)) => {
+                Err(format!("`{name}` needs numbers, found {arg}"))
+            }
             // A partition always has at least one row.
             (Agg(agg), arg) => agg_type(agg, arg, None, true),
             _ => Err(format!("`{name}` needs a column")),
@@ -3492,15 +3515,18 @@ fn is_number(ty: ColType) -> bool {
     )
 }
 
-/// The first column read by `expr` whose name satisfies `wanted`.
-fn find_column<'e>(expr: &'e Expr, wanted: &dyn Fn(&str) -> bool) -> Option<&'e Expr> {
-    if matches!(&expr.kind, ExprKind::Column(name) if wanted(name)) {
-        return Some(expr);
+/// The first column in `expr` that `wanted` selects, not looking into the arguments of
+/// aggregates, which may read any column.
+fn find_free_column<'e>(expr: &'e Expr, wanted: &dyn Fn(&str) -> bool) -> Option<&'e Expr> {
+    match &expr.kind {
+        ExprKind::Column(name) if wanted(name) => return Some(expr),
+        ExprKind::Agg(..) => return None,
+        _ => {}
     }
     let mut found = None;
     expr.for_each_child(&mut |child| {
         if found.is_none() {
-            found = find_column(child, wanted);
+            found = find_free_column(child, wanted);
         }
     });
     found

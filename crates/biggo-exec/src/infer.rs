@@ -11,7 +11,7 @@ use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
 use memmap2::Mmap;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 
-use crate::scan::{array_items, header_names, line_end, outer_commas, row_end};
+use crate::scan::{Place, array_items, header_names, line_end, outer_commas, row_end};
 use crate::{Error, Result, excel};
 
 /// The rows that the types of a text file are worked out from.
@@ -319,12 +319,29 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         start = line_end(data, start);
     }
     let limit = SAMPLE_ROWS + usize::from(!known.no_header);
-    let mut rows: Vec<Range<usize>> = Vec::new();
-    while start < data.len() && rows.len() < limit {
-        let end = row_end(data, start, false);
-        rows.push(start..end);
-        start = end;
+    let table = start;
+    let rows_with = |delimiter: u8| {
+        let (mut start, mut rows): (usize, Vec<Range<usize>>) = (table, Vec::new());
+        while start < data.len() && rows.len() < limit {
+            let end = row_end(data, start, Place::Outside, delimiter);
+            rows.push(start..end);
+            start = end;
+        }
+        rows
+    };
+    let mut rows = rows_with(known.delimiter.unwrap_or(b','));
+    let delimiter = match known.delimiter {
+        Some(delimiter) => delimiter,
+        None => {
+            let first: Vec<&[u8]> = rows.iter().take(20).map(|row| &data[row.clone()]).collect();
+            find_delimiter(&first)
+        }
+    };
+    // Which quotes open a field, and so where rows end, depends on the delimiter.
+    if known.delimiter.is_none() && delimiter != b',' {
+        rows = rows_with(delimiter);
     }
+    start = rows.last().map_or(table, |row| row.end);
     let whole = start == data.len();
     if std::str::from_utf8(&data[..start]).is_err() {
         return Err(Error(format!(
@@ -337,13 +354,6 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
             "{shown} has nothing after the {} lines that `--skip` passes over",
             known.skip
         )));
-    };
-    let delimiter = match known.delimiter {
-        Some(delimiter) => delimiter,
-        None => {
-            let first: Vec<&[u8]> = rows.iter().take(20).map(|row| &data[row.clone()]).collect();
-            find_delimiter(&first)
-        }
     };
     let first = header_names(&data[first.clone()], delimiter);
     let (names, body) = match known.no_header {

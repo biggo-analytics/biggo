@@ -9,12 +9,12 @@ use arrow::compute::{
     take_record_batch,
 };
 use arrow::row::{RowConverter, SortField};
-use biggo_plan::{Expr, Schema, SortKey};
+use biggo_plan::{BinaryOp, Expr, ExprKind, Schema, SortKey};
 use rayon::prelude::*;
 
 use crate::convert::{arrow_schema, batch as make_batch};
 use crate::expr::eval_array;
-use crate::{BatchIter, Error, Result};
+use crate::{BatchIter, Error, Result, in_order};
 
 /// Applies `f` to every batch of `input`, several batches at a time on different cores, and
 /// yields the results in input order.
@@ -90,11 +90,29 @@ where
 }
 
 pub fn filter(input: BatchIter, predicate: Expr) -> BatchIter {
-    par_map(input, move |batch| {
-        let keep = eval_array(&predicate, &batch)?;
-        // Rows for which the predicate is null are dropped, like those where it is false.
-        Ok(filter_record_batch(&batch, keep.as_boolean())?)
+    let steps = steps(predicate);
+    par_map(input, move |mut batch| {
+        for step in &steps {
+            let keep = eval_array(step, &batch)?;
+            // Rows for which a condition is null are dropped, like those where it is false.
+            batch = filter_record_batch(&batch, keep.as_boolean())?;
+        }
+        Ok(batch)
     })
+}
+
+/// Cuts `a and b` in two where `b` can stop the program. A row that `a` drops, also because it
+/// is null there, must not reach `b`: the two may have been a `where` each. A scan applies its
+/// conditions in the same way.
+fn steps(predicate: Expr) -> Vec<Expr> {
+    match predicate.kind {
+        ExprKind::Binary(BinaryOp::And, left, right) if right.can_fail() => {
+            let mut all = steps(*left);
+            all.extend(steps(*right));
+            all
+        }
+        _ => vec![predicate],
+    }
 }
 
 pub fn project(input: BatchIter, columns: Vec<(Arc<str>, Expr)>, schema: Arc<Schema>) -> BatchIter {
@@ -182,7 +200,7 @@ fn sort_indices_from(
         let rows = batch.num_rows();
         let lot = 1usize << ENCODE_SHIFT;
         let lots: Vec<usize> = (0..rows.div_ceil(lot)).collect();
-        let encoded: Vec<arrow::row::Rows> = lots
+        let encoded = lots
             .into_par_iter()
             .map(|index| {
                 let (start, length) = (index * lot, lot.min(rows - index * lot));
@@ -192,7 +210,8 @@ fn sort_indices_from(
                     .collect();
                 Ok(converter.convert_columns(&columns)?)
             })
-            .collect::<Result<_>>()?;
+            .collect::<Vec<Result<arrow::row::Rows>>>();
+        let encoded = in_order(encoded)?;
         let key = |row: u32| {
             let row = row as usize;
             encoded[row >> ENCODE_SHIFT].row(row & (lot - 1))

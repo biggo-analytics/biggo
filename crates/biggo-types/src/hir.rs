@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use biggo_plan::{AggFn, ScalarFn, TableOp, WindowFn};
+use biggo_plan::{AggFn, DataType, ScalarFn, TableOp, WindowFn};
 use biggo_syntax::Span;
 use biggo_syntax::ast::BinaryOp;
 
@@ -217,7 +217,9 @@ pub enum ListOp {
     Sort,
     /// The list sorted by a list of keys, one for each item.
     SortBy,
-    Sum,
+    /// The sum of numbers, or of lengths of time. The type is that of the sum, which an
+    /// empty list does not show.
+    Sum(DataType),
     Min,
     Max,
     Mean,
@@ -251,6 +253,18 @@ impl Expr {
 
     pub fn error(span: Span) -> Self {
         Self::new(ExprKind::Error, Type::Error, span)
+    }
+
+    /// The expression, computed after `held` is put in its variable: see `Cx::held`.
+    pub(crate) fn holding(self, held: Option<(u32, Expr)>) -> Expr {
+        match held {
+            Some((local, value)) => {
+                let (ty, span) = (self.ty.clone(), self.span);
+                let kind = ExprKind::Block(vec![Stmt::Let(local, value)], Some(Box::new(self)));
+                Expr::new(kind, ty, span)
+            }
+            None => self,
+        }
     }
 
     /// Calls `f` with each direct subexpression.

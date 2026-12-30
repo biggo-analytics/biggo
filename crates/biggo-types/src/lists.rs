@@ -237,17 +237,20 @@ impl Cx<'_> {
                     self.error(function.span, message);
                     return None;
                 }
+                let (held, subject) = self.held(subject);
                 let keys = ExprKind::Builtin(Builtin::MapList, vec![subject.clone(), function]);
                 let keys = Expr::new(keys, Type::List(Box::new(key)), call.span);
-                self.list_op(call, ListOp::SortBy, vec![subject, keys], list_ty)
+                let sorted = self.list_op(call, ListOp::SortBy, vec![subject, keys], list_ty)?;
+                Some(sorted.holding(held))
             }
             "sum" | "min" | "max" | "mean" => {
                 let item = self.items(call, &subject)?;
                 let [] = self.rest(call, rest)?;
                 let inner = item.split_null().0.clone();
                 let number = matches!(inner, Type::Int | Type::Float | Type::Decimal);
+                let added = inner.to_col().filter(|_| number || inner == Type::Duration);
                 let (op, ty) = match call.name {
-                    "sum" if number || inner == Type::Duration => (ListOp::Sum, inner),
+                    "sum" if let Some(added) = added => (ListOp::Sum(added.dtype), inner),
                     "mean" if number => (ListOp::Mean, Type::Float.or_null()),
                     "min" if ordered(&item) => (ListOp::Min, inner.or_null()),
                     "max" if ordered(&item) => (ListOp::Max, inner.or_null()),
@@ -340,6 +343,10 @@ impl Cx<'_> {
                 let item = self.items(call, &subject)?;
                 let [test] = self.rest(call, rest)?;
                 let (test, _) = self.item_function(call, test, &item, Some(&Type::Bool))?;
+                let (held, subject) = match call.name {
+                    "all" => self.held(subject),
+                    _ => (None, subject),
+                };
                 let kept = ExprKind::Builtin(Builtin::Filter, vec![subject.clone(), test]);
                 let kept = Expr::new(kept, list_ty, call.span);
                 match call.name {
@@ -349,7 +356,9 @@ impl Cx<'_> {
                         Some(Expr::new(kind, whole, call.span))
                     }
                     "all" => {
-                        self.list_op(call, ListOp::SameLength, vec![kept, subject], Type::Bool)
+                        let args = vec![kept, subject];
+                        let all = self.list_op(call, ListOp::SameLength, args, Type::Bool)?;
+                        Some(all.holding(held))
                     }
                     _ => self.list_op(call, ListOp::First, vec![kept], item.or_null()),
                 }

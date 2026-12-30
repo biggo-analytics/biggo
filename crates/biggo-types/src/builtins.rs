@@ -189,12 +189,14 @@ impl Cx<'_> {
         if value.ty.is_error() || low.ty.is_error() || high.ty.is_error() {
             return None;
         }
+        let (held, value) = self.held(value);
         let from = self.binary(call.span, BinaryOp::Ge, value.clone(), low);
         if from.ty.is_error() {
             return None;
         }
         let to = self.binary(call.span, BinaryOp::Le, value, high);
-        Some(self.binary(call.span, BinaryOp::And, from, to))
+        let both = self.binary(call.span, BinaryOp::And, from, to);
+        Some(both.holding(held))
     }
 
     /// `clamp(x, low, high)` is `least(greatest(x, low), high)`.

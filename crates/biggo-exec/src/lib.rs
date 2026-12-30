@@ -87,6 +87,13 @@ impl From<ParquetError> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// The values of work that was done on several cores at once, or the error of the first part
+/// that failed. A parallel `collect` into a `Result` would give whichever error came first in
+/// time, so that a program could stop with another message on every run.
+fn in_order<T>(parts: Vec<Result<T>>) -> Result<Vec<T>> {
+    parts.into_iter().collect()
+}
+
 /// The output of an operator, a batch at a time.
 pub type BatchIter = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
 
@@ -134,12 +141,13 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
             let rows = execute(input)?;
             window::window(rows, partition, order, funcs, &input.schema(), schema)?
         }
+        // Each input is run when the rows of those before it are used up, so that only one
+        // of them is in memory at a time.
         Plan::Union { inputs } => {
-            let mut parts = Vec::with_capacity(inputs.len());
-            for input in inputs {
-                parts.push(execute(input)?);
-            }
-            Box::new(parts.into_iter().flatten())
+            let inputs = inputs.clone().into_iter();
+            Box::new(inputs.flat_map(|input| {
+                execute(&input).unwrap_or_else(|err| Box::new(std::iter::once(Err(err))))
+            }))
         }
         Plan::Unpivot {
             input,
