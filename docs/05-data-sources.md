@@ -250,8 +250,9 @@ Requirements for a CSV file that can be read:
 - The first line is the column names (the header), unless you say otherwise with `header` or
   `skip` (see [below](#titles-no-header-and-other-words-for-null)).
 - The separator is `,`, unless you name another with `delimiter` (see below).
-- A value that contains `,`, a line break, or `"` must be inside `"..."`, and a `"` inside it is
-  doubled as `""`.
+- A value that contains `,` or a line break, or that begins with `"`, must be inside `"..."`, and a
+  `"` inside it is doubled as `""`. In a value with no quotes around it, as in `2" pipe`, a `"` is a
+  character like any other.
 - The encoding is UTF-8, unless you name another with `encoding` (see below). A BOM at the start
   of the file is skipped.
 - An empty field is null, with quotes around it or without, in a column of any type. So a column of
@@ -259,10 +260,10 @@ Requirements for a CSV file that can be read:
   In columns of other types a field of spaces is null too. `nulls` names other texts that mean null.
 - Every line must have the same number of fields as the header.
 
-**Speed:** the file is mapped into memory and cut into 2 MiB chunks at line boundaries (counting `"`
-characters so that a value containing a line break is not cut in the middle). Each chunk is parsed
-on its own core. Columns the query does not use are not converted to values, and the `where` filter
-is applied already inside each chunk.
+**Speed:** the file is mapped into memory and cut into chunks of about 2 MiB at the ends of rows (a
+line break inside `"..."` does not end one). Each chunk is parsed on its own core. Columns the query
+does not use are not converted to values, and the `where` filter is applied already inside each
+chunk.
 
 ### Other delimiters and encodings
 
@@ -440,8 +441,8 @@ print(logs |> group(source) |> agg(hits = sum(hits)) |> sort(source))
 ## Parquet
 
 Parquet is a columnar format that is compressed and carries its own types. It is much faster than
-CSV (in the [benchmark](09-performance.md), reading is about 3–4 times faster), because there is no
-text to convert into values, and unused columns are skipped without being read from disk.
+CSV (in the [benchmark](09-performance.md), the same query takes less than half the time), because
+there is no text to convert into values, and unused columns are skipped without being read from disk.
 
 ```biggo
 type Sale = { date: date, region: string, product: string, qty: int, price: float? }
@@ -467,8 +468,11 @@ read_parquet<{ region: string, qty: int }>("out/sales.parquet")
   as every number in the column is whole.
 - A `TIMESTAMP` that is marked as UTC (`isAdjustedToUTC`), which pandas, Polars and Spark write for
   times with a time zone, needs [`zone`](#times-with-an-offset-from-utc).
-- Files are written with Snappy compression and split into row groups of 131,072 rows each, which
-  are the units that can be read in parallel.
+- Files are written with Snappy compression, in row groups of 131,072 rows. Row groups are read in
+  parallel, and so are the parts of a large one, as other programs write them.
+- Where the least and the greatest values that a file gives for a row group show that no row can pass
+  the `where`, the row group is not read. So a file that is sorted by the column you filter by, such as
+  a date, is read fastest.
 - Files written by other tools (pandas, Polars, DuckDB, Spark) can be read, and vice versa.
 
 A job that reads the same CSV file many times should convert it to Parquet once and then read from
@@ -549,9 +553,9 @@ print(read_json<Person>("data/people.json") |> where(score > 5.0))
 +----+------+-------+------------+
 ```
 
-An array is cut into pieces between its objects and read on every core, like a file of lines. To
-find the places to cut, the file is first passed over once on one core, which a file of lines
-does not need.
+An array is cut into pieces between its objects and read on every core, like a file of lines. The
+places to cut are found by going through the text on one core, which a file of lines does not need,
+so a large array takes longer to read than the same objects with one on each line.
 
 ## Excel
 
@@ -708,7 +712,7 @@ read_sql<{ product: string, units: int }>("out/shop.db", "select * from product_
   touched). The write happens in a single transaction: if it fails partway, the old table is still
   there.
 - A `where` that follows `read_sql` runs in biggo and is not pushed into the SQL: if the table is
-  large, filter in the query.
+  large, filter in the query. `take(n)` right after `read_sql` stops the reading after `n` rows.
 - Reading from SQLite runs on a single thread.
 
 ## PostgreSQL

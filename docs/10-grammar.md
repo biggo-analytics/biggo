@@ -147,6 +147,8 @@ expected. The body of an `if` and of a function is always a block.
 ## Parser limitations
 
 - Nesting (parentheses, blocks, types) can be up to 256 levels deep
+- A chain can have up to 10,000 links: the operators and steps of one expression, the arms of a `match`,
+  or the conditions of an `if` with `else if`
 - When the parser finds a syntax error, it skips ahead and restarts at the next statement, so it can
   report several errors in one pass
 

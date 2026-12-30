@@ -5,7 +5,7 @@ the other pages. This page is for quick lookup.
 
 Notation in the tables: *number* means `int`, `float` or `decimal`; *moment* means `date` or
 `datetime`; *any* means any type that can be a column. Every scalar function propagates null: if an
-argument is null, the result is null (except `is_null`).
+argument is null, the result is null (except for `is_null`, and for `concat`, which leaves nulls out).
 
 A built-in function can only be called. It cannot be used as a value (`map(xs, upper)` does not
 work; write `map(xs, fn(s) { upper(s) })` instead), and you cannot give your own function the same
@@ -967,6 +967,7 @@ that `biggo help match` and `biggo help '??'` find them.
 | `fn name(x: int) -> int { ... }` | Declares a [function](02-language.md#functions) |
 | `fn(x) { ... }` | A function without a name, to pass to [another one](02-language.md#lambda-and-functions-as-values) |
 | `type Name = { column: type, ... }` | Names a [record type](03-types.md), such as that of the rows of a file |
+| `{ ...record, field: value }` | A [record](02-language.md#record) made from another one, with the fields that are written out new or replaced |
 | `import "file.bgo"` | Brings in the functions, variables and types of [another file](02-language.md#import) |
 | `if condition { a } else { b }` | `a` or `b`, by a [condition](02-language.md#if). It works on columns too |
 | `match value { 1 => a, 2 \| 3 => b, _ => c }` | The arm of the first [pattern](02-language.md#match) that the value fits. It works on columns too |

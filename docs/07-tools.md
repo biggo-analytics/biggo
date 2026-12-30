@@ -32,6 +32,7 @@ output.
 | 0 | success |
 | 1 | the program has an error (syntax, type, or at run time), a test fails, or `fmt --check` finds a file that is not formatted yet |
 | 2 | the command is used incorrectly |
+| 130 | the program was stopped with Ctrl-C. One that another signal ends has the code that the shell gives for it, such as 143 for `SIGTERM` |
 
 Program output goes to standard output. Errors go to standard error.
 
@@ -394,7 +395,7 @@ Builds an executable that runs the program on its own, with no need for `biggo` 
 on the target machine.
 
 - The executable is a copy of `biggo` with the source of the program **and of every file it
-  `import`s** embedded inside. So its size is the same as `biggo` itself (about 27 MB), no matter
+  `import`s** embedded inside. So its size is the same as `biggo` itself (about 28 MB), no matter
   how small the program is.
 - Without `-o`, a file that has the name of the program is replaced only if `biggo build` made it.
 - The program is type-checked first. If it has errors, nothing is built.
@@ -569,7 +570,7 @@ input/output. Any editor that supports LSP can use it. Features:
 | Feature | Details |
 | --- | --- |
 | diagnostics | syntax and type errors as you type, from the same checker as `biggo check` |
-| hover | the type of the expression under the cursor (for a table, the list of columns at that point in the pipeline) |
+| hover | the type of the expression under the cursor (for a table, the list of columns at that point in the pipeline), in a file with errors too |
 | completion | the names that can be written at the cursor: the columns of the table at that point in the pipeline, the fields of a record, the variables, functions and types in scope, the built-in functions, and the keywords |
 | formatting | formats the whole file with the same formatter as `biggo fmt` |
 

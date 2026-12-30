@@ -290,6 +290,8 @@ What changed:
   faster.
 - **Keep the work in tables.** Do not call `to_rows` and then loop with `map` over large data:
   `derive` + `agg` do the same work hundreds of times faster.
+- **Make a list with `map` and `filter`**, not with a `fold` that adds one element after another:
+  `xs + [x]` copies the list each time. A map can grow by `put` in a `fold`, which does not copy it.
 - **`collect` a table that you reuse.** A table is a plan: use it twice and the file is read twice.
   `collect` keeps every column, so `select` the ones that you need first.
 - **A small table can stand on either side of a `join`**, if it has at most 131,072 rows. Of two

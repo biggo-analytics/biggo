@@ -17,7 +17,13 @@ biggo version
 ```
 
 This puts the latest release in `~/.local/bin`, after checking it against the checksums of the release.
-If your shell then does not find `biggo`, add that folder to your `PATH`.
+If your shell then does not find `biggo`, add that folder to your `PATH`. `BIGGO_INSTALL` names another
+folder, and `BIGGO_VERSION` a certain release:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh \
+  | BIGGO_INSTALL="$HOME/bin" BIGGO_VERSION=v0.2.0 sh
+```
 
 For Windows, download `biggo-x86_64-pc-windows-msvc.zip` from the
 [releases](https://github.com/biggo-analytics/biggo/releases), and put the `biggo.exe` in it into a folder
@@ -25,12 +31,17 @@ of your `PATH`.
 
 biggo is a single executable. You do not need to install a database or any other library.
 
+These pages describe the code in the repository, which is ahead of the latest release, 0.2.0. To have all
+that is described here, [build it yourself](#build-it-yourself). [Changes](../CHANGELOG.md) lists what is
+different, and the pages of 0.2.0 are
+[at its tag](https://github.com/biggo-analytics/biggo/tree/v0.2.0/docs).
+
 ### Build it yourself
 
 You need:
 
-- A current version of Rust, which you can install from <https://rustup.rs> (the project uses edition 2024
-  and is developed and tested with Rust 1.99)
+- A current version of Rust, which you can install from <https://rustup.rs> (the project uses edition 2024,
+  and is tested with Rust 1.99 and with the newest stable version)
 - The system C compiler (used to build the SQLite that is bundled with biggo). On macOS, this is the
   Xcode Command Line Tools
 
@@ -202,9 +213,13 @@ step itself.
 | Syntax, variables, functions, `if`, `match`, lambdas | [The language](02-language.md) |
 | All data types and the type conversion rules | [The type system](03-types.md) |
 | `where`, `group`, `join`, `window`, `pivot`, and so on | [Working with tables](04-tables.md) |
-| CSV, Parquet, JSON, SQLite | [Data sources](05-data-sources.md) |
+| CSV, Excel, Parquet, JSON, SQLite, PostgreSQL, MySQL | [Data sources](05-data-sources.md) |
 | Every built-in function | [Built-in reference](06-builtins.md) |
-| `run`, `check`, `fmt`, `test`, `build`, `lsp`, and editors | [Tools](07-tools.md) |
+| `run`, `check`, `explain`, `test`, `fmt`, `infer`, `help`, `build`, and editors | [Tools](07-tools.md) |
 | How the compiler works | [Architecture](08-architecture.md) |
 | Benchmark results and how they are measured | [Performance](09-performance.md) |
 | The formal grammar | [Grammar](10-grammar.md) |
+| What is new, and what older programs may need | [Changes](../CHANGELOG.md) |
+
+`biggo help round` describes a built-in function without leaving the terminal, and `biggo help --list`
+names them all.

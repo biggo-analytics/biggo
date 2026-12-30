@@ -41,12 +41,12 @@ bytecode ── VM ──► values (int, string, list, record, closure, ...)
 | --- | --- | --- |
 | `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 4,200 lines |
 | `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 9,500 |
-| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 5,700 |
-| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 14,800 |
+| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 5,800 |
+| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 16,600 |
 | `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 4,600 |
 | `biggo-fmt` | formatter | 850 |
 | `biggo-lsp` | language server | 700 |
-| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,400 |
+| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,800 |
 
 Dependencies go one way: `syntax` ← `plan` ← `types` ← `eval` → `exec`.
 `biggo-types` knows nothing about the engine (only the shape of a plan), and `biggo-exec` knows
@@ -160,9 +160,9 @@ at fixed positions counted from the base of the frame.
   emits instructions such as `AddInt`, `LtInt` that need no type check at run time.
 - A **closure** is a function id plus the captured values (`captures`), which are copied when the
   closure is created.
-- **The last use of a variable** moves its value out instead of copying it (`last_use.rs`). A map or a
-  list that nobody else holds is then changed in place, so that a `fold` which puts one entry after
-  another into a map does not copy the map each time.
+- **The last use of a variable** moves its value out instead of copying it (`last_use.rs`). `put` and
+  `merge` then change a map that nobody else holds in place, so that a `fold` which puts one entry after
+  another into a map does not copy the map each time. A list is always copied.
 - **Loops** (`map` `filter` `fold` `each`) are compiled to `LoopStart` / `LoopNext` /
   `LoopStep` / `LoopEnd` instructions in the function that calls them, not to a nested call inside
   the VM. A function called by a loop is therefore an ordinary call in the same dispatch loop:
@@ -228,14 +228,15 @@ it pulls as many batches as there are cores, processes them at the same time, an
 (`stop.rs`).
 
 **Scan** (`scan.rs`): a file is split into "pieces" that can be decoded independently. CSV (`csv.rs`)
-and JSON (`json.rs`) are cut every 2 MiB at the end of a row: whether a line break is inside a quoted
-value depends on all the text before it, so the text is looked at in blocks, several at once, for
-each state that a block can start in. Pieces are decoded as many at a time as there are cores, and the
-scan's filter runs inside the piece. The size of a piece is fixed and does not depend on the number of
-cores, so that the batches that flow out are the same on every machine. In a piece the fields are
-found first, and then each wanted column is read from top to bottom. Every source reads a text as
-`biggo_plan::read` says, so that a value which is written the same is read the same from a CSV file, a
-workbook or a database.
+and JSON (`json.rs`) are cut every 2 MiB at the end of a row. In CSV, whether a line break is inside a
+quoted value depends on all the text before it, so the text is looked at in blocks, several at once,
+for each state that a block can start in. A row of JSON ends before a line that begins with a brace, and
+in one array of objects the commas between them are found by going through the text on one core. Pieces
+are decoded as many at a time as there are cores, and the scan's filter runs inside the piece. The size
+of a piece is fixed and does not depend on the number of cores, so that the batches that flow out are the
+same on every machine. In a piece the fields are found first, and then each wanted column is read from
+top to bottom. Every source reads a text as `biggo_plan::read` says, so that a value which is written the
+same is read the same from a CSV file, a workbook or a database.
 
 Of a Parquet file (`parts.rs`), the row groups are left out whose least and greatest values show that
 no row can pass the filter (`row_groups.rs`). A piece is a part of a row group that takes about 32 MiB
@@ -365,6 +366,15 @@ cargo fmt                       # format the Rust code
 After `BIGGO_BLESS=1`, always read the diff of the files that changed: blessing is a statement that
 the new behavior is correct.
 
+**CI** (`.github/workflows/ci.yml`) runs all tests for every pull request and every change of `main`, on
+Linux, macOS and Windows, with the newest stable Rust, whose lints may be newer than yours. It also
+
+- reads and writes a real PostgreSQL and a real MySQL server. The tests for that do nothing unless
+  `BIGGO_TEST_POSTGRES` and `BIGGO_TEST_MYSQL` hold the address of one;
+- looks for known holes in the libraries that `Cargo.lock` names (`cargo deny check advisories`), once a
+  week too. `deny.toml` holds the notices that are let through, and why;
+- checks the formatting, runs clippy, and sees that the editor grammar has every built-in function.
+
 ## Where the engine is going
 
 [design/engine.md](design/engine.md) is the design for the next engine: how it will run pipelines
@@ -372,6 +382,9 @@ in parallel, handle data larger than memory, account for memory, and connect to 
 also lists the faults that reading the present engine for that design turned up.
 
 ## Adding a feature
+
+The compiler leads you to most of the places that a new feature needs. Those that it says nothing about
+are listed in [CLAUDE.md](../CLAUDE.md), under "What fails silently".
 
 **A scalar function** (such as `reverse(s)`):
 

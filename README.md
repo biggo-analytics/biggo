@@ -5,9 +5,13 @@ A program reads data in as tables, transforms them with pipelines, and prints or
 Everything is type-checked before the program runs, including the name and type of every column,
 and queries run on a columnar engine that uses every core of the machine.
 
-**Status:** version 0.2.0. It works as documented, but the language can still change. Its tests
-run on macOS, Linux and Windows; it has been used by hand on macOS (Apple Silicon) only. See the
-[known limitations](#known-limitations) and the [roadmap](ROADMAP.md).
+**Status:** the released version is 0.2.0. It works as documented, but the language can still change.
+Its tests run on macOS, Linux and Windows; it has been used by hand on macOS (Apple Silicon) only. See
+the [known limitations](#known-limitations) and the [roadmap](ROADMAP.md).
+
+This page and the [documentation](docs) describe the code in this repository, which is ahead of the
+release. [CHANGELOG.md](CHANGELOG.md) lists what is different, under "Not released yet", and the pages
+of 0.2.0 are [at its tag](https://github.com/biggo-analytics/biggo/tree/v0.2.0).
 
 ```biggo
 type Sale = { date: date, region: string, product: string, qty: int, price: float? }
@@ -37,6 +41,9 @@ read_csv<Sale>("docs/data/sales.csv")
 - **Errors are caught before the program runs.** The whole language is statically typed: a
   misspelled column name, a mismatched type, or a null you forgot to handle is a compile error
   with a location and a hint, before a single row of data is read.
+- **No guessing about data.** A number that does not fit its column, a time with an offset from UTC and
+  no word on how to read it, or a row that a `pivot` has no column for is not rounded, moved or left
+  out. It stops the program, with a message that names the place and says what to write.
 - **Fast.** A query over a 5-million-row CSV file takes about 0.15 seconds on an 8-core laptop,
   in the same range as DuckDB and Polars ([Performance](#performance) shows where it is ahead
   and where it is behind). It computes column by column on Apache Arrow, has an optimizer, and
@@ -66,7 +73,8 @@ biggo repl                   # try things one line at a time
 biggo check hello.bgo        # type-check only
 ```
 
-To build it yourself, you need Rust (tested with 1.99) and the system's C compiler:
+To build it yourself, you need Rust (tested with 1.99 and with the newest stable version) and the
+system's C compiler:
 
 ```sh
 git clone https://github.com/biggo-analytics/biggo.git && cd biggo
@@ -212,12 +220,12 @@ ok
 | --- | --- |
 | `biggo run file.bgo` | Runs a program; `biggo run -e '...'` runs one given on the command line |
 | `biggo repl` | Interactive mode, with line editing, history, `:type` and `:help` |
-| `biggo check files` | Reports syntax and type errors without running the programs |
+| `biggo check paths` | Reports syntax and type errors without running the programs. A path is a file or a folder |
 | `biggo explain file.bgo` | Shows each query's plan before and after optimization, in place of its result |
 | `biggo test [path]` | Runs the tests in `*_test.bgo` files |
-| `biggo fmt [--check] files` | Formats code |
+| `biggo fmt [--check] paths` | Formats code, or lists the files that need it |
 | `biggo build file.bgo -o app` | Builds a standalone executable |
-| `biggo infer data.csv` | Prints the row type of a data file, so that it need not be typed |
+| `biggo infer data.csv` | Prints the row type of a data file, or of all files that a pattern matches, and the call that reads it |
 | `biggo help substring` | What a function, a keyword or an operator does; `biggo help --list` names them all |
 | `biggo lsp` | Language server for editors (errors as you type, hover, completion, formatting) |
 
@@ -252,7 +260,7 @@ spots are in [Performance](docs/09-performance.md).
 
 | Page | Contents |
 | --- | --- |
-| [Getting started](docs/01-getting-started.md) | Building, a first program, the REPL |
+| [Getting started](docs/01-getting-started.md) | Installing, a first program, the REPL |
 | [The language](docs/02-language.md) | Syntax, variables, functions, lambdas, `if`, `match`, lists, records, maps, `import` |
 | [The type system](docs/03-types.md) | Every type, nullable types, conversions, type inference |
 | [Working with tables](docs/04-tables.md) | `where` `select` `group` `agg` `join` `window` `pivot`, statistics and more |
@@ -315,16 +323,16 @@ python3 bench/run.py           # benchmarks (build with --release and generate t
 
 ## Roadmap
 
-What comes next, in the order it will be built and with no dates. [ROADMAP.md](ROADMAP.md) lists
+The goals, in the order in which they are worked on and with no dates. [ROADMAP.md](ROADMAP.md) lists
 every function and feature that is planned, with its priority.
 
-| Release | Goal | Main work |
+| Goal | Built | Still to come |
 | --- | --- | --- |
-| 0.2 | The standard library | `in`, math, safe conversion, date functions, quantiles and other aggregates, more window functions, `count_by`, sampling, list functions, number formatting; CI and prebuilt binaries |
-| 0.3 | Data in and out | `biggo infer`, Excel, files without a header, many files with `*`, PostgreSQL and MySQL, Markdown and HTML output |
-| 0.4 | A language with more reuse | User-defined functions on columns, functions that accept more than one table shape, generics, `import ... as` |
-| 0.5 | A faster engine, and data larger than memory | Queries that run as pipelines, a parallel `join`, a memory limit, spilling to disk |
-| 1.0 | Stable | A frozen language, fuzzing, checking results against DuckDB |
+| 0.2: the standard library | Math, safe conversion, dates, aggregates, window functions, sampling, lists, number formatting; CI and prebuilt executables | `recode` for codes and labels, `cut` for ranges, values written inside strings, subtotals |
+| 0.3: data in and out | `biggo infer`, Excel, many files by a pattern, PostgreSQL and MySQL, time zones, Markdown and HTML output | Compressed files, appending, standard input, `where` as a part of the SQL |
+| 0.4: a language with more reuse | Functions of the program on columns, and over any table that has the columns they name; defaults for parameters | Generic functions, `import ... as`, a fuller `match` |
+| 0.5: a faster engine, and data larger than memory | Readers of its own for CSV and JSON, faster keys for `group` and `join`, results made a batch at a time | Queries that run as pipelines, a parallel `join`, a memory limit, spilling to disk |
+| 1.0: stable | | A frozen language, fuzzing, random queries compared with DuckDB |
 
 Found a bug, or want to propose a feature? Open an issue at
 <https://github.com/biggo-analytics/biggo/issues>.

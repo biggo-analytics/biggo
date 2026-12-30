@@ -3,8 +3,9 @@
 This document says what biggo can do today, lists everything it still needs, and gives the order
 in which that will be built.
 
-- The current version is **0.2.0**, the first with prebuilt executables. Until 1.0, the language
-  and the commands can change without staying compatible with earlier versions.
+- The released version is **0.2.0**, the first with prebuilt executables. What `main` has beyond it
+  is in [CHANGELOG.md](CHANGELOG.md), under "Not released yet". Until 1.0, the language and the
+  commands can change without staying compatible with earlier versions.
 - Work is listed in the order it will be done. There are **no dates**, and the order can change
   with the problems people actually run into.
 - An item that is ticked is done. Every other item is something the code does **not** do today.
@@ -37,9 +38,8 @@ in which that will be built.
 
 ## Where things stand
 
-0.2.0 is the released version. It has most of what was planned for 0.2 and 0.3 and the first
-part of 0.4: in the catalog below, a line that starts with `[x]` is done, and a row of a table
-is still to do.
+Most of what was planned for 0.2 and 0.3 is done, and the first parts of 0.4 and 0.5: in the
+catalog below, a line that starts with `[x]` is done, and a row of a table is still to do.
 
 | Area | What exists on `main` |
 | --- | --- |
@@ -88,13 +88,15 @@ No new work may break any of these. When two of them conflict, the one listed fi
 
 ## Releases at a glance
 
-| Release | Goal | What it contains |
-| --- | --- | --- |
-| 0.2 | **The standard library.** What an analyst expects a data tool to have built in | Catalog sections 1 to 7, plus CI and prebuilt binaries from section 11 |
-| 0.3 | **Data in and out.** Read data where it lives, and hand results on | Sections 8 and 9 |
-| 0.4 | **A language with more reuse.** Write logic once, use it on any table | Section 10 |
-| 0.5 | **A faster engine, and data larger than memory** | Section 12 |
-| 1.0 | **Stable.** Programs keep working from one version to the next | Section 13 |
+| Release | Goal | What it contains | State |
+| --- | --- | --- | --- |
+| 0.2 | **The standard library.** What an analyst expects a data tool to have built in | Catalog sections 1 to 7, plus CI and prebuilt binaries from section 11 | built |
+| 0.3 | **Data in and out.** Read data where it lives, and hand results on | Sections 8 and 9 | built |
+| 0.4 | **A language with more reuse.** Write logic once, use it on any table | Section 10 | begun |
+| 0.5 | **A faster engine, and data larger than memory** | Section 12 | begun |
+| 1.0 | **Stable.** Programs keep working from one version to the next | Section 13 | not begun |
+
+"Built" means that everything in it that the catalog marks Must is there.
 
 Tooling (section 11) moves along with every release.
 
@@ -380,8 +382,9 @@ VS Code extension with a grammar.
 | a contributing guide, issue templates | How to take part | Should |
 | a web playground | The language compiled to WebAssembly, to try it without installing | Later |
 
-- [x] CI on GitHub Actions: the tests on Linux, macOS and Windows, the format check, clippy,
-      and a PostgreSQL and a MySQL server that are read and written
+- [x] CI on GitHub Actions: the tests on Linux, macOS and Windows, the format check, clippy, a
+      PostgreSQL and a MySQL server that are read and written, and a look for known holes in the
+      libraries
 - [x] Prebuilt executables: a tag builds biggo for macOS, Linux and Windows and publishes them
       with their checksums as a release, which `install.sh` installs
 - [x] REPL: line editing, history that lasts between sessions, `:type`, `:help` and `:reset`, and

@@ -1119,7 +1119,7 @@ been built. The steps are those of the table above.
 | 2.8 (8, 10) | Readers of our own for CSV and JSON, for JSON arrays too, which find the fields first and then read the wanted columns. Cuts are exact without a rule against loose quotes: the state in which a block starts is worked out from those before it | String views |
 | 2.10 (18) | A pattern for many files, with a column for the name of the file | Compressed files, standard input |
 | 3.6 | A mapped file that another program cuts short is an error and no longer ends the process. So is every file that another program writes to while it is read, unless it only adds lines at the end | |
-| 4.2 (20, 21) | PostgreSQL and MySQL, with certificates checked by default and a limit on the time that a server may take; Excel, read and written row by row; a `limit` ends the reading of a SQLite result | Conditions passed on to a database, HTTP, S3 |
+| 4.2 (20, 21) | PostgreSQL and MySQL, with certificates checked by default and a limit on the time that connecting may take; Excel, read and written row by row; a `limit` ends the reading of a SQLite result | Conditions passed on to a database, HTTP, S3 |
 | 4.4 (1) | Files are written under another name and renamed when they are whole | |
 
 The trial of allocators (3.5, step 22) is done: `mimalloc` instead of the allocator of macOS gave the

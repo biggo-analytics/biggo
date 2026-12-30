@@ -684,8 +684,9 @@ print(counts)
 - `m[key]` has the type `V?`: it is null when the key is not there. Use `??` to set a default value.
 - A map remembers the order in which its keys were first inserted. `keys`, `values` and printing
   follow that order.
-- `put` does not modify the original map. It returns a new map (it has to copy the whole map, so it
-  suits small to medium maps).
+- `put` does not modify the original map. It returns a new map. Where nothing else holds the original,
+  as in the `fold` above, nothing has to be copied for that, so a map of many thousand keys can be built
+  one `put` at a time.
 
 A `{ ... }` that starts with `name:` is a record, one that starts with `literal:` is a map, and
 anything else is a block. So the keys of a map that is written out directly must be literals. If a
