@@ -255,6 +255,11 @@
           "match": "\\b(and|or|not|in)\\b"
         },
         {
+          "comment": "A range in a pattern of a match, as in 1 to 5",
+          "name": "keyword.operator.word.biggo",
+          "match": "(?<=[\\p{N}\"d]\\s)to(?=\\s+[-@\\p{N}\"])"
+        },
+        {
           "name": "constant.language.biggo",
           "match": "\\b(true|false|null)\\b"
         }

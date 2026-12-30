@@ -1,9 +1,8 @@
 use std::sync::Arc;
 
-use biggo_plan::{self as plan, Field, ScalarFn, Schema, TableOp, scalar};
+use biggo_plan::{self as plan, Field, Schema, TableOp, scalar};
 use biggo_syntax::ast::{
-    self, Ast, BinaryOp, ExprId, Ident, LambdaParam, MatchArm, Pattern, StmtKind, TypeExpr,
-    TypeKind, UnaryOp,
+    self, Ast, BinaryOp, ExprId, Ident, LambdaParam, StmtKind, TypeExpr, TypeKind, UnaryOp,
 };
 use biggo_syntax::{Diagnostic, Interner, Span, Symbol};
 
@@ -227,11 +226,19 @@ impl Checker {
     }
 }
 
+/// A name in a block, and what stands for it: a variable of the function, or what a pattern of
+/// a `match` gives the name to.
+pub(crate) struct Variable {
+    pub(crate) name: Symbol,
+    pub(crate) read: ExprKind,
+    pub(crate) ty: Type,
+}
+
 /// What is known about a function while its body is being checked.
 #[derive(Default)]
 pub(crate) struct Frame {
     /// The variables of each enclosing block, innermost last.
-    pub(crate) scopes: Vec<Vec<(Symbol, u32, Type)>>,
+    pub(crate) scopes: Vec<Vec<Variable>>,
     locals: u32,
     /// What the variables are called, those of blocks that have ended too.
     names: Vec<(u32, Symbol)>,
@@ -688,7 +695,7 @@ impl<'a> Cx<'a> {
                 .iter()
                 .rev()
                 .flat_map(|scope| scope.iter().rev());
-            names.extend(locals.map(|(name, _, ty)| value(self.text(*name), ty)));
+            names.extend(locals.map(|local| value(self.text(local.name), &local.ty)));
             if let Some((name, id)) = frame.this {
                 names.push(function(
                     self.text(name),
@@ -765,7 +772,7 @@ impl<'a> Cx<'a> {
         self.names = Some(Names { place, names });
     }
 
-    fn frame(&mut self) -> &mut Frame {
+    pub(crate) fn frame(&mut self) -> &mut Frame {
         self.frames
             .last_mut()
             .expect("the module frame is always there")
@@ -801,7 +808,8 @@ impl<'a> Cx<'a> {
             .scopes
             .last_mut()
             .expect("locals are declared in a block");
-        scope.push((name, local, ty));
+        let read = ExprKind::Local(local);
+        scope.push(Variable { name, read, ty });
         local
     }
 
@@ -876,12 +884,13 @@ impl<'a> Cx<'a> {
         span: Option<Span>,
     ) -> Option<(ExprKind, Type)> {
         let frame = &self.frames[depth];
-        let local = frame.scopes.iter().rev().find_map(|scope| {
-            let found = scope.iter().rev().find(|(local, ..)| *local == name);
-            found.map(|(_, id, ty)| (ExprKind::Local(*id), ty.clone()))
-        });
-        if local.is_some() {
-            return local;
+        let mut locals = frame
+            .scopes
+            .iter()
+            .rev()
+            .flat_map(|scope| scope.iter().rev());
+        if let Some(local) = locals.find(|local| local.name == name) {
+            return Some((local.read.clone(), local.ty.clone()));
         }
         if let Some((_, function)) = frame.this.filter(|(this, _)| *this == name) {
             return Some((ExprKind::SelfFn, self.signature_type(function, span)));
@@ -1153,8 +1162,12 @@ impl<'a> Cx<'a> {
         let name = signature.name.clone();
         let lambda = signature.lambda;
         let declared_ret = signature.ret.clone();
-        let locals = params.iter().zip(&signature.params).enumerate();
-        let locals = locals.map(|(local, (param, typed))| (*param, local as u32, typed.ty.clone()));
+        let locals = (0..).zip(params.iter().zip(&signature.params));
+        let locals = locals.map(|(local, (param, typed))| Variable {
+            name: *param,
+            read: ExprKind::Local(local),
+            ty: typed.ty.clone(),
+        });
         self.frames.push(Frame {
             scopes: vec![locals.collect()],
             locals: params.len() as u32,
@@ -1496,7 +1509,7 @@ impl<'a> Cx<'a> {
             ast::Expr::Lambda { params, ret, body } => {
                 self.lambda(ast.span(id), params, ret.as_ref(), *body, hint)
             }
-            // What is wanted of a block or an `if` is wanted of the value it gives.
+            // What is wanted of a block, an `if` or a `match` is wanted of the value it gives.
             ast::Expr::Block(stmts) if hint.is_some() => self.block(ast.span(id), stmts, hint),
             ast::Expr::If {
                 cond,
@@ -1504,6 +1517,9 @@ impl<'a> Cx<'a> {
                 else_branch,
             } if hint.is_some() => {
                 self.if_expr(ast.span(id), *cond, *then_branch, *else_branch, hint)
+            }
+            ast::Expr::Match { scrutinee, arms } if hint.is_some() => {
+                self.match_expr(ast.span(id), *scrutinee, arms, hint)
             }
             _ => self.expr_inner(id),
         };
@@ -1534,7 +1550,7 @@ impl<'a> Cx<'a> {
             ast::Expr::Lambda { params, ret, body } => {
                 self.lambda(span, params, ret.as_ref(), *body, None)
             }
-            ast::Expr::Match { scrutinee, arms } => self.match_expr(span, *scrutinee, arms),
+            ast::Expr::Match { scrutinee, arms } => self.match_expr(span, *scrutinee, arms, None),
             ast::Expr::Unary { op, operand } => {
                 let operand = self.expr(*operand);
                 self.unary(span, *op, operand)
@@ -1771,135 +1787,16 @@ impl<'a> Cx<'a> {
         Expr::new(ExprKind::Index(Box::new(base), Box::new(index)), ty, span)
     }
 
-    /// Checks a `match` and lowers it to a chain of `if`s that test the arms in order.
-    fn match_expr(&mut self, span: Span, scrutinee: ExprId, arms: &[MatchArm]) -> Expr {
-        let ast = self.ast;
-        let subject_span = ast.span(scrutinee);
-        let subject = self.expr(scrutinee);
-        let mut failed = subject.ty.is_error();
-        if !failed && (base(&subject.ty).is_none() || subject.ty == Type::Null) {
-            let message = format!("cannot match on a value of type {}", subject.ty);
-            self.error(subject.span, message);
-            failed = true;
-        }
-        let nullable = subject.ty.split_null().1;
-        let (held, subject) = match failed {
-            true => (None, subject),
-            false => self.held(subject),
-        };
-
-        // What the arms without `_` cover, to tell whether a bool is matched in full.
-        let (mut on_true, mut on_false, mut on_null) = (false, false, false);
-        let mut catch_all = false;
-        let mut checked: Vec<(Option<Expr>, Expr)> = Vec::with_capacity(arms.len());
-        for arm in arms {
-            if catch_all {
-                let span = match arm.patterns.first() {
-                    Some(Pattern::Wildcard(span)) => *span,
-                    Some(Pattern::Value(value)) => ast.span(*value),
-                    None => ast.span(arm.body),
-                };
-                self.error(
-                    span,
-                    "this arm is never reached; the `_` arm above takes everything",
-                );
-                failed = true;
-            }
-            let mut cond: Option<Expr> = None;
-            for pattern in &arm.patterns {
-                let value = match pattern {
-                    Pattern::Wildcard(_) => {
-                        catch_all = true;
-                        continue;
-                    }
-                    Pattern::Value(value) => self.expr(*value),
-                };
-                if failed || value.ty.is_error() {
-                    failed = true;
-                    continue;
-                }
-                let pattern_span = value.span;
-                let test = match value.kind {
-                    ExprKind::Null => {
-                        if !nullable {
-                            let message = format!("a value of type {} is never null", subject.ty);
-                            self.error(pattern_span, message);
-                            failed = true;
-                            continue;
-                        }
-                        on_null = true;
-                        let kind = ExprKind::Scalar(ScalarFn::IsNull, vec![subject.clone()]);
-                        Expr::new(kind, Type::Bool, pattern_span)
-                    }
-                    _ => {
-                        on_true |= matches!(value.kind, ExprKind::Bool(true));
-                        on_false |= matches!(value.kind, ExprKind::Bool(false));
-                        // A null matches no value: only `null` and `_` take it.
-                        match self.equals(pattern_span, subject.clone(), value) {
-                            Some(test) => test,
-                            None => {
-                                failed = true;
-                                continue;
-                            }
-                        }
-                    }
-                };
-                cond = Some(match cond {
-                    Some(cond) => {
-                        let kind = ExprKind::Binary(BinaryOp::Or, Box::new(cond), Box::new(test));
-                        Expr::new(kind, Type::Bool, pattern_span)
-                    }
-                    None => test,
-                });
-            }
-            let body = self.expr(arm.body);
-            failed |= body.ty.is_error();
-            // An arm with `_` among its patterns takes everything.
-            let cond = cond.filter(|_| !catch_all);
-            checked.push((cond, body));
-        }
-        let whole_bool = subject.ty.split_null().0 == &Type::Bool
-            && on_true
-            && on_false
-            && (on_null || !nullable);
-        if !failed && !catch_all && !whole_bool {
-            let message = "this `match` does not cover every value; add a `_ => ...` arm";
-            self.error(subject_span, message);
-            failed = true;
-        }
-        if failed {
-            return Expr::error(span);
-        }
-
-        let mut ty = checked[0].1.ty.clone();
-        for (_, body) in &checked[1..] {
-            let Some(unified) = unify(&ty, &body.ty) else {
-                let message = format!(
-                    "the arms of a `match` must have one type, found {ty} and {}",
-                    body.ty
-                );
-                return self.error(body.span, message);
-            };
-            ty = unified;
-        }
-        // The last arm is what is left when no other arm matches.
-        let (_, last) = checked
-            .pop()
-            .expect("a match that covers every value has an arm");
-        let mut value = self.converted(last, &ty);
-        for (cond, body) in checked.into_iter().rev() {
-            let cond = cond.expect("only the last arm takes everything");
-            let body = self.converted(body, &ty);
-            let kind = ExprKind::If(Box::new(cond), Box::new(body), Some(Box::new(value)));
-            value = Expr::new(kind, ty.clone(), span);
-        }
-        value.holding(held)
-    }
-
     fn name(&mut self, span: Span, name: Symbol) -> Expr {
         self.note_reach(span, Place::Expr);
         if let Some(column) = self.column(name) {
             let variable = self.resolve(name, None);
+            // The name that a pattern gives to a column can be its own.
+            if let Some((ExprKind::Column(read), ty)) = &variable
+                && *read == column.name
+            {
+                return Expr::new(ExprKind::Column(column.name), ty.clone(), span);
+            }
             // A table or a function can only be meant where the name stands for one.
             let value = |ty: &Type| {
                 !matches!(
@@ -2209,16 +2106,10 @@ impl<'a> Cx<'a> {
         Expr::new(kind, ty, span)
     }
 
-    fn if_expr(
-        &mut self,
-        span: Span,
-        cond: ExprId,
-        then_branch: ExprId,
-        else_branch: Option<ExprId>,
-        hint: Option<FnHint>,
-    ) -> Expr {
+    /// Checks a condition, which has to be true or false.
+    pub(crate) fn condition(&mut self, cond: ExprId) -> Expr {
         let cond = self.expr(cond);
-        let cond = match &cond.ty {
+        match &cond.ty {
             Type::Bool | Type::Error => cond,
             ty if base(ty).is_some_and(|(base, _)| matches!(base, Base::Bool | Base::Null)) => {
                 // `??` binds tighter than the operators that make a condition.
@@ -2238,7 +2129,18 @@ impl<'a> Cx<'a> {
                 let message = format!("a condition must be a bool, found {ty}");
                 self.error(cond.span, message)
             }
-        };
+        }
+    }
+
+    fn if_expr(
+        &mut self,
+        span: Span,
+        cond: ExprId,
+        then_branch: ExprId,
+        else_branch: Option<ExprId>,
+        hint: Option<FnHint>,
+    ) -> Expr {
+        let cond = self.condition(cond);
         let then = self.expr_hinted(then_branch, hint.clone());
         let Some(else_branch) = else_branch else {
             if let Some(lost) = lost(&then) {
@@ -2532,7 +2434,7 @@ impl<'a> Cx<'a> {
     }
 
     /// The column that `name` refers to inside the table operation being checked, if any.
-    fn column(&self, name: Symbol) -> Option<Field> {
+    pub(crate) fn column(&self, name: Symbol) -> Option<Field> {
         let scope = self.columns.last()?;
         let mut field = scope.schema.field(self.interner.resolve(name)).cloned()?;
         if let Mode::Agg { totals: true, .. } = scope.mode {

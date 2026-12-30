@@ -3,8 +3,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::ast::{
-    Arg, Ast, BinaryOp, Date, Expr, ExprId, FieldType, Ident, LambdaParam, MatchArm, Param,
-    Pattern, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp,
+    Arg, Ast, BinaryOp, Date, Expr, ExprId, FieldPattern, FieldType, Ident, LambdaParam, MatchArm,
+    Param, Pattern, PatternKind, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp,
 };
 use crate::diag::Diagnostic;
 use crate::foreign;
@@ -115,6 +115,13 @@ const MAX_NESTING: u32 = 256;
 /// (`WORKER_STACK` in biggo-exec).
 const MAX_LINKS: u32 = 10_000;
 
+/// What an arm of a `match` begins with, and what follows it, in messages.
+const PATTERN: &str = "a pattern, such as `5`, `1 to 5`, `> 5` or `_`";
+const ARROW: &str = "`=>`";
+/// What stands in a pattern after `>` and its like, and after `to`.
+const COMPARED: &str = "a literal to compare with";
+const RANGE_END: &str = "a literal at the end of the range";
+
 const NOT_POWER: u8 = 7;
 const NEG_POWER: u8 = 17;
 
@@ -192,6 +199,11 @@ impl<'a> Parser<'a> {
 
     fn peek_second(&self) -> Token {
         self.tokens[(self.pos + 1).min(self.tokens.len() - 1)]
+    }
+
+    /// The kind of the token `n` places after the current one.
+    fn peek_nth(&self, n: usize) -> TokenKind {
+        self.tokens[(self.pos + n).min(self.tokens.len() - 1)].kind
     }
 
     fn at(&self, kind: TokenKind) -> bool {
@@ -341,11 +353,29 @@ impl<'a> Parser<'a> {
             _ if before.kind == Ident && foreign::first(self.text(before.span)).is_some() => {
                 foreign::first(self.text(before.span))?
             }
-            // `match qty { 1 or 2 => ... }`
-            Or | Comma if what == "`=>`" => {
-                "the values of one arm stand between `|`, as in `1 | 2`"
+            _ if what == ARROW && self.arm_advice().is_some() => self.arm_advice()?,
+            _ if what == PATTERN => self.pattern_advice()?,
+            // `> limit => ...`
+            Ident if what == COMPARED || what == RANGE_END => {
+                let op = if what == COMPARED {
+                    self.text(before.span)
+                } else {
+                    "<="
+                };
+                return Some(format!(
+                    "a condition stands after `if`, as in `n if n {op} {text}`"
+                ));
             }
             Ident | If if after_value => foreign::after_value(text)?,
+            // `{ x = 1 }`
+            Eq if what == "`,` or `}`" && before.kind == Ident => {
+                return Some(format!(
+                    "a field stands before a colon, as in `{{ {}: 1 }}`",
+                    self.text(before.span)
+                ));
+            }
+            // `{ "x": 1 }`
+            Str if what == "a field name" => "a field has its name without quotes",
             // `rename("New name" = old)`
             Eq if before.kind == Str => {
                 let name = self.text(before.span).trim_matches('"');
@@ -358,6 +388,8 @@ impl<'a> Parser<'a> {
             // `map(xs, |x| x + 1)`
             Bar if what == "an expression" => "a function is written as in `fn(x) { x + 1 }`",
             Question if after_value => "`if a { b } else { c }` chooses a value",
+            // The arm of a `match` goes on too early.
+            FatArrow if what == RANGE_END || what == "`,` or `}`" => return None,
             FatArrow | Arrow if after_value => "a function is written as in `fn(x) { x + 1 }`",
             Colon if what.contains('{') => "a block is written in braces, as in `if a { b }`",
             Colon if what.contains(')') && before.kind == Ident => {
@@ -390,6 +422,47 @@ impl<'a> Parser<'a> {
             _ => return None,
         };
         Some(advice.to_string())
+    }
+
+    /// Advice for a token that follows a pattern in place of `=>`.
+    fn arm_advice(&self) -> Option<&'static str> {
+        use TokenKind::*;
+        let range = "a range is written `1 to 5`, which takes both ends in";
+        Some(match self.peek().kind {
+            // `1 or 2 => ...`
+            Or | Comma => "the values of one arm stand between `|`, as in `1 | 2`",
+            // `< 0|> 5 => ...`
+            Pipe => "a space stands between `|` and `>`, as in `< 0 | > 5`",
+            // `1..5 => ...`, `1-5 => ...`, `1:5 => ...`
+            Dot | Minus => range,
+            Colon if self.peek_nth(2) == FatArrow => range,
+            Colon | Arrow | Eq => "`=>` stands between a pattern and its value",
+            // `> 1 and < 5 => ...`
+            And => "a condition stands after `if`, as in `n if n > 1 and n < 5`",
+            Ident => match &*self.text(self.peek().span).to_lowercase() {
+                "when" | "where" => "a condition stands after `if`, as in `n if n > 5`",
+                "and" => "a range is written `1 to 5`",
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Advice for a token that no pattern begins with.
+    fn pattern_advice(&self) -> Option<&'static str> {
+        use TokenKind::*;
+        Some(match self.peek().kind {
+            Else => "`_` takes what the arms above it leave",
+            EqEq => "a value to compare with stands alone, as in `5 => ...`",
+            Not | NotEq => "the value has an arm of its own, and `_` below it takes the others",
+            In => "the values of one arm stand between `|`, as in `1 | 2`",
+            LParen => "several values are matched as a record, as in `{ a: 1, b: 2 }`",
+            LBracket => "a list cannot be taken apart",
+            FStrStart => {
+                "a pattern has no values in it; compare after `if`, as in `s if s == f\"{x}\"`"
+            }
+            _ => return None,
+        })
     }
 
     /// Whether the current token is a word of the language that can only have been meant as a
@@ -458,7 +531,7 @@ impl<'a> Parser<'a> {
         &mut self,
         close: TokenKind,
         close_text: &str,
-        item: fn(&mut Self) -> PResult<T>,
+        mut item: impl FnMut(&mut Self) -> PResult<T>,
     ) -> PResult<Vec<T>> {
         let mut items = Vec::new();
         while !self.eat_close(close) {
@@ -757,6 +830,9 @@ impl<'a> Parser<'a> {
             // Tokens that can also begin a statement (`(` and `-`) only continue this expression
             // from the same line, unless an open bracket shows the expression is unfinished.
             let same_line = !tok.newline_before || self.depth > 0;
+            if !same_line && self.at_comparing_arm() {
+                break;
+            }
             match tok.kind {
                 TokenKind::LParen if same_line => {
                     lhs = self.call(start, lhs, Vec::new())?;
@@ -981,7 +1057,7 @@ impl<'a> Parser<'a> {
         if first == TokenKind::Ellipsis {
             return self.update();
         }
-        let then = self.tokens[(self.pos + 2).min(self.tokens.len() - 1)].kind;
+        let then = self.peek_nth(2);
         if then != TokenKind::Colon {
             return self.block();
         }
@@ -1045,8 +1121,8 @@ impl<'a> Parser<'a> {
         // Like the statements of a block, arms end at a line break.
         let outer_depth = std::mem::take(&mut self.depth);
         let Ok(arms) = self.match_arms() else {
-            // Error recovery skips to the end of what is open: here, the brace of the match.
-            self.depth = 1;
+            // Error recovery skips to the end of what is open, the brace of the match with it.
+            self.depth += 1;
             return Err(ParseError);
         };
         self.depth = outer_depth;
@@ -1060,14 +1136,18 @@ impl<'a> Parser<'a> {
         let mut arms = Vec::new();
         let mut links = 0;
         while !self.at(TokenKind::RBrace) {
-            links = self.link(links, "arms")?;
-            let mut patterns = vec![self.pattern()?];
-            while self.eat(TokenKind::Bar) {
-                patterns.push(self.pattern()?);
-            }
-            self.expect(TokenKind::FatArrow, "`=>`")?;
+            let patterns = self.patterns(&mut links)?;
+            let guard = match self.eat(TokenKind::If) {
+                true => Some(self.expr()?),
+                false => None,
+            };
+            self.expect(TokenKind::FatArrow, ARROW)?;
             let body = self.expr()?;
-            arms.push(MatchArm { patterns, body });
+            arms.push(MatchArm {
+                patterns,
+                guard,
+                body,
+            });
             let next = self.peek();
             if !self.eat(TokenKind::Comma) && next.kind != TokenKind::RBrace && !next.newline_before
             {
@@ -1077,20 +1157,102 @@ impl<'a> Parser<'a> {
         Ok(arms)
     }
 
-    /// A pattern of a `match` arm: `_`, or a literal.
-    fn pattern(&mut self) -> PResult<Pattern> {
-        use TokenKind::*;
-        let tok = self.peek();
-        match tok.kind {
-            Ident if self.text(tok.span) == "_" => {
-                self.bump();
-                Ok(Pattern::Wildcard(tok.span))
+    /// Parses `pattern | pattern`. `links` counts the patterns of the whole `match`.
+    fn patterns(&mut self, links: &mut u32) -> PResult<Vec<Pattern>> {
+        let mut patterns = Vec::new();
+        loop {
+            *links = self.link(*links, "patterns")?;
+            patterns.push(self.nested(|parser| parser.pattern(links))?);
+            if !self.eat(TokenKind::Bar) {
+                return Ok(patterns);
             }
-            Int | Float | Decimal | Str | Date | True | False | Null | Minus => {
-                Ok(Pattern::Value(self.expr_bp(NEG_POWER)?))
-            }
-            _ => Err(self.expected("a pattern, which is a literal or `_`")),
         }
+    }
+
+    /// Whether an arm such as `> 5 => ...` starts here, and not the right side of a comparison
+    /// that began on the line before.
+    fn at_comparing_arm(&self) -> bool {
+        use TokenKind::*;
+        let negative = self.peek_nth(1) == Minus;
+        matches!(self.peek().kind, Lt | LtEq | Gt | GtEq)
+            && matches!(
+                self.peek_nth(2 + usize::from(negative)),
+                FatArrow | Bar | If
+            )
+    }
+
+    fn pattern(&mut self, links: &mut u32) -> PResult<Pattern> {
+        let tok = self.peek();
+        let compare = match tok.kind {
+            TokenKind::Lt => Some(BinaryOp::Lt),
+            TokenKind::LtEq => Some(BinaryOp::Le),
+            TokenKind::Gt => Some(BinaryOp::Gt),
+            TokenKind::GtEq => Some(BinaryOp::Ge),
+            _ => None,
+        };
+        let kind = if let Some(op) = compare {
+            self.bump();
+            PatternKind::Compare(op, self.literal(COMPARED)?)
+        } else if tok.kind == TokenKind::LBrace {
+            self.record_pattern(links)?
+        } else if tok.kind == TokenKind::Ident {
+            self.bump();
+            match self.text(tok.span) {
+                "_" => PatternKind::Wildcard,
+                _ => PatternKind::Name(self.name(tok.span)),
+            }
+        } else {
+            let low = self.literal(PATTERN)?;
+            // `to` is a word of the language only here.
+            if self.at(TokenKind::Ident) && self.text(self.peek().span) == "to" {
+                self.bump();
+                PatternKind::Range(low, self.literal(RANGE_END)?)
+            } else {
+                PatternKind::Value(low)
+            }
+        };
+        let span = Span::new(tok.span.start, self.prev_end());
+        Ok(Pattern { kind, span })
+    }
+
+    /// Parses a value that is written out: a number, which can be negative, a string, a date,
+    /// `true`, `false` or `null`.
+    fn literal(&mut self, what: &str) -> PResult<ExprId> {
+        use TokenKind::*;
+        let start = self.peek().span.start;
+        let negative = self.eat(Minus);
+        match self.peek().kind {
+            Int | Float | Decimal => {}
+            _ if negative => return Err(self.expected("a number")),
+            Str | Date | True | False | Null => {}
+            _ => return Err(self.expected(what)),
+        }
+        let value = self.prefix()?;
+        if !negative {
+            return Ok(value);
+        }
+        let negated = Expr::Unary {
+            op: UnaryOp::Neg,
+            operand: value,
+        };
+        let span = Span::new(start, self.prev_end());
+        Ok(self.ast.alloc(negated, span))
+    }
+
+    /// Parses `{ name: pattern, name }`.
+    fn record_pattern(&mut self, links: &mut u32) -> PResult<PatternKind> {
+        self.bump();
+        self.depth += 1;
+        let fields = self.comma_list(TokenKind::RBrace, "`}`", |parser| {
+            let name = parser.ident("a field name")?;
+            let patterns = match parser.eat(TokenKind::Colon) {
+                true => parser.patterns(links)?,
+                false => Vec::new(),
+            };
+            Ok(FieldPattern { name, patterns })
+        })?;
+        self.depth -= 1;
+        Ok(PatternKind::Record(fields))
     }
 
     fn block(&mut self) -> PResult<ExprId> {
@@ -1720,8 +1882,112 @@ mod tests {
             ["expected `,` or a new line, found `3`"]
         );
         assert_eq!(
-            errors("match x { y => 2 }"),
-            ["expected a pattern, which is a literal or `_`, found `y`"]
+            errors("match x { [y] => 2 }"),
+            [
+                "expected a pattern, such as `5`, `1 to 5`, `> 5` or `_`, found `[`; a list cannot be taken apart"
+            ]
+        );
+    }
+
+    #[test]
+    fn patterns_of_a_match() {
+        assert_eq!(
+            dump(
+                "match x {\n  1 to 5 | > 65 => a\n  -5 to -1 | <= -2.5 => b\n  n if n > 5 and c => n\n}"
+            ),
+            "(match x\n  (arm (to 1 5) (> 65) a)\n  (arm (to (- 5) (- 1)) (<= (- 2.5)) b)\n  (arm n (if (and (> n 5) c)) n))"
+        );
+        // Lines can break inside of a record, and before or after a `|`.
+        assert_eq!(
+            dump(
+                "match r {\n  {\n    a: 1 |\n      2,\n    b: { c, `d e`: _ },\n  }\n    | { a: null } => 1\n  {} => 2\n}"
+            ),
+            "(match r\n  (arm (record (a: 1 2) (b: (record (c:) (d e: _)))) (record (a: null)) 1)\n  (arm (record) 2))"
+        );
+        // `to` is a name everywhere else, in a pattern too.
+        // A comparison that a line begins with goes on with the line before, unless it is an arm.
+        assert_eq!(
+            dump(
+                "match x {\n  1 => a\n    > 5\n  > 5 => b\n  < -5 | > 9 => c\n  <= 0 if d => e\n}"
+            ),
+            "(match x\n  (arm 1 (> a 5))\n  (arm (> 5) b)\n  (arm (< (- 5)) (> 9) c)\n  (arm (<= 0) (if d) e))"
+        );
+        assert_eq!(
+            errors("match x {\n  1 => a\n  > y => b\n}"),
+            [
+                "expected a literal to compare with, found `y`; a condition stands after `if`, as in `n if n > y`"
+            ]
+        );
+        assert_eq!(
+            dump("match to { to if to > 1 => to, 1 to 5 => to }"),
+            "(match to (arm to (if (> to 1)) to) (arm (to 1 5) to))"
+        );
+    }
+
+    #[test]
+    fn patterns_as_other_languages_write_them() {
+        let range = "a range is written `1 to 5`, which takes both ends in";
+        let condition = "a condition stands after `if`, as in `n if n > 5`";
+        for (arm, found, advice) in [
+            ("1..5 => a", ".", range),
+            ("1-5 => a", "-", range),
+            ("1:5 => a", ":", range),
+            ("1: a", ":", "`=>` stands between a pattern and its value"),
+            (
+                "< 0|> 5 => a",
+                "|>",
+                "a space stands between `|` and `>`, as in `< 0 | > 5`",
+            ),
+            ("n when n > 5 => a", "when", condition),
+            (
+                "> 1 and < 5 => a",
+                "and",
+                "a condition stands after `if`, as in `n if n > 1 and n < 5`",
+            ),
+            (
+                "1, 2 => a",
+                ",",
+                "the values of one arm stand between `|`, as in `1 | 2`",
+            ),
+        ] {
+            assert_eq!(
+                errors(&format!("match x {{ {arm} }}")),
+                [format!("expected `=>`, found `{found}`; {advice}")]
+            );
+        }
+        for (arm, found, advice) in [
+            (
+                "else => a",
+                "else",
+                "`_` takes what the arms above it leave",
+            ),
+            (
+                "== 5 => a",
+                "==",
+                "a value to compare with stands alone, as in `5 => ...`",
+            ),
+            (
+                "(1, 2) => a",
+                "(",
+                "several values are matched as a record, as in `{ a: 1, b: 2 }`",
+            ),
+        ] {
+            assert_eq!(
+                errors(&format!("match x {{ {arm} }}")),
+                [format!(
+                    "expected a pattern, such as `5`, `1 to 5`, `> 5` or `_`, found `{found}`; {advice}"
+                )]
+            );
+        }
+        assert_eq!(
+            errors("match x { -\"a\" => 1 }"),
+            ["expected a number, found `\"a\"`"]
+        );
+        assert_eq!(
+            errors("match x { 1 to y => 1 }"),
+            [
+                "expected a literal at the end of the range, found `y`; a condition stands after `if`, as in `n if n <= y`"
+            ]
         );
     }
 
@@ -1818,7 +2084,7 @@ mod tests {
             "parts in a row",
         );
         let arms: String = (0..10_001).map(|n| format!("{n} => 1\n")).collect();
-        too_long(errors(&format!("match x {{\n{arms}_ => 0 }}")), "arms");
+        too_long(errors(&format!("match x {{\n{arms}_ => 0 }}")), "patterns");
         let ifs = "if x { 1 } else ".repeat(10_001);
         too_long(errors(&format!("{ifs}{{ 0 }}")), "conditions");
     }

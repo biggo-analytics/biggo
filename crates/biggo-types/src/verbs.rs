@@ -131,6 +131,12 @@ const VERBS: [&str; 92] = [
     "count",
 ];
 
+/// Whether values of type `ty` hold others: a list, a record or a map.
+fn is_whole(ty: &Type) -> bool {
+    let inner = ty.split_null().0;
+    matches!(inner, Type::List(_) | Type::Record(_) | Type::Map(..))
+}
+
 /// The name of every built-in function, in alphabetical order, for the tools that list or
 /// highlight them.
 pub fn builtin_names() -> Vec<&'static str> {
@@ -3321,7 +3327,7 @@ impl Cx<'_> {
     }
 
     /// A condition that is false where `test` is null. `None` if `test` is an error.
-    fn null_is_false(&mut self, test: Expr) -> Option<Expr> {
+    pub(crate) fn null_is_false(&mut self, test: Expr) -> Option<Expr> {
         let span = test.span;
         match &test.ty {
             Type::Bool => Some(test),
@@ -3430,6 +3436,10 @@ impl Cx<'_> {
                     }
                 }
                 return Expr::new(ExprKind::Scalar(func, args), Type::Str, call.span);
+            }
+            // Of a record or a list, too, one can ask whether it is null.
+            ScalarFn::IsNull if matches!(&args[..], [arg] if is_whole(&arg.ty)) => {
+                return Expr::new(ExprKind::Scalar(func, args), Type::Bool, call.span);
             }
             ScalarFn::NullIf => return self.null_if(call, args),
             ScalarFn::Recode => return self.recode(call, args),

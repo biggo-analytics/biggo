@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use biggo_plan::BinaryOp;
+use biggo_plan::{BinaryOp, ColType, DataType, ScalarFn};
 use biggo_syntax::Span;
 use biggo_types::Type;
 use biggo_types::hir::{Arg, Builtin, Callee, Expr, ExprKind, Function, Stmt};
@@ -315,8 +315,14 @@ impl Compiler {
                         Type::Map(_, item) | Type::List(item) => item,
                         _ => &arg.ty,
                     };
-                    ty.to_col()
-                        .expect("the checker only passes column types to scalar functions")
+                    match ty.to_col() {
+                        Some(ty) => ty,
+                        // To be null is all that is asked of a record.
+                        None if *func == ScalarFn::IsNull => ColType::nullable(DataType::Bool),
+                        None => {
+                            unreachable!("the checker only passes column types to scalar functions")
+                        }
+                    }
                 });
                 self.proto.scalars.push(ScalarSite {
                     func: *func,

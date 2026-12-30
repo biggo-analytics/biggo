@@ -37,7 +37,8 @@ comment   = "//" to end of line
   the line of the closing quotes before them. Those before the closing quotes are taken off every line,
   as are they off a line that has only spaces and tabs
 - In an `FSTRING` on a single line, the values are on that line too
-- A single `_` is an ordinary name, except in a `match` pattern, where it means "any value"
+- A single `_` is an ordinary name, except in a `match` pattern, where it means "any value". `to` is
+  a word of the language only between the two ends of a range in a pattern
 - A number followed immediately by a letter (`5days`) is an error
 - `DATE` and `DATETIME` must be a date and time that really exist (`@2026-02-30` is an error)
 - `DECIMAL` can have at most 6 digits after the point and 32 digits before the point
@@ -69,8 +70,9 @@ A newline ends a statement, except when
 3. the first token of the next line is a binary operator that cannot start an expression:
    `|>` `+` `*` `/` `%` `==` `!=` `<` `<=` `>` `>=` `??` `and` `or` `in` `.`
 
-`-` `(` `[` at the start of a line always begin a new statement. Inside the `{ }` of a block and of a
-`match`, newlines separate statements/arms again, even when that block is inside parentheses.
+`-` `(` `[` at the start of a line always begin a new statement, and so do `<` `<=` `>` `>=` where
+they begin an arm of a `match`, as in `> 5 => "many"`. Inside the `{ }` of a block and of a `match`,
+newlines separate statements/arms again, even when that block is inside parentheses.
 
 ## Types
 
@@ -135,8 +137,14 @@ key     = literal that is not null                           (the first key show
 block   = "{" { statement } "}"
 if      = "if" expr block [ "else" ( if | block ) ]
 match   = "match" expr "{" { arm } "}"
-arm     = pattern { "|" pattern } "=>" expr                  arms are separated by a newline or ","
-pattern = "_" | [ "-" ] literal
+arm     = patterns [ "if" expr ] "=>" expr                   arms are separated by a newline or ","
+patterns = pattern { "|" pattern }
+pattern = "_" | NAME
+        | value [ "to" value ]
+        | ( "<" | "<=" | ">" | ">=" ) value
+        | "{" field { "," field } [ "," ] "}"
+field   = NAME [ ":" patterns ]
+value   = [ "-" ] literal                                    not an FSTRING
 lambda  = "fn" "(" [ lparam { "," lparam } [ "," ] ] ")" [ "->" type ] block
 lparam  = NAME [ ":" type ]
 ```
@@ -156,8 +164,8 @@ expected. The body of an `if` and of a function is always a block.
 ## Parser limitations
 
 - Nesting (parentheses, blocks, types) can be up to 256 levels deep
-- A chain can have up to 10,000 links: the operators and steps of one expression, the arms of a `match`,
-  or the conditions of an `if` with `else if`
+- A chain can have up to 10,000 links: the operators and steps of one expression, the patterns of a
+  `match`, or the conditions of an `if` with `else if`
 - When the parser finds a syntax error, it skips ahead and restarts at the next statement, so it can
   report several errors in one pass
 

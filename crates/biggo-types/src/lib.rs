@@ -3,6 +3,7 @@
 
 mod builtins;
 mod check;
+mod cover;
 mod expects;
 mod guards;
 pub mod hir;
@@ -10,6 +11,7 @@ mod inline;
 mod joins;
 mod lists;
 mod lookups;
+mod matches;
 mod names;
 mod tables;
 mod texts;

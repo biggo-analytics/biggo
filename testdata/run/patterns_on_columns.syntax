@@ -1,0 +1,192 @@
+(type Row {n: int?, x: float?, d: decimal?, s: string?, day: date?, time: datetime?, ok: bool?, id: int})
+(let rows: list<Row>
+  (list
+    (record
+      (n: 0)
+      (x: 0.0)
+      (d: 0d)
+      (s: "")
+      (day: @2026-01-01)
+      (time: @2026-01-01T00:00:00)
+      (ok: true)
+      (id: 1))
+    (record
+      (n: 5)
+      (x: (- 0.0))
+      (d: 1.5d)
+      (s: "b")
+      (day: @2026-03-31)
+      (time: @2026-01-01T06:00:00)
+      (ok: false)
+      (id: 2))
+    (record
+      (n: 9)
+      (x: (/ 0.0 0.0))
+      (d: 9.99d)
+      (s: "m")
+      (day: @2026-04-01)
+      (time: @2026-01-02T00:00:00)
+      (ok: true)
+      (id: 3))
+    (record
+      (n: 10)
+      (x: 1e300)
+      (d: 10d)
+      (s: "z")
+      (day: @2025-12-31)
+      (time: @2025-12-31T23:59:00)
+      (ok: false)
+      (id: 4))
+    (record
+      (n: (- 1))
+      (x: (- 2.5))
+      (d: (- 1d))
+      (s: "é")
+      (day: @2027-01-01)
+      (time: @2026-01-01T06:00:00.000001)
+      (ok: true)
+      (id: 5))
+    (record
+      (n: null)
+      (x: null)
+      (d: null)
+      (s: null)
+      (day: null)
+      (time: null)
+      (ok: null)
+      (id: 6))))
+(let t (call from_rows rows))
+(fn ints(n: int?) -> string
+  (block
+    (match n
+      (arm null "null")
+      (arm (< 0) "less")
+      (arm 0 9 "0 or 9")
+      (arm n (if (> n 9)) (text "over: " (- n 1) ""))
+      (arm (to 1 8) "1 to 8")
+      (arm _ "nothing is left"))))
+(fn floats(x: float?) -> string
+  (block
+    (match x
+      (arm 0 "zero")
+      (arm (< 0.0) "less")
+      (arm null "null")
+      (arm x (if (> x 1.0)) (text "" x ""))
+      (arm _ "up to 1"))))
+(fn decimals(d: decimal?) -> string
+  (block
+    (match d
+      (arm (< 0d) "less")
+      (arm (to 0 9.99d) "to 9.99")
+      (arm 10 "ten")
+      (arm null "null")
+      (arm _ "more"))))
+(fn strings(s: string?) -> string
+  (block
+    (match s
+      (arm "" "empty")
+      (arm (< "m") "a to l")
+      (arm (to "m" "z") "m to z")
+      (arm null "null")
+      (arm s (text "after: " (call upper s) "")))))
+(fn season(day: date?) -> string
+  (block
+    (match day
+      (arm (to @2026-01-01 @2026-03-31) "first")
+      (arm (> @2026-12-31) "later")
+      (arm null "null")
+      (arm d (text "" (+ d (call days 1)) "")))))
+(fn times(time: datetime?) -> int
+  (block
+    (match time
+      (arm (< @2026-01-01) 1)
+      (arm (to @2026-01-01 @2026-01-01T06:00:00) 2)
+      (arm (>= @2026-01-02) 3)
+      (arm null 4)
+      (arm _ 5))))
+(fn bools(ok: bool?) -> string
+  (block (match ok (arm true "yes") (arm false "no") (arm null "null"))))
+(fn guarded(n: int?, id: int) -> int?
+  (block
+    (match n
+      (arm null (- 1))
+      (arm 0 0)
+      (arm d (if (== (% 90 d) 0)) (|> (/ 90 d) (call to_int)))
+      (arm d (if (and (> d 5) (> id 1))) id)
+      (arm _ null))))
+(fn both(s: string?, n: int?) -> string
+  (block
+    (match
+      (record (s: s) (n: n) (long: (> (call length (?? s "")) 1)))
+      (arm (record (s: null) (n: null)) "neither")
+      (arm (record (s: "b" "m") (n: (> 5))) "b or m, and more than 5")
+      (arm (record (s: "b" "m") (n:)) (text "b or m, and " (?? n 0) ""))
+      (arm (record (long: true)) "long")
+      (arm (record (n: (< 0) 0) (s:)) (?? s "no string"))
+      (arm (record (n: q)) (text "n is " (?? q 0) "")))))
+(let single
+  (call map rows
+    (lambda (r)
+      (block
+        (record
+          (a: (call ints (. r n)))
+          (b: (call floats (. r x)))
+          (c: (call decimals (. r d)))
+          (d: (call strings (. r s)))
+          (e: (call season (. r day)))
+          (f: (call times (. r time)))
+          (g: (call bools (. r ok)))
+          (h: (call guarded (. r n) (. r id)))
+          (i: (call both (. r s) (. r n))))))))
+(let columns
+  (|> t
+    (call select
+      (a: (call ints n))
+      (b: (call floats x))
+      (c: (call decimals d))
+      (d: (call strings s))
+      (e: (call season day))
+      (f: (call times time))
+      (g: (call bools ok))
+      (h: (call guarded n id))
+      (i: (call both s n)))))
+(call assert_eq (call to_rows columns) single)
+(call print columns)
+(call print
+  (|> t
+    (call where (match n (arm null true) (arm n (>= n 9))))
+    (call select id n)))
+(call print
+  (|> t
+    (call group
+      (band:
+        (match n
+          (arm (< 5) "low")
+          (arm (to 5 9) "middle")
+          (arm _ "none or high"))))
+    (call agg
+      (rows: (call count))
+      (some: (call sum (match s (arm (to "b" "m") 1) (arm _ 0))))
+      (share:
+        (match
+          (call count_if (?? ok false))
+          (arm 0 "none")
+          (arm c (if (== c (call count))) "all")
+          (arm c (text "" c " of " (call count) "")))))
+    (call sort band)))
+(call print
+  (|> t
+    (call window
+      (order: id)
+      (before: (call lag n))
+      (place:
+        (match (call row_number) (arm 1 "first") (arm r (text "number " r "")))))
+    (call derive
+      (change:
+        (match
+          (record (n: n) (before: before))
+          (arm (record (n: null)) "gone")
+          (arm (record (before: null)) "new")
+          (arm (record (n:) (before:)) (text "" (- n before) "")))))
+    (call select id place change)
+    (call sort (match id (arm 6 0) (arm id id)))))

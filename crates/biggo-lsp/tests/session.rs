@@ -554,6 +554,58 @@ fn completion_offers_the_fields_of_a_record() {
 }
 
 #[test]
+fn completion_works_in_the_arms_of_a_match() {
+    let order = "let order = { id: 7, buyer: { name: \"Ann\", city: \"Bangkok\" } }\n";
+    // The fields of the record that the pattern takes apart.
+    for (pattern, expected) in [
+        (
+            "{ $",
+            &["id: int", "buyer: {name: string, city: string}"][..],
+        ),
+        (
+            "{ i$ } => 1, _ => 2 }",
+            &["id: int", "buyer: {name: string, city: string}"],
+        ),
+        (
+            "{ id: 1 } => 1\n  { buyer: { ci$",
+            &["name: string", "city: string"],
+        ),
+    ] {
+        let items = completions(&format!("{order}print(match order {{ {pattern}"));
+        assert_eq!(fields(&items), expected, "{pattern}");
+        assert_eq!(items.len(), expected.len(), "{pattern}");
+    }
+    // The names that the pattern gives are known in its arm, and nowhere else.
+    for arms in [
+        "{ id, buyer: { name: who } } => $, _ => 2 }",
+        "{ id, buyer: { name: who } } if $",
+        "{ id, buyer: { name: who } } if id > 5 => who + $",
+        "{ id: 1 } => 1, { id, buyer: { name: who } } => id + $",
+    ] {
+        let items = completions(&format!("{order}print(match order {{ {arms}"));
+        assert_eq!(labels(&items, VARIABLE), ["who", "id", "order"], "{arms}");
+    }
+    let items = completions(&format!(
+        "{order}print(match order {{ {{ id }} => id, _ => $"
+    ));
+    assert_eq!(labels(&items, VARIABLE), ["order"]);
+    // They come before the columns, whose table the arm still reads.
+    let items = completions(&format!(
+        "{SALES}print(sales |> derive(c = match units {{ n if n > 5 => $"
+    ));
+    assert_eq!(labels(&items, VARIABLE), ["n", "sales"]);
+    assert_eq!(
+        fields(&items),
+        ["region: string", "units: int", "price: float"]
+    );
+    // A pattern that is no record names what is new.
+    for pattern in ["$", "o$", "o$ => 1 }", "1 | o$ => 1 }"] {
+        let items = completions(&format!("{order}print(match order.id {{ {pattern}"));
+        assert!(items.is_empty(), "{pattern}");
+    }
+}
+
+#[test]
 fn completion_outside_a_table_operation_offers_what_is_in_scope() {
     let program = "let limit = 3\n\
                    fn double(x: int) -> int { x * 2 }\n\
@@ -700,7 +752,12 @@ fn completion_offers_nothing_where_no_name_fits() {
 #[test]
 fn completion_answers_at_every_position() {
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/");
-    for file in ["sales.bgo", "core.bgo", "errors/syntax.bgo"] {
+    for file in [
+        "sales.bgo",
+        "core.bgo",
+        "errors/syntax.bgo",
+        "errors/patterns.bgo",
+    ] {
         let program = std::fs::read_to_string(format!("{root}{file}")).unwrap();
         let mut messages = Vec::new();
         let cuts = (0..=program.len()).filter(|cut| program.is_char_boundary(*cut));

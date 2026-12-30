@@ -1,0 +1,52 @@
+let n = 5
+let limit = 10
+let text = "open"
+let maybe: int? = 3
+let time = @2026-05-01T10:00
+type Point = { x: int, y: string?, z: { a: bool } }
+let p: Point = { x: 1, y: null, z: { a: true } }
+
+// A name takes every value. It does not compare with a variable or a column of that name.
+let _1 = match n { limit => 1, _ => 2 }
+let _2 = match n { 1 => 1, x => x, _ => 2 }
+let _3 = match text { open => 1, closed => 2 }
+let _4 = from_rows([{ a: 1, b: 2 }]) |> derive(c = match a { b => 1, _ => 2 })
+let _5 = match n { x | 2 => 1, _ => 2 }
+let _6 = match p { { x: a, z: { a } } => a, _ => false }
+// Naming a value by the name that it has is not a mistake.
+let _7 = from_rows([{ a: maybe }]) |> derive(c = match a { null => 0, a => a + 1 }, d = match a { a => a + 1 })
+
+// What the patterns above have taken.
+let _8 = match n { 1 => 1, 2 | 1 => 2, _ => 3 }
+let _9 = match n { 1 to 5 => 1, 3 => 2, 5 to 7 => 3, 2 to 6 => 4, _ => 5 }
+let _10 = match n { < 0 => 1, >= 0 => 2, 7 => 3 }
+let _11 = match p { { x: 1 } => 1, { x: > 1 } => 2, { x: 1 to 9, z: { a: true } } => 3, _ => 4 }
+let _12 = match n { 1 if n > limit => 1, 1 => 2, 1 if n < limit => 3, _ => 4 }
+
+// What no pattern takes.
+let _13 = match n { < 0 => 1, 0 => 2, 1 to 9 => 3, > 10 => 4 }
+let _14 = match maybe { < 0 => 1, >= 0 => 2 }
+let _15 = match n { 1 => 1, 2 => 2 }
+let _16 = match text { "a" if n > 1 => 1, < "a" => 1, > "a" => 2 }
+let _17 = match text { "a" => 1, "b" => 2 }
+let _18 = match 1.5 { < 0 => 1, 0 to 1.5 => 2 }
+let _19 = match 1.5d { < 1.5d => 1, > 2.25d => 2 }
+let _20 = match time { < @2026-01-01 => 1, > @2026-01-01 => 2 }
+let _21 = match @2026-01-01 { <= @2026-01-31 => 1, >= @2026-02-02 => 2 }
+let _22 = match p { { x: 1 } => 1, { y: "a" } => 2, { x: > 1 } => 3 }
+let _23 = match p { { y: null } => 1, { z: { a: true } } => 2 }
+let _24 = match n { x if x > 1 => 1 }
+
+// What a value cannot be.
+let _25 = match n { null => 1, "a" => 2, 1.5 => 3, _ => 4 }
+let _26 = match n { 5 to 1 => 1, > "a" => 2, _ => 4 }
+let _27 = match true { > false => 1, _ => 2 }
+let _28 = match n { { x: 1 } => 1, _ => 2 }
+let _29 = match p { { q: 1 } => 1, { x: 1, x: 2 } => 2, { z: { a: 1 } } => 3, _ => 4 }
+let _30 = match time { @2026-01-01 to @2026-01-31 => 1, _ => 2 }
+let _31 = match [1] { _ => 1 }
+
+// A guard is a condition, and the names of the pattern are known in its arm alone.
+let _32 = match n { x if x + 1 => 1, _ => 2 }
+let _33 = match maybe { x if x > 1 => 1, _ => 2 }
+let _34 = match n { 1 => x, x if y => x, _ => x }

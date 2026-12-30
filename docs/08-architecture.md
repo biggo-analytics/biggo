@@ -73,9 +73,9 @@ The **parser** (`parser.rs`) is recursive descent for statements and a Pratt par
   numbers.
 - **Error recovery**: on a syntax error, the parser skips to the start of the next statement and
   continues, so it reports several errors in one pass.
-- **Limits**: 256 levels of nesting, and 10,000 links in one chain, such as the terms of a sum or the
-  arms of a `match`, so that strange input cannot overflow the stack. The passes after the parser
-  recurse along such a chain, which is why the threads that they run on have large stacks.
+- **Limits**: 256 levels of nesting, and 10,000 links in one chain, such as the terms of a sum or
+  the patterns of a `match`, so that strange input cannot overflow the stack. The passes after the
+  parser recurse along such a chain, which is why the threads that they run on have large stacks.
 - **What other languages write**, such as `&&`, `<>`, `'text'`, `SELECT` or a block after `:`, is
   recognized in the lexer, in `advice` in the parser and by its name in `foreign.rs`, and the message
   says how biggo writes it.
@@ -104,6 +104,10 @@ The main mechanisms (`check.rs`):
 - `coerce(expr, type)` inserts a conversion node when the conversion loses no information.
 - A lambda gets the types of its parameters from the context (`FnHint`) passed down from the place
   where it is written.
+- A `match` becomes a chain of `if`s (`matches.rs`). `cover.rs` works out which values the arms
+  leave: the values of a type are whole numbers there, in the order of `<`, and a set of them is a
+  list of ranges. So an arm that is missing is an error, with a value that it would take, a pattern
+  that nothing is left for is another, and a name below the arm of null is known not to be null.
 - A statement that only gives a value is an error (`unused.rs`), because nothing would use the value.
 - For a name that means nothing where it stands, `names.rs` looks for the one that was probably meant:
   among the columns, the variables, the built-in functions, and what other languages call them.
@@ -138,7 +142,7 @@ into things that already exist:
 
 | What you write | What the checker builds |
 | --- | --- |
-| `match x { a => p, _ => q }` | `if x == a { p } else { q }` (the value of `x` is kept in a temporary variable) |
+| `match x { a => p, 1 to 5 => q, n if n > 9 => r, _ => s }` | `if x == a { p } else if x >= 1 and x <= 5 { q } else if x > 9 { r } else { s }`. The value of `x` is kept in a temporary variable, and so is each field of a record that is written out. A name of a pattern stands for the expression that reads its value |
 | `f"{a}: {b}"` | `concat(a, ": ", b)`, for which none of the values can be null (`texts.rs`) |
 | `distinct()` | `group` by every column, then an `agg` with no aggregates |
 | `pivot(c, [v1, v2], sum(x))` | `agg(v1 = sum(if c == v1 { x } else { null }), v2 = ...)`. Below it, unless the call has `others`, is a filter that calls `listed`, a function of the engine that no program can call: it stops at a value that is not in the list |

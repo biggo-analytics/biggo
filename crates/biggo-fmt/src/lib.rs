@@ -4,8 +4,8 @@
 mod doc;
 
 use biggo_syntax::ast::{
-    Arg, Ast, BinaryOp, Expr, ExprId, MatchArm, Pattern, Stmt, StmtKind, TypeExpr, TypeKind,
-    UnaryOp,
+    Arg, Ast, BinaryOp, Expr, ExprId, MatchArm, Pattern, PatternKind, Stmt, StmtKind, TypeExpr,
+    TypeKind, UnaryOp,
 };
 use biggo_syntax::{Diagnostic, Interner, Span};
 
@@ -117,11 +117,12 @@ impl<'a> Formatter<'a> {
     /// The comment that follows `after` on the same line, as text for the end of that line.
     fn trailing_comment(&mut self, after: u32) -> Option<Doc> {
         let comment = self.peek_comment()?;
-        // Only what closes brackets may stand between: code there has its own claim on it.
+        // Only what closes brackets, or parts one item from the next, may stand between: code
+        // there has its own claim on it.
         let between = self.src.get(after as usize..comment.start as usize)?;
         if !between
             .chars()
-            .all(|c| matches!(c, ' ' | '\t' | ')' | ']' | '}' | ','))
+            .all(|c| matches!(c, ' ' | '\t' | ')' | ']' | '}' | ',' | '|'))
         {
             return None;
         }
@@ -681,22 +682,16 @@ impl<'a> Formatter<'a> {
 
     /// A `match`: its arms one per line, with the comments written among them.
     fn match_expr(&mut self, span: Span, scrutinee: ExprId, arms: &[MatchArm]) -> Doc {
-        let ast = self.ast;
         let head = concat([text("match "), self.expr(scrutinee, 0), text(" {")]);
         let mut lines = Vec::new();
         for arm in arms {
-            let start = match &arm.patterns[0] {
-                Pattern::Wildcard(span) => span.start,
-                Pattern::Value(value) => ast.span(*value).start,
-            };
             lines.push(Doc::HardLine);
-            lines.extend(self.own_line_comments(start));
-            let patterns = arm.patterns.iter().map(|pattern| match pattern {
-                Pattern::Wildcard(_) => text("_"),
-                Pattern::Value(value) => self.expr(*value, 0),
-            });
-            let patterns: Vec<Doc> = patterns.collect();
-            lines.push(join(patterns, || text(" | ")));
+            lines.extend(self.own_line_comments(arm.patterns[0].span.start));
+            lines.push(self.patterns(&arm.patterns));
+            if let Some(guard) = arm.guard {
+                lines.push(text(" if "));
+                lines.push(self.expr(guard, 0));
+            }
             lines.push(text(" => "));
             lines.push(self.expr(arm.body, 0));
             lines.extend(self.trailing_comment(self.extent(arm.body).1));
@@ -710,6 +705,56 @@ impl<'a> Formatter<'a> {
             lines.pop();
         }
         concat([head, indent(concat(lines)), Doc::HardLine, text("}")])
+    }
+
+    /// The patterns of an arm or of a field, each on a line of its own if they do not fit on
+    /// one.
+    fn patterns(&mut self, patterns: &[Pattern]) -> Doc {
+        let mut parts = Vec::with_capacity(patterns.len());
+        for (index, pattern) in patterns.iter().enumerate() {
+            if index > 0 {
+                parts.push(Doc::Line);
+                parts.extend(self.own_line_comments(pattern.span.start));
+                parts.push(text("| "));
+            }
+            parts.push(self.pattern(pattern));
+            if index + 1 < patterns.len() {
+                parts.extend(self.trailing_comment(pattern.span.end));
+            }
+        }
+        group(indent(concat(parts)))
+    }
+
+    fn pattern(&mut self, pattern: &Pattern) -> Doc {
+        match &pattern.kind {
+            PatternKind::Wildcard | PatternKind::Name(_) => text(self.text(pattern.span)),
+            PatternKind::Value(value) => self.expr(*value, 0),
+            PatternKind::Range(low, high) => {
+                concat([self.expr(*low, 0), text(" to "), self.expr(*high, 0)])
+            }
+            PatternKind::Compare(op, value) => {
+                concat([text(format!("{} ", op.symbol())), self.expr(*value, 0)])
+            }
+            PatternKind::Record(fields) => {
+                let end = |patterns: &[Pattern]| patterns.last().map(|pattern| pattern.span.end);
+                let spans: Vec<(u32, u32)> = fields
+                    .iter()
+                    .map(|field| {
+                        let name = field.name.span;
+                        (name.start, end(&field.patterns).unwrap_or(name.end))
+                    })
+                    .collect();
+                let fields = self.items(&spans, pattern.span.end - 1, |this, index| {
+                    let field = &fields[index];
+                    let name = text(this.text(field.name.span));
+                    match field.patterns.is_empty() {
+                        true => name,
+                        false => concat([name, text(": "), this.patterns(&field.patterns)]),
+                    }
+                });
+                self.list("{", fields, "}", true)
+            }
+        }
     }
 
     /// Where an expression starts and ends in the source, including any parentheses that the

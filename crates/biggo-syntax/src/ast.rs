@@ -185,19 +185,44 @@ pub struct LambdaParam {
     pub ty: Option<TypeExpr>,
 }
 
-/// `pattern | pattern => body`
+/// `pattern | pattern if guard => body`
 #[derive(Debug)]
 pub struct MatchArm {
+    /// One of them has to match; there is at least one.
     pub patterns: Vec<Pattern>,
+    pub guard: Option<ExprId>,
     pub body: ExprId,
 }
 
 #[derive(Debug)]
-pub enum Pattern {
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+}
+
+#[derive(Debug)]
+pub enum PatternKind {
     /// `_`, which matches anything.
-    Wildcard(Span),
+    Wildcard,
+    /// A name, which matches anything and stands for it in the guard and the body.
+    Name(Symbol),
     /// A literal to compare with.
     Value(ExprId),
+    /// `1 to 5`: the literals at both ends match too.
+    Range(ExprId, ExprId),
+    /// `< 5`, `<= 5`, `> 5` or `>= 5`, with a literal.
+    Compare(BinaryOp, ExprId),
+    /// `{ name: pattern, name }`: a record whose fields match.
+    Record(Vec<FieldPattern>),
+}
+
+/// `name: pattern | pattern` in the pattern of a record. `name` alone is short for
+/// `name: name`.
+#[derive(Debug)]
+pub struct FieldPattern {
+    pub name: Ident,
+    /// Empty where the name stands alone.
+    pub patterns: Vec<Pattern>,
 }
 
 /// A call argument, named when written as `name = value`.

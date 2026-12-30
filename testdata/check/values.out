@@ -100,7 +100,7 @@ error: a list cannot hold values of type fn(x: int) -> int
 21 | let fns = [fn(x: int) { x }]
    |           ^^^^^^^^^^^^^^^^^^
 
-error: this `match` does not cover every value; add a `_ => ...` arm
+error: this `match` does not cover every value, such as `2`; add a `_ => ...` arm
   --> check/values.bgo:23:7
    |
 23 | match 1 { 1 => "a" }
@@ -136,7 +136,7 @@ error: cannot match on a value of type list<int>
 28 | match [1] { _ => 1 }
    |       ^^^
 
-error: this `match` does not cover every value; add a `_ => ...` arm
+error: this `match` does not cover every value, such as `false`; add a `_ => ...` arm
   --> check/values.bgo:29:7
    |
 29 | match true { true => 1 }

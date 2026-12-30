@@ -233,7 +233,7 @@ impl Cx<'_> {
         }
         for frame in self.frames.iter().rev() {
             let locals = frame.scopes.iter().rev().flat_map(|scope| scope.iter());
-            names.extend(locals.map(|(name, ..)| self.text(*name)));
+            names.extend(locals.map(|local| self.text(local.name)));
             names.extend(frame.this.map(|(name, _)| self.text(name)));
         }
         let top = self.checker.scope.iter().rev();
@@ -250,8 +250,8 @@ impl Cx<'_> {
         }
         for frame in self.frames.iter().rev() {
             let locals = frame.scopes.iter().flatten();
-            let functions = locals.filter(|(_, _, ty)| matches!(ty, Type::Fn(_)));
-            names.extend(functions.map(|(name, ..)| self.text(*name)));
+            let functions = locals.filter(|local| matches!(local.ty, Type::Fn(_)));
+            names.extend(functions.map(|local| self.text(local.name)));
             names.extend(frame.this.map(|(name, _)| self.text(name)));
         }
         let top = self.checker.scope.iter().rev();

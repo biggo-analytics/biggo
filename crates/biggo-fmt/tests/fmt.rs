@@ -237,6 +237,42 @@ fn match_records_and_maps() {
 }
 
 #[test]
+fn patterns_of_a_match() {
+    check(
+        "match n{1 to 5=>1,-3   to-1=>2,<  0| >=100=>3,x if x>50   and x<60=>x,_=>4}",
+        "match n {\n  1 to 5 => 1\n  -3 to -1 => 2\n  < 0 | >= 100 => 3\n  \
+         x if x > 50 and x < 60 => x\n  _ => 4\n}\n",
+    );
+    check(
+        "match r{{a:1|2,b}=>b,{ a:{c:null},}=>2,{`d e`:n}if n>1=>n,_=>3}",
+        "match r {\n  { a: 1 | 2, b } => b\n  { a: { c: null } } => 2\n  \
+         { `d e`: n } if n > 1 => n\n  _ => 3\n}\n",
+    );
+    // Patterns that do not fit on a line stand below one another.
+    let long =
+        ["north", "south", "east", "west", "centre"].map(|name| format!("\"{name} region\""));
+    check(
+        &format!("match s {{ {} => 1, _ => 2 }}", long.join("|")),
+        &format!("match s {{\n  {} => 1\n  _ => 2\n}}\n", long.join(" | ")),
+    );
+    let longer = [&long[..], &long[..]].concat();
+    check(
+        &format!("match s {{ {} => 1, _ => 2 }}", longer.join("|")),
+        &format!(
+            "match s {{\n  {} => 1\n  _ => 2\n}}\n",
+            longer.join("\n    | ")
+        ),
+    );
+    // Comments stay where they are.
+    check(
+        "match s {\n  // the first\n  \"a\" // one\n  | \"b\" => 1 // two\n  \
+         // the rest\n  _ => 2 }",
+        "match s {\n  // the first\n  \"a\"  // one\n    | \"b\" => 1  // two\n  \
+         // the rest\n  _ => 2\n}\n",
+    );
+}
+
+#[test]
 fn a_comment_after_a_call_stays_outside_it() {
     check(
         "let big=read(\"f.csv\")|>where(qty>5)   // large\n   |>group(region)",

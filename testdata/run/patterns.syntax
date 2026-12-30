@@ -1,0 +1,150 @@
+(fn size(qty: int) -> string
+  (block
+    (match qty
+      (arm (< 0) "returned")
+      (arm 0 "none")
+      (arm (to 1 9) "small")
+      (arm (>= 10) "large"))))
+(call print (call map (list (- 1) 0 1 9 10) size))
+(fn next(n: int?) -> int (block (match n (arm null 0) (arm n (+ n 1)))))
+(call print (call next null) (call next 41))
+(fn unasked() -> bool (block (call fail "nobody asks for this")))
+(fn kind(n: int) -> string
+  (block
+    (match n
+      (arm 0 "zero")
+      (arm x (if (and (== (% x 2) 0) (> x 100))) (text "" x ", large and even"))
+      (arm (< 10) 20 (if (> n 5)) "from 6 to 9, or 20")
+      (arm (> 1000) (if (call unasked)) "never")
+      (arm x (call to_string x)))))
+(call print (call map (list 0 102 7 20 3 31) kind))
+(fn float(x: float?) -> string
+  (block
+    (match x
+      (arm (< 0) "less")
+      (arm 0.0 "zero")
+      (arm (> 0.0) "more")
+      (arm null "null"))))
+(call print (call map (list (- 0.5) (- 0.0) 0.0 1e300 (/ 0.0 0.0) null) float))
+(fn price(x: decimal) -> string
+  (block
+    (match x
+      (arm (< 0.01d) "free")
+      (arm (to 0.01d 9.99d) "low")
+      (arm 10 "ten")
+      (arm _ "high"))))
+(call print (call map (list 0d 0.01d 9.99d 9.995d 10d 10.000001d) price))
+(fn letter(s: string) -> string
+  (block
+    (match s
+      (arm "" "empty")
+      (arm (< "m") "a to l")
+      (arm (to "m" "z") "m to z")
+      (arm s (text "after: " s "")))))
+(call print (call map (list "" "apple" "lz" "m" "z" "zoo" "é") letter))
+(fn season(day: date) -> string
+  (block
+    (match day
+      (arm (to @2026-01-01 @2026-03-31) "Q1")
+      (arm (to @2026-04-01 @2026-06-30) "Q2")
+      (arm (>= @2026-07-01) "later")
+      (arm (< @2026-01-01) "before"))))
+(call print
+  (call map (list @2025-12-31 @2026-03-31 @2026-04-01 @2027-01-01) season))
+(fn shift(time: datetime) -> string
+  (block
+    (match time
+      (arm (< @2026-01-01T06:00:00) "night")
+      (arm (to @2026-01-01T06:00:00 @2026-01-01T13:59:59.999999) "early")
+      (arm _ "late"))))
+(call print
+  (call shift @2026-01-01T05:59:59)
+  (call shift @2026-01-01T06:00:00)
+  (call shift @2026-01-01T14:00:00))
+(fn waited(time: duration?) -> string
+  (block
+    (match time
+      (arm null "no")
+      (arm d (if (< d (call minutes 5))) "short")
+      (arm d (text "" d "")))))
+(call print
+  (call waited null)
+  (call waited (call minutes 4))
+  (call waited (call hours 2)))
+(type Order {id: int, region: string?, ship: {days: int, express: bool}?})
+(fn route(order: Order?) -> string
+  (block
+    (match order
+      (arm null "nothing")
+      (arm (record (id: (<= 0))) "invalid")
+      (arm (record (region: null)) "ask")
+      (arm (record (region: "north" "south") (ship: null)) "by land")
+      (arm
+        (record (region: "north") (ship: (record (express: true) (days:))))
+        (text "fast, " days " days"))
+      (arm
+        (record (region:) (ship: (record (days: d))))
+        (if (> d 5))
+        (text "slowly to " region ""))
+      (arm (record (id:) (region:)) (text "" id " to " region "")))))
+(let fast (record (days: 2) (express: true)))
+(let slow (record (days: 9) (express: false)))
+(call print (call route null))
+(call print (call route (record (id: 0) (region: null) (ship: null))))
+(call print (call route (record (id: 1) (region: null) (ship: fast))))
+(call print (call route (record (id: 1) (region: "south") (ship: null))))
+(call print (call route (record (id: 1) (region: "north") (ship: fast))))
+(call print (call route (record (id: 1) (region: "east") (ship: slow))))
+(call print (call route (record (id: 1) (region: "north") (ship: slow))))
+(call print
+  (call route
+    (record
+      (id: 1)
+      (region: "north")
+      (ship: (record (days: 1) (express: false))))))
+(call print (call route (record (id: 7) (region: "east") (ship: null))))
+(fn fizz(n: int) -> string
+  (block
+    (match
+      (record (three: (% n 3)) (five: (% n 5)))
+      (arm (record (three: 0) (five: 0)) "fizzbuzz")
+      (arm (record (three: 0)) "fizz")
+      (arm (record (five: 0)) "buzz")
+      (arm _ (call to_string n)))))
+(call print (call join (call map (call range 1 16) fizz) " "))
+(let total
+  (match
+    (record (a: 1) (b: (record (c: 2))))
+    (arm (record (b: (record (c: 5)))) 0)
+    (arm
+      (record (a:) (b: (record (c: (> 1)))))
+      (if (== a 1))
+      (call fold (list 1 2) 0 (lambda (sum, x) (block (+ sum (* x a))))))
+    (arm all (. (. all b) c))))
+(let picked
+  (match
+    (record (a: 5) (b: (record (c: 2))))
+    (arm (record (a: 1)) 0)
+    (arm all (+ (* (. all a) 10) (. (. all b) c)))))
+(call print total picked)
+(fn loud(n: int) -> int (block (call print "computed") n))
+(call print
+  (match
+    (call loud 3)
+    (arm 1 "one")
+    (arm 2 "two")
+    (arm (to 3 5) "three to five")
+    (arm _ "more")))
+(call print
+  (match
+    (record (a: (call loud 1)) (b: (call loud 2)))
+    (arm (record (a: 2)) "two")
+    (arm (record (a:) (b:)) (text "" a " and " b ""))))
+(let to 5)
+(call print (match to (arm (to 1 4) 0) (arm to to)))
+(let none: Order? null)
+(call print
+  (call is_null none)
+  (call is_null (call first (list (list 1))))
+  (call is_null
+    (call find (list (record (a: 1))) (lambda (r) (block (== (. r a) 2))))))

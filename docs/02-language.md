@@ -330,60 +330,152 @@ of the first arm that matches.
 ```biggo
 fn size(qty: int) -> string {
   match qty {
+    < 0 => "returned"
     0 => "none"
-    1 | 2 | 3 => "small"
-    -1 => "returned"
-    _ => "large"
+    1 | 2 | 3 => "a few"
+    4 to 99 => "many"
+    _ => "a lot"
   }
 }
-print(map([0, 2, 50, -1], size))
+print(map([0, 2, 50, -1, 500], size))
 ```
 
 ```text output
-["none", "small", "large", "returned"]
+["none", "a few", "many", "returned", "a lot"]
 ```
 
-- A pattern is a literal (number, string, bool, date, `null`) or `_`, which matches every value.
-- `a | b` means "matches `a` or `b`".
-- Arms are separated by a newline or `,`.
-- **It must cover every value**: there must be a final `_` arm, except for a `bool` that already has
-  both `true` and `false`.
-- The matched value is computed once, no matter how many arms there are.
+| Pattern | Matches |
+| --- | --- |
+| `5`, `"north"`, `true`, `@2026-01-01`, `null` | that value |
+| `1 to 9` | the values from 1 to 9, both of them included |
+| `< 5`, `<= 5`, `> 5`, `>= 5` | the values of which the comparison is true |
+| `_` | every value |
+| `n` | every value, which the arm can then call `n` |
+| `{ qty: 0, region }` | a record whose fields match; see below |
+| `1 \| 2` | what one of the patterns matches |
 
-A null value does not match any literal. It matches only the patterns `null` and `_`:
+Arms are separated by a newline or `,`. The matched value is computed once, no matter how many arms
+there are. Ranges and comparisons work on numbers, strings, dates and datetimes.
+
+**An arm has to be there for every value.** The checker looks at what the patterns take together, so
+that `_` is only needed when something is left:
+
+```biggo error
+fn grade(score: int) -> string {
+  match score { < 50 => "fail", 50 to 89 => "pass", > 90 => "excellent" }
+}
+```
+
+```text output
+error: this `match` does not cover every value, such as `90`; add a `_ => ...` arm
+ --> example.bgo:2:9
+  |
+2 |   match score { < 50 => "fail", 50 to 89 => "pass", > 90 => "excellent" }
+  |         ^^^^^
+```
+
+A pattern of which nothing is left is an error too, as in
+`match qty { 1 to 5 => "a", 3 => "b", ... }`.
+
+A null value does not match any literal, range or comparison. It matches only `null`, `_` and a
+name. Below an arm `null => ...`, a name stands for a value that is not null:
 
 ```biggo
 fn label(score: int?) -> string {
   match score {
     null => "no score"
     100 => "perfect"
-    _ => "scored"
+    n => f"{100 - n} points lost"
   }
 }
-let missing: int? = null
-print(label(missing), label(100), label(55))
-print(match true { true => "yes", false => "no" })
+print(label(null), label(100), label(55))
 ```
 
 ```text output
-no score perfect scored
-yes
+no score perfect 45 points lost
 ```
+
+### Conditions
+
+A condition can stand after the pattern. The arm is then only taken where the condition is true, and
+the arms below have to cover the values again:
+
+```biggo
+fn packs(qty: int) -> string {
+  match qty {
+    0 => "none"
+    n if n % 12 == 0 => f"{div(n, 12)} dozen"
+    n => f"{n} pieces"
+  }
+}
+print(map([0, 7, 24], packs))
+```
+
+```text output
+["none", "7 pieces", "2 dozen"]
+```
+
+A name in a pattern is always a new one. To compare with a variable, write a condition:
 
 ```biggo error
-let qty = 3
-print(match qty { 1 => "one", 2 => "two" })
+let limit = 10
+print(match 7 { limit => "at the limit", _ => "somewhere else" })
 ```
 
 ```text output
-error: this `match` does not cover every value; add a `_ => ...` arm
- --> example.bgo:2:13
+error: a name in a pattern stands for any value, and `limit` is a variable already; to compare with it write `x if x == limit`
+ --> example.bgo:2:17
   |
-2 | print(match qty { 1 => "one", 2 => "two" })
-  |             ^^^
+2 | print(match 7 { limit => "at the limit", _ => "somewhere else" })
+  |                 ^^^^^
 ```
 
-You can also use `match` in column expressions. See
+### Records in patterns
+
+`{ field: pattern }` matches a record whose field matches. A field by itself, as in `{ days }`,
+gives the arm the value of the field under its own name. Fields that the pattern leaves out can be
+anything.
+
+```biggo
+type Order = { region: string, express: bool, days: int? }
+fn delivery(order: Order) -> string {
+  match order {
+    { days: null } => "not known yet"
+    { region: "north" | "south", express: true } => "tomorrow"
+    { express: true, days: d } => f"in {div(d, 2)} days"
+    { days } => f"in {days} days"
+  }
+}
+print(delivery({ region: "north", express: true, days: 6 }))
+print(delivery({ region: "east", express: true, days: 6 }))
+print(delivery({ region: "east", express: false, days: 6 }))
+```
+
+```text output
+tomorrow
+in 3 days
+in 6 days
+```
+
+A record that is written out right after `match` compares several values at once:
+
+```biggo
+fn fizzbuzz(n: int) -> string {
+  match { three: n % 3, five: n % 5 } {
+    { three: 0, five: 0 } => "fizzbuzz"
+    { three: 0 } => "fizz"
+    { five: 0 } => "buzz"
+    _ => to_string(n)
+  }
+}
+print(join(map(range(1, 16), fizzbuzz), " "))
+```
+
+```text output
+1 2 fizz 4 buzz fizz 7 8 fizz buzz 11 fizz 13 14 fizzbuzz
+```
+
+You can also use `match` in column expressions, with all of these patterns. See
 [Working with tables](04-tables.md#column-expressions).
 
 ## block

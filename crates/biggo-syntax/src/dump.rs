@@ -1,4 +1,6 @@
-use crate::ast::{Ast, Expr, ExprId, Pattern, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp};
+use crate::ast::{
+    Ast, Expr, ExprId, Pattern, PatternKind, Stmt, StmtKind, TypeExpr, TypeKind, UnaryOp,
+};
 use crate::intern::{Interner, Symbol};
 use crate::scalar;
 
@@ -238,14 +240,9 @@ impl Dumper<'_> {
             }
             Expr::Match { scrutinee, arms } => {
                 let arms = arms.iter().map(|arm| {
-                    let patterns = arm.patterns.iter().map(|pattern| match pattern {
-                        Pattern::Wildcard(_) => atom("_"),
-                        Pattern::Value(value) => self.expr(*value),
-                    });
-                    list(
-                        "arm",
-                        patterns.chain([self.expr(arm.body)]).collect::<Vec<_>>(),
-                    )
+                    let guard = arm.guard.map(|guard| list("if", [self.expr(guard)]));
+                    let patterns = arm.patterns.iter().map(|pattern| self.pattern(pattern));
+                    list("arm", patterns.chain(guard).chain([self.expr(arm.body)]))
                 });
                 list(
                     "match",
@@ -253,6 +250,23 @@ impl Dumper<'_> {
                         .chain(arms)
                         .collect::<Vec<_>>(),
                 )
+            }
+        }
+    }
+
+    fn pattern(&self, pattern: &Pattern) -> Sexp {
+        match &pattern.kind {
+            PatternKind::Wildcard => atom("_"),
+            PatternKind::Name(name) => atom(self.name(*name)),
+            PatternKind::Value(value) => self.expr(*value),
+            PatternKind::Range(low, high) => list("to", [self.expr(*low), self.expr(*high)]),
+            PatternKind::Compare(op, value) => list(op.symbol(), [self.expr(*value)]),
+            PatternKind::Record(fields) => {
+                let fields = fields.iter().map(|field| {
+                    let patterns = field.patterns.iter().map(|pattern| self.pattern(pattern));
+                    list(&format!("{}:", self.name(field.name.name)), patterns)
+                });
+                list("record", fields)
             }
         }
     }

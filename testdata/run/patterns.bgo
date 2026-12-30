@@ -1,0 +1,168 @@
+// Ranges hold both ends, and an arm is needed for every value there is.
+fn size(qty: int) -> string {
+  match qty {
+    < 0 => "returned"
+    0 => "none"
+    1 to 9 => "small"
+    >= 10 => "large"
+  }
+}
+print(map([-1, 0, 1, 9, 10], size))
+
+// A name stands for the value. Below the arm that takes null it is no longer one.
+fn next(n: int?) -> int {
+  match n {
+    null => 0
+    n => n + 1
+  }
+}
+print(next(null), next(41))
+
+// A guard is tried where the pattern matches, and the arms below take what it leaves.
+fn unasked() -> bool { fail("nobody asks for this") }
+fn kind(n: int) -> string {
+  match n {
+    0 => "zero"
+    x if x % 2 == 0 and x > 100 => f"{x}, large and even"
+    < 10 | 20 if n > 5 => "from 6 to 9, or 20"
+    > 1000 if unasked() => "never"
+    x => to_string(x)
+  }
+}
+print(map([0, 102, 7, 20, 3, 31], kind))
+
+// Every type that has an order: numbers, strings, dates and times.
+fn float(x: float?) -> string {
+  match x {
+    < 0 => "less"
+    0.0 => "zero"
+    > 0.0 => "more"
+    null => "null"
+  }
+}
+print(map([-0.5, -0.0, 0.0, 1e300, 0.0 / 0.0, null], float))
+fn price(x: decimal) -> string {
+  match x {
+    < 0.01d => "free"
+    0.01d to 9.99d => "low"
+    10 => "ten"
+    _ => "high"
+  }
+}
+print(map([0d, 0.01d, 9.99d, 9.995d, 10d, 10.000001d], price))
+fn letter(s: string) -> string {
+  match s {
+    "" => "empty"
+    < "m" => "a to l"
+    "m" to "z" => "m to z"
+    s => f"after: {s}"
+  }
+}
+print(map(["", "apple", "lz", "m", "z", "zoo", "é"], letter))
+fn season(day: date) -> string {
+  match day {
+    @2026-01-01 to @2026-03-31 => "Q1"
+    @2026-04-01 to @2026-06-30 => "Q2"
+    >= @2026-07-01 => "later"
+    < @2026-01-01 => "before"
+  }
+}
+print(map([@2025-12-31, @2026-03-31, @2026-04-01, @2027-01-01], season))
+fn shift(time: datetime) -> string {
+  match time {
+    < @2026-01-01T06:00 => "night"
+    @2026-01-01T06:00 to @2026-01-01T13:59:59.999999 => "early"
+    _ => "late"
+  }
+}
+print(shift(@2026-01-01T05:59:59), shift(@2026-01-01T06:00), shift(@2026-01-01T14:00))
+// A length of time has no literal, and a guard takes its place.
+fn waited(time: duration?) -> string {
+  match time {
+    null => "no"
+    d if d < minutes(5) => "short"
+    d => f"{d}"
+  }
+}
+print(waited(null), waited(minutes(4)), waited(hours(2)))
+
+// The fields of a record. One that the pattern does not name can be anything.
+type Order = { id: int, region: string?, ship: { days: int, express: bool }? }
+fn route(order: Order?) -> string {
+  match order {
+    null => "nothing"
+    { id: <= 0 } => "invalid"
+    { region: null } => "ask"
+    { region: "north" | "south", ship: null } => "by land"
+    { region: "north", ship: { express: true, days } } => f"fast, {days} days"
+    { region, ship: { days: d } } if d > 5 => f"slowly to {region}"
+    { id, region } => f"{id} to {region}"
+  }
+}
+let fast = { days: 2, express: true }
+let slow = { days: 9, express: false }
+print(route(null))
+print(route({ id: 0, region: null, ship: null }))
+print(route({ id: 1, region: null, ship: fast }))
+print(route({ id: 1, region: "south", ship: null }))
+print(route({ id: 1, region: "north", ship: fast }))
+print(route({ id: 1, region: "east", ship: slow }))
+print(route({ id: 1, region: "north", ship: slow }))
+print(route({ id: 1, region: "north", ship: { days: 1, express: false } }))
+print(route({ id: 7, region: "east", ship: null }))
+
+// Several values at once, as a record that is written out.
+fn fizz(n: int) -> string {
+  match { three: n % 3, five: n % 5 } {
+    { three: 0, five: 0 } => "fizzbuzz"
+    { three: 0 } => "fizz"
+    { five: 0 } => "buzz"
+    _ => to_string(n)
+  }
+}
+print(join(map(range(1, 16), fizz), " "))
+
+// The whole record has a name too, and a function finds the names of the arm it is in.
+let total = match { a: 1, b: { c: 2 } } {
+  { b: { c: 5 } } => 0
+  { a, b: { c: > 1 } } if a == 1 => fold([1, 2], 0, fn(sum, x) { sum + x * a })
+  all => all.b.c
+}
+let picked = match { a: 5, b: { c: 2 } } {
+  { a: 1 } => 0
+  all => all.a * 10 + all.b.c
+}
+print(total, picked)
+
+// The value is computed once.
+fn loud(n: int) -> int {
+  print("computed")
+  n
+}
+print(
+  match loud(3) {
+    1 => "one"
+    2 => "two"
+    3 to 5 => "three to five"
+    _ => "more"
+  },
+)
+print(
+  match { a: loud(1), b: loud(2) } {
+    { a: 2 } => "two"
+    { a, b } => f"{a} and {b}"
+  },
+)
+
+// `to` is a name everywhere else.
+let to = 5
+print(
+  match to {
+    1 to 4 => 0
+    to => to
+  },
+)
+
+// `is_null` can be asked of a record and a list as well.
+let none: Order? = null
+print(is_null(none), is_null(first([[1]])), is_null(find([{ a: 1 }], fn(r) { r.a == 2 })))
