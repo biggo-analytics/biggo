@@ -554,7 +554,7 @@ pub(crate) fn open(scan: &Scan) -> Result<File> {
 
 /// The bytes of a file: the file itself, mapped into memory, or a copy.
 pub(crate) enum Text {
-    Mapped(Mapped),
+    Mapped(Box<Mapped>),
     Held(Vec<u8>),
 }
 
@@ -574,7 +574,7 @@ impl Text {
             && known.len() > 0
             && let Some(mapped) = Mapped::of(&file, known).map_err(fail)?
         {
-            return Ok(Text::Mapped(mapped));
+            return Ok(Text::Mapped(Box::new(mapped)));
         }
         let mut held = Vec::new();
         file.read_to_end(&mut held).map_err(fail)?;

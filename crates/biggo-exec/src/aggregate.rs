@@ -1100,7 +1100,7 @@ impl Acc {
             }
             Acc::Mean { sums, counts } => {
                 let means = sums.into_iter().zip(counts);
-                let means = means.map(|(sum, count)| (count > 0).then(|| sum / count as f64));
+                let means = means.map(|(sum, count)| (count > 0).then_some(sum / count as f64));
                 Arc::new(means.collect::<Float64Array>())
             }
             Acc::ExactMean {
@@ -1125,7 +1125,7 @@ impl Acc {
                 let root = matches!(func, AggFn::Stddev | AggFn::StddevPop);
                 let spreads = squares.into_iter().zip(counts).map(|(squares, count)| {
                     let divisor = if population { count } else { count - 1.0 };
-                    let variance = (divisor > 0.0).then(|| squares / divisor)?;
+                    let variance = (divisor > 0.0).then_some(squares / divisor)?;
                     Some(if root { variance.sqrt() } else { variance })
                 });
                 Arc::new(spreads.collect::<Float64Array>())

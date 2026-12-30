@@ -15,7 +15,7 @@ file has the commands, the overall shape, and what that page leaves out.
 cargo run -q -p biggo-cli -- run FILE.bgo        # likewise check, explain, parse, fmt; run -e 'print(1 + 1)'
 cargo test --no-fail-fast -- --skip survives_    # everything but the two slow robustness tests
 cargo test --no-fail-fast                        # everything, as CI runs it
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings   # CI has the newest stable Rust, and its lints
 cargo fmt --all --check
 python3 editors/vscode/sync-builtins.py          # after adding a built-in name; CI fails if it changes a file
 ```
