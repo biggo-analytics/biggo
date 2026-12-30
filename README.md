@@ -53,8 +53,9 @@ read_csv<Sale>("docs/data/sales.csv")
   `decimal` for money, `datetime` and `duration` for time, regular expressions, and program
   arguments.
 - **Reads and writes several formats.** CSV (any delimiter, encodings such as TIS-620, files
-  with titles or without a header), Excel, Parquet, JSON, SQLite, PostgreSQL and MySQL, and many
-  files at once by a pattern.
+  with titles or without a header, numbers and dates such as `1.234,50` and `31/12/2569`), Excel,
+  Parquet, JSON, SQLite, PostgreSQL and MySQL, many files at once by a pattern, files packed with
+  gzip or Zstandard, and standard input and output.
   `biggo infer` writes the row type of a file for you.
 - **All the tools in one executable.** A runner, a REPL, a formatter, a test runner, a language
   server, and a builder of standalone executables. A VS Code extension is in this repository.
@@ -264,7 +265,7 @@ spots are in [Performance](docs/09-performance.md).
 | [The language](docs/02-language.md) | Syntax, variables, functions, lambdas, `if`, `match`, lists, records, maps, `import` |
 | [The type system](docs/03-types.md) | Every type, nullable types, conversions, type inference |
 | [Working with tables](docs/04-tables.md) | `where` `select` `group` `agg` `join` `window` `pivot`, statistics and more |
-| [Data sources](docs/05-data-sources.md) | CSV, Excel, Parquet, JSON, SQLite, PostgreSQL, MySQL, many files at once |
+| [Data sources](docs/05-data-sources.md) | CSV, Excel, Parquet, JSON, SQLite, PostgreSQL, MySQL, many files at once, packed files, standard input and output |
 | [Built-in reference](docs/06-builtins.md) | Every built-in function |
 | [Tools](docs/07-tools.md) | Every command, `biggo test`, the formatter, editors |
 | [Architecture](docs/08-architecture.md) | How the compiler and the engine work, and how to add a feature |
@@ -329,7 +330,7 @@ every function and feature that is planned, with its priority.
 | Goal | Built | Still to come |
 | --- | --- | --- |
 | 0.2: the standard library | Math, safe conversion, dates, aggregates, window functions, sampling, lists, number formatting; CI and prebuilt executables | `recode` for codes and labels, `cut` for ranges, values written inside strings, subtotals |
-| 0.3: data in and out | `biggo infer`, Excel, many files by a pattern, PostgreSQL and MySQL, time zones, Markdown and HTML output | Compressed files, appending, standard input, `where` as a part of the SQL |
+| 0.3: data in and out | `biggo infer`, Excel, many files by a pattern, PostgreSQL and MySQL, time zones, numbers and dates in the form a file has them, packed files, appending, standard input and output, Markdown and HTML output | `where` as a part of the SQL, fields inside JSON objects |
 | 0.4: a language with more reuse | Functions of the program on columns, and over any table that has the columns they name; defaults for parameters | Generic functions, `import ... as`, a fuller `match` |
 | 0.5: a faster engine, and data larger than memory | Readers of its own for CSV and JSON, faster keys for `group` and `join`, results made a batch at a time | Queries that run as pipelines, a parallel `join`, a memory limit, spilling to disk |
 | 1.0: stable | | A frozen language, fuzzing, random queries compared with DuckDB |

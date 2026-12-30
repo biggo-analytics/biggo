@@ -1,6 +1,7 @@
 //! Turns columns of text into columns of values: what the readers of CSV files, workbooks and
 //! database servers have in common. A text is read as `biggo_plan::read` says.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -11,7 +12,7 @@ use arrow::array::{
 };
 use arrow::buffer::{Buffer, NullBuffer, OffsetBuffer, ScalarBuffer};
 use biggo_plan::read::{self, Read, Unread};
-use biggo_plan::{DataType, Field, Quoted, Scalar, Zone};
+use biggo_plan::{DataType, Field, Quoted, Scalar, Spelling, Zone};
 
 use crate::convert::decimals;
 use crate::{Error, Result};
@@ -106,6 +107,14 @@ pub(crate) fn shortened(text: &str) -> String {
 /// The first row of a column with something wrong in it, and what that is.
 pub(crate) type Bad = (usize, Fault);
 
+/// The values of a column that cannot be read, where that does not stop the query: they are
+/// null.
+#[derive(Default)]
+pub(crate) struct Lost {
+    pub(crate) count: usize,
+    pub(crate) first: Option<Bad>,
+}
+
 /// How the texts of a source are read as values, for each type.
 pub(crate) trait Notation {
     fn int(&self, text: &str) -> Read<i64>;
@@ -126,6 +135,37 @@ pub(crate) trait Notation {
 /// Values are written as they are, without marks around them: `biggo_plan::read` says how.
 pub(crate) struct Plainly {
     pub(crate) zone: Option<Zone>,
+}
+
+/// They are too, but their numbers or dates have the forms that the program named.
+pub(crate) struct Spelled<'s>(pub(crate) &'s Spelling);
+
+impl Notation for Spelled<'_> {
+    fn int(&self, text: &str) -> Read<i64> {
+        self.0.int(text)
+    }
+    fn float(&self, text: &str) -> Read<f64> {
+        self.0.float(text)
+    }
+    fn decimal(&self, text: &str) -> Read<i128> {
+        self.0.decimal(text)
+    }
+    fn boolean(&self, text: &str) -> Read<bool> {
+        read::boolean(text)
+    }
+    fn date(&self, text: &str) -> Read<i32> {
+        self.0.date(text)
+    }
+    fn datetime(&self, text: &str) -> Read<i64> {
+        self.0.datetime(text)
+    }
+    fn duration(&self, text: &str) -> Read<i64> {
+        self.0.duration(text)
+    }
+    fn string(&self, text: &str, bytes: &mut Vec<u8>) -> Read<()> {
+        bytes.extend_from_slice(text.as_bytes());
+        Ok(())
+    }
 }
 
 impl Notation for Plainly {
@@ -156,7 +196,9 @@ impl Notation for Plainly {
     }
 }
 
-/// Reads the texts of a column in the rows `rows` as values of the type of `field`.
+/// Reads the texts of a column in the rows `rows` as values of the type of `field`. If there is
+/// a `lost`, a value that cannot be read is null where the column can hold one, and is noted
+/// there.
 pub(crate) fn column<T: Texts, N: Notation>(
     texts: &T,
     rows: Range<usize>,
@@ -164,13 +206,16 @@ pub(crate) fn column<T: Texts, N: Notation>(
     field: &Field,
     nulls: Nulls,
     notation: &N,
+    lost: Option<&mut Lost>,
 ) -> std::result::Result<ArrayRef, Bad> {
+    let required = !field.ty.nullable;
     let from = Column {
         texts,
         rows,
         place,
         nulls,
-        required: !field.ty.nullable,
+        required,
+        lost: RefCell::new(lost.filter(|_| !required)),
     };
     Ok(match field.ty.dtype {
         DataType::Int => {
@@ -218,9 +263,29 @@ struct Column<'t, T> {
     place: usize,
     nulls: Nulls<'t>,
     required: bool,
+    lost: RefCell<Option<&'t mut Lost>>,
 }
 
 impl<T: Texts> Column<'_, T> {
+    /// Notes a value that cannot be read. It is an error, unless it is to be null.
+    fn unread(
+        &self,
+        row: usize,
+        text: &str,
+        why: Unread,
+        valid: &mut NullBufferBuilder,
+    ) -> std::result::Result<(), Bad> {
+        let bad = || (row, Fault::Unread(text.to_string(), why));
+        let mut lost = self.lost.borrow_mut();
+        let Some(lost) = lost.as_deref_mut() else {
+            return Err(bad());
+        };
+        lost.count += 1;
+        lost.first.get_or_insert_with(bad);
+        valid.append_null();
+        Ok(())
+    }
+
     /// Notes a missing value, which a column that cannot hold nulls does not have.
     fn missing(
         &self,
@@ -265,7 +330,10 @@ impl<T: Texts> Column<'_, T> {
                     self.missing(row, text, &mut valid)?;
                     values.push(V::default());
                 }
-                Err(why) => return Err((row, Fault::Unread(text.to_string(), why))),
+                Err(why) => {
+                    self.unread(row, text, why, &mut valid)?;
+                    values.push(V::default());
+                }
             }
         }
         Ok((values, valid.finish()))
@@ -279,11 +347,10 @@ impl<T: Texts> Column<'_, T> {
         ends.push(0);
         for row in self.rows.clone() {
             match self.texts.text(row, self.place) {
-                Some(text) if !self.nulls.has(text) => {
-                    let added = notation.string(text, &mut bytes);
-                    added.map_err(|why| (row, Fault::Unread(text.to_string(), why)))?;
-                    valid.append_non_null();
-                }
+                Some(text) if !self.nulls.has(text) => match notation.string(text, &mut bytes) {
+                    Ok(()) => valid.append_non_null(),
+                    Err(why) => self.unread(row, text, why, &mut valid)?,
+                },
                 text => self.missing(row, text.unwrap_or(""), &mut valid)?,
             }
             let Ok(end) = i32::try_from(bytes.len()) else {

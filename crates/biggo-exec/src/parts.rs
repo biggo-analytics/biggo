@@ -5,7 +5,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, BooleanArray, BooleanBufferBuilder, Int64Array, RecordBatch};
+use arrow::array::{ArrayRef, BooleanArray, BooleanBufferBuilder, Int64Array};
 use arrow::compute::FilterBuilder;
 use biggo_plan::{Field, Scan};
 use parquet::arrow::ProjectionMask;
@@ -17,7 +17,8 @@ use parquet::basic::Type;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::RowGroupMetaData;
 
-use crate::scan::{BATCH_ROWS, Piece, Pieces, Shape, changed, declared, watched};
+use crate::packed::not_packed;
+use crate::scan::{BATCH_ROWS, Batches, Piece, Pieces, Shape, changed, declared, watched};
 use crate::shared::Shared;
 use crate::{Error, Result, row_groups};
 
@@ -43,6 +44,9 @@ fn pieces_of(path: &Path, shape: &Arc<Shape>) -> Result<Pieces> {
     if source.changed() {
         return Err(changed(&shape.file));
     }
+    if metadata.is_err() {
+        not_packed(path, &shape.file)?;
+    }
     let metadata = metadata.map_err(unreadable(&shape.file))?;
     let fields = metadata.schema().fields().iter();
     let available: Vec<String> = fields.map(|field| field.name().clone()).collect();
@@ -63,7 +67,7 @@ fn pieces_of(path: &Path, shape: &Arc<Shape>) -> Result<Pieces> {
                 start,
                 rows: length.min(rows - start),
             };
-            Box::new(move |batches: &mut Vec<RecordBatch>| {
+            Box::new(move |batches: &mut Batches| {
                 let written = || part.source.changed();
                 watched(&part.shape.file, written, batches, |batches| {
                     part.decode(batches)
@@ -112,7 +116,7 @@ struct Part {
 }
 
 impl Part {
-    fn decode(&self, batches: &mut Vec<RecordBatch>) -> Result<()> {
+    fn decode(&self, batches: &mut Batches) -> Result<()> {
         let shape = &*self.shape;
         let fields = shape.read.fields.iter();
         let (asked, rest): (Vec<&Field>, Vec<&Field>) = fields.partition(|field| {
@@ -293,7 +297,7 @@ mod tests {
     use std::fs::File;
     use std::path::PathBuf;
 
-    use arrow::array::{AsArray, StringArray};
+    use arrow::array::{AsArray, RecordBatch, StringArray};
     use arrow::compute::concat_batches;
     use arrow::datatypes::Int64Type;
     use biggo_plan::{BinaryOp, ColType, DataType, Expr, ExprKind, Scalar};
@@ -337,7 +341,7 @@ mod tests {
         let shape = Arc::new(shape);
         let source = Shared::open(path, "x.parquet").unwrap();
         let metadata = ArrowReaderMetadata::load(&source, ArrowReaderOptions::new()).unwrap();
-        let mut batches = Vec::new();
+        let mut batches = Batches::default();
         for start in (0..ROWS).step_by(length) {
             let part = Part {
                 source: source.clone(),
@@ -350,10 +354,10 @@ mod tests {
             let done = part.decode(&mut batches);
             batches.retain(|batch| batch.num_rows() > 0);
             if done.is_err() {
-                return (batches, done);
+                return (batches.to_vec(), done);
             }
         }
-        (batches, Ok(()))
+        (batches.to_vec(), Ok(()))
     }
 
     /// The condition that `id` stands to `value` as `op` says.
@@ -419,7 +423,7 @@ mod tests {
         );
         let shape = Arc::new(shape);
         let sum = |pieces: Pieces| -> Result<i64> {
-            let mut batches = Vec::new();
+            let mut batches = Batches::default();
             for piece in pieces {
                 piece(&mut batches)?;
             }

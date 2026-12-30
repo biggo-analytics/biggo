@@ -1,0 +1,39 @@
+// Files that are packed with gzip or Zstandard are read as they are, and one whose name ends in
+// `.gz` or `.zst` is written packed.
+
+type Sale = { date: date, region: string, product: string, qty: int, price: float? }
+let sales = read_csv<Sale>("data/sales.csv")
+
+// The file was packed in two parts, by another program.
+let packed = read_csv<Sale>("data/sales.csv.gz")
+print(packed |> where(qty > 5) |> select(region, product, qty))
+assert_eq(packed, sales)
+
+type Item = { id: int, name: string, score: float? }
+print(read_json<Item>("data/items.json.gz"))
+print(read_json<{ id: int }>("data/events.json.zst") |> count())
+
+write_csv(sales, "out/packed/sales.csv.gz")
+write_csv(sales, "out/packed/sales.csv.zst")
+write_csv(sales, "out/packed/thai.csv.gz", delimiter = ";", encoding = "tis-620")
+write_json(sales, "out/packed/sales.json.gz")
+write_json(sales, "out/packed/sales.json.zst")
+assert_eq(read_csv<Sale>("out/packed/sales.csv.gz"), sales)
+assert_eq(read_csv<Sale>("out/packed/sales.csv.zst"), sales)
+assert_eq(read_csv<Sale>("out/packed/thai.csv.gz", delimiter = ";", encoding = "tis-620"), sales)
+assert_eq(read_json<Sale>("out/packed/sales.json.gz"), sales)
+assert_eq(read_json<Sale>("out/packed/sales.json.zst"), sales)
+
+// All of them at once, packed or not.
+type Hits = { region: string, qty: int, file: string }
+let all = read_csv<Hits>("out/packed/sales.csv.*", file_name = "file")
+print(all |> count_by(file) |> sort(file))
+
+// What is in a file says how it is packed, not its name.
+write_text(read_text("data/customers.csv"), "out/packed/plain.csv")
+print(read_csv<{ name: string }>("out/packed/plain.csv"))
+print(read_text("data/sales.csv.gz") == read_text("data/sales.csv"))
+
+// A file with no rows still names its columns.
+write_csv(sales |> where(false), "out/packed/none.csv.gz")
+print(read_text("out/packed/none.csv.gz"))

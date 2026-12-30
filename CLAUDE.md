@@ -94,7 +94,7 @@ code that both need for a single value (patterns, date formats, CSV options) is 
 Matches over `Plan`, `ExprKind` and the syntax tree are mostly exhaustive, so the compiler leads you
 through a new variant. It says nothing about these:
 
-- **Any new built-in name.** Run `biggo help NAME` first: there are about 240 (`biggo help --list`), and
+- **Any new built-in name.** Run `biggo help NAME` first: there are about 245 (`biggo help --list`), and
   it prints the names close to the one asked for. Unless the new one is a `ScalarFn`, `AggFn` or
   `WindowFn`, add it to `VERBS` (`verbs.rs`). Without that it works, but completion, the editor grammar
   and the tests do not know it, and a program can take its name. A window function also needs its entry
@@ -142,7 +142,10 @@ out). `pipelines.rs` does that with random programs.
   say whether another program wrote to it since, which `watched` turns into an error. Call a library
   that can panic at a damaged file inside `guarded`. Write files with `write_file`, which gives a file
   its name only once it is whole. Show paths with `shown_path`, which writes `/` on every system.
-- What a text means as a number, a date or a truth value is decided in one place, `biggo_plan::read`.
+- What a text means as a number, a date or a truth value is decided in one place, `biggo_plan::read`, or
+  in `biggo_plan::Spelling` where the call that reads it names another form.
+- A packed file is cut into the same pieces as the plain one (`cutter` in `csv.rs`, `parts` in `json.rs`),
+  so that both give the same digits. What a query has to say besides its rows goes into its `Notes`.
 
 ## Snapshots and documentation
 

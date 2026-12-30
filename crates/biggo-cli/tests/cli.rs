@@ -950,6 +950,266 @@ fn a_program_can_come_from_the_command_line_or_standard_input() {
     assert_eq!(code, Some(2));
 }
 
+/// Runs a program with these bytes on its standard input, in a folder of its own.
+fn run_on(folder: &Scratch, program: &str, stdin: &[u8]) -> (String, String, Option<i32>) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_biggo"))
+        .args(["run", "-e", program])
+        .current_dir(&folder.0)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A program that reads nothing may end before all of it is written.
+    let _ = child.stdin.take().unwrap().write_all(stdin);
+    let output = child.wait_with_output().unwrap();
+    let text = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap();
+    (
+        text(output.stdout),
+        text(output.stderr),
+        output.status.code(),
+    )
+}
+
+#[test]
+fn a_table_comes_in_through_standard_input_and_goes_out_through_standard_output() {
+    let folder = scratch("standard");
+    let run = |program: &str, stdin: &str| run_on(&folder, program, stdin.as_bytes());
+    let csv = "id,name\n1,Ann\n2,\"Bo, B\"\n3,Cy\n";
+    let rows = "read_csv<{ id: int, name: string }>(\"-\")";
+
+    // What is printed before a table comes before it, and what is printed after it, after.
+    let program = format!(
+        "let rows = {rows}\nprint(\"first\")\nwrite_csv(rows |> where(id > 1), \"-\")\n\
+         print(\"last\", count(rows))\n"
+    );
+    let done = run(&program, csv);
+    let expected = "first\nid,name\n2,\"Bo, B\"\n3,Cy\nlast 3\n";
+    assert_eq!(done, (expected.into(), String::new(), Some(0)));
+    let done = run(&format!("write_json({rows}, \"-\")"), csv);
+    let expected = "{\"id\":1,\"name\":\"Ann\"}\n{\"id\":2,\"name\":\"Bo, B\"}\n\
+                    {\"id\":3,\"name\":\"Cy\"}\n";
+    assert_eq!(done, (expected.into(), String::new(), Some(0)));
+    let program = "write_csv(read_json<{ id: int }>(\"-\"), \"-\", delimiter = \";\")\n\
+                   write_markdown(read_json<{ id: int }>(\"-\"), \"-\")\n\
+                   write_text(read_text(\"-\"), \"-\")\n";
+    let done = run(program, "{\"id\": 7}\n");
+    let expected = "id\n7\n| id |\n| ---: |\n| 7 |\n{\"id\": 7}\n";
+    assert_eq!(done, (expected.into(), String::new(), Some(0)));
+
+    // What is added to rows has no header, and a text is in the encoding that is named.
+    let program = format!(
+        "let rows = {rows}\nwrite_csv(rows |> take(1), \"-\")\n\
+         write_csv(rows |> where(id > 2), \"-\", append = true)\n\
+         write_csv(rows |> where(id > 9), \"-\", append = true)\n"
+    );
+    let done = run(&program, csv);
+    assert_eq!(
+        done,
+        ("id,name\n1,Ann\n3,Cy\n".into(), String::new(), Some(0))
+    );
+    let program = "write_text(\"\u{e01}\\n\", \"-\", encoding = \"tis-620\")";
+    let path = folder.join("text.bgo");
+    std::fs::write(&path, program).unwrap();
+    let done = Command::new(env!("CARGO_BIN_EXE_biggo"))
+        .arg("run")
+        .arg(&path)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(done.stdout, b"\xa1\n");
+    let (_, stderr, code) = run(&program.replace("tis-620", "windows-1252"), "");
+    assert!(
+        stderr.starts_with("error: 'ก' cannot be written as windows-1252\n"),
+        "{stderr}"
+    );
+    assert_eq!(code, Some(1));
+
+    // It may be packed, and in another encoding.
+    let sales = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/run/data/sales.csv.gz"
+    );
+    let program = "print(read_csv<{ qty: int }>(\"-\") |> count())";
+    let done = run_on(&folder, program, &std::fs::read(sales).unwrap());
+    assert_eq!(done, ("10\n".into(), String::new(), Some(0)));
+    let program = "print(read_csv<{ a: string }>(\"-\", encoding = \"tis-620\"))";
+    let (stdout, _, code) = run_on(&folder, program, b"a\n\xa1\n");
+    assert!(stdout.contains("| ก |"), "{stdout}");
+    assert_eq!(code, Some(0));
+
+    // Nothing at all is a table without columns.
+    let (_, stderr, code) = run(&format!("print({rows})"), "");
+    assert!(
+        stderr.starts_with("error: standard input is empty"),
+        "{stderr}"
+    );
+    assert_eq!(code, Some(1));
+    let (_, stderr, _) = run(&format!("print({rows})"), "id,name\n1,Ann\nx,Bo\n");
+    assert!(
+        stderr.starts_with("error: standard input, line 3: cannot read 'x' as an int"),
+        "{stderr}"
+    );
+
+    // A program that comes in there itself has no table there, and neither has the prompt.
+    let (_, stderr, code) = biggo(&["run", "-"], &format!("print({rows})\n"));
+    assert!(
+        stderr.starts_with(
+            "error: cannot read standard input: the program itself comes from there\n"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(code, Some(1));
+    let (_, stderr, _) = biggo(&["repl"], &format!("{rows}\n"));
+    assert!(
+        stderr.starts_with(
+            "error: cannot read standard input: what is typed here comes from there\n"
+        ),
+        "{stderr}"
+    );
+}
+
+/// Whoever reads a table from a program may have enough before its end, as `head` has.
+#[test]
+fn a_table_that_nobody_reads_to_its_end_is_no_mistake() {
+    let program = "write_csv(from_rows(map(range(0, 200000), fn(n) { { n: n } })), \"-\")\n\
+                   print(\"not reached\")\n";
+    let mut child = Command::new(env!("CARGO_BIN_EXE_biggo"))
+        .args(["run", "-e", program])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut start = [0; 6];
+    let mut stdout = child.stdout.take().unwrap();
+    stdout.read_exact(&mut start).unwrap();
+    drop(stdout);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(&start, b"n\n0\n1\n");
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// Values that are null because they cannot be read are counted, where the output of the program
+/// does not show it.
+#[test]
+fn a_note_says_how_many_values_could_not_be_read() {
+    let folder = scratch("notes");
+    let mut rows = String::from("id,n\n");
+    for id in 0..100_000 {
+        let n = match id {
+            70_000 | 90_000 => "none".to_string(),
+            _ => id.to_string(),
+        };
+        rows += &format!("{id},{n}\n");
+    }
+    std::fs::write(folder.0.join("t.csv"), rows).unwrap();
+    let source = "type Row = { id: int, n: int? }\n\
+                  let rows = read_csv<Row>(\"t.csv\", on_error = \"null\")\n";
+    let program = folder.0.join("all.bgo");
+    std::fs::write(
+        &program,
+        format!("{source}print(rows |> agg(n = count(n)))\n"),
+    )
+    .unwrap();
+    let one = run_with_threads(&program, "1");
+    assert_eq!(
+        one.0,
+        "+-------+\n|     n |\n+-------+\n| 99998 |\n+-------+\n"
+    );
+    assert_eq!(
+        one.1,
+        "note: null stands for 2 values that could not be read; the first: t.csv, line 70002: \
+         cannot read 'none' as an int for column `n`\n"
+    );
+    assert_eq!(one.2, Some(0));
+    assert_eq!(run_with_threads(&program, "8"), one);
+
+    // Two queries of the same file say it once, and a column that nobody asks for says nothing.
+    std::fs::write(
+        &program,
+        format!("{source}print(count(rows |> where(n > 5)), count(rows |> where(n > 6)))\n"),
+    )
+    .unwrap();
+    let (_, stderr, _) = run_with_threads(&program, "8");
+    assert_eq!(stderr.matches("note: ").count(), 1, "{stderr}");
+    std::fs::write(
+        &program,
+        format!("{source}print(rows |> agg(id = max(id)))\n"),
+    )
+    .unwrap();
+    let (_, stderr, _) = run_with_threads(&program, "8");
+    assert_eq!(stderr, "");
+}
+
+#[test]
+fn rows_are_added_to_a_file_all_or_none() {
+    let folder = scratch("adding");
+    let run = |program: &str| run_on(&folder, program, b"");
+    let log = folder.0.join("log.csv");
+    let original = "id,text\n1,one\n";
+    std::fs::write(&log, original).unwrap();
+    let names = || std::fs::read_dir(&folder.0).unwrap().count();
+
+    // A query that fails partway adds nothing, and leaves nothing behind.
+    let program = "let rows = from_rows(map(range(0, 100000), fn(n) { { n: n } }))\n\
+                   write_csv(rows |> select(id = n, text = to_string(1000 % (99999 - n))), \
+                   \"log.csv\", append = true)\n";
+    let (_, stderr, code) = run(program);
+    assert!(stderr.starts_with("error: division by zero"), "{stderr}");
+    assert_eq!(code, Some(1));
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), original);
+    assert_eq!(names(), 1);
+
+    // Neither do rows of another kind.
+    let add = |rows: &str, to: &str| {
+        let (_, stderr, code) = run(&format!(
+            "write_{to}(from_rows([{rows}]), {})",
+            match to {
+                "csv" => "\"log.csv\", append = true",
+                "json" => "\"log.json\", append = true",
+                _ => "\"log.db\", \"log\", append = true",
+            }
+        ));
+        let first = stderr.lines().next().unwrap_or_default().to_string();
+        (first, code)
+    };
+    assert_eq!(
+        add("{ text: \"two\", id: 2 }", "csv").0,
+        "error: cannot add to log.csv: its columns are id, text, and those of the table are text, \
+         id; `select` puts them in that order"
+    );
+    assert_eq!(
+        add("{ id: 2 }", "csv").0,
+        "error: cannot add to log.csv: its columns are id, text, and those of the table are id"
+    );
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), original);
+    assert_eq!(add("{ id: 2, text: \"two\" }", "csv").1, Some(0));
+    let expected = format!("{original}2,two\n");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), expected);
+
+    std::fs::write(folder.0.join("log.json"), "[{\"id\": 1}]").unwrap();
+    assert_eq!(
+        add("{ id: 2 }", "json").0,
+        "error: cannot add to log.json: it holds one array, and not an object on each line"
+    );
+    assert_eq!(add("{ id: 1, text: \"one\" }", "sql").1, Some(0));
+    assert_eq!(
+        add("{ id: 2, name: \"two\" }", "sql").0,
+        "error: cannot write log.db: the table `log` has no column `name`; its columns are id, text"
+    );
+
+    // Rows cannot be put behind what is packed.
+    let (_, stderr, _) = run("write_csv(from_rows([{ id: 1 }]), \"a.csv.gz\")\n\
+         write_csv(from_rows([{ id: 2 }]), \"a.csv.gz\", append = true)\n");
+    assert!(
+        stderr.starts_with(
+            "error: cannot add to a.csv.gz: it is a packed file, which can only be written whole\n"
+        ),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn fmt_formats_standard_input_to_standard_output() {
     let (stdout, stderr, code) = biggo(&["fmt", "-"], "let  xs=[1,2 ,3]\nprint( xs )\n");
@@ -1397,27 +1657,28 @@ fn what_infer_says_of_a_column_reads_it() {
     let expected = "\
 // 2 files match, and the types are those that fit all of them
 // `note` is not in orders/2026-01.csv, and is left out
-// `paid` holds dates written like 13/01/2026: parse_date(paid, \"%d/%m/%Y\") reads them
-// `share` holds numbers written like 12.5%: parse_number(share) reads that one as 0.125
+// `paid` holds dates written like 13/01/2026: `date_format` says how they are read, that one \
+as 2026-01-13
+// `share` holds numbers written like 12.5%: `decimal` says how they are read, that one as 0.125
 // `open` holds truth values written like Yes: to_bool(open) reads them
 // `qty` is an int but for \"TBD\" in orders/2026-01.csv, line 3: \
 try_to_int(qty) makes null of that
 // \"N/A\" seems to stand for a missing value, and `nulls` names it
 type Orders = {
   id: int,
-  paid: string?,
-  share: string,
+  paid: date?,
+  share: float,
   open: string,
   qty: string,
 }
 
-let orders = read_csv<Orders>(\"orders/*.csv\", nulls = [\"N/A\"])
+let orders = read_csv<Orders>(\"orders/*.csv\", nulls = [\"N/A\"], decimal = \".\", \
+date_format = \"%d/%m/%Y\")
 ";
     assert_eq!((program.as_str(), stderr.as_str()), (expected, ""));
     let calls = "\
 orders
-  |> derive(paid = parse_date(paid, \"%d/%m/%Y\"), share = parse_number(share),
-            open = to_bool(open), qty = try_to_int(qty))
+  |> derive(open = to_bool(open), qty = try_to_int(qty))
   |> agg(last = max(paid), share = sum(share), open = count_if(open), qty = sum(qty))
   |> print()
 ";
@@ -1425,6 +1686,38 @@ orders
     assert_eq!(stderr, "");
     assert!(
         stdout.contains("| 2026-02-14 | 1.155 |    1 |  20 |"),
+        "{stdout}"
+    );
+
+    // The call names one form of dates, and one of numbers. The function that reads a column with
+    // another form is named, and so is that for one with a word in it.
+    let mixed = "a;b;c;d;e\n31/12/2569;1.234,50;12-31-2026;1.200;07/2026\n01/02/2569;(3);\
+                 11-30-2026;7;soon\n";
+    std::fs::write(dir.join("mixed.csv"), mixed).unwrap();
+    let (program, _) = run(&["infer", "mixed.csv"]);
+    let expected = "\
+// `a` holds dates written like 31/12/2569: `date_format` says how they are read, that one \
+as 2026-12-31
+// `b` holds numbers written like 1.234,50: `decimal` says how they are read, that one as 1234.5
+// `c` holds dates written like 12-31-2026: parse_date(c, \"%m-%d-%Y\") reads them
+// `d` holds numbers written like 1.200: `decimal` says how they are read, that one as 1200
+type Mixed = {
+  a: date,
+  b: float,
+  c: string,
+  d: int,
+  e: string,
+}
+
+let mixed = read_csv<Mixed>(\"mixed.csv\", delimiter = \";\", decimal = \",\", \
+date_format = \"%d/%m/%Y\", era = \"buddhist\")
+";
+    assert_eq!(program, expected);
+    let calls = "print(mixed |> derive(c = parse_date(c, \"%m-%d-%Y\")) |> agg(a = max(a), b = sum(b), c = max(c), d = sum(d)))";
+    let (stdout, stderr) = run(&["run", "-e", &format!("{program}{calls}")]);
+    assert_eq!(stderr, "");
+    assert!(
+        stdout.contains("| 2026-12-31 | 1231.5 | 2026-12-31 | 1207 |"),
         "{stdout}"
     );
 
@@ -1574,6 +1867,14 @@ print(read_sql<Made>(db, "select count(*) as n, 'x' || 'y' as label, 12345678901
 // A table is replaced whole, and one that is read can be the one that is written.
 write_sql(back |> where(id > 1), db, "public.biggo_test_people")
 print(read_sql<{ id: int }>(db, "select id from biggo_test_people") |> count())
+
+// Rows are added to a table that is there, whatever the order of its columns, and to one that is
+// not there yet.
+write_sql(back |> derive(id = id + 10) |> select(name, id, paid), db, "biggo_test_people", append = true)
+write_sql(from_rows([{ a: 1 }]), db, "biggo_test_added", append = true)
+type Short = { id: int, name: string, paid: decimal, ok: bool? }
+print(read_sql<Short>(db, "select * from biggo_test_people order by id"))
+print(read_sql<{ a: int }>(db, "select a from biggo_test_added") |> distinct(a))
 print(read_sql<{ nope: int }>(db, "select id from biggo_test_people"))
 "#;
     let output = Command::new(env!("CARGO_BIN_EXE_biggo"))
@@ -1600,6 +1901,17 @@ print(read_sql<{ nope: int }>(db, "select id from biggo_test_people"))
 | 2 | xy    | 12345678901234567890.123456 | 2026-01-05T09:30:00 | null |
 +---+-------+-----------------------------+---------------------+------+
 1
++----+-------+----------+-------+
+| id | name  |     paid | ok    |
++----+-------+----------+-------+
+|  2 | สมหญิง | 0.000001 | false |
+| 12 | สมหญิง | 0.000001 | null  |
++----+-------+----------+-------+
++---+
+| a |
++---+
+| 1 |
++---+
 ";
     assert_eq!(stdout, expected, "{stderr}");
     // The address is named without its password.
@@ -1689,6 +2001,14 @@ print(read_sql<Made>(db, "select count(*) as n, concat('x', 'y') as label, cast(
 // A table is replaced whole, and one that is read can be the one that is written.
 write_sql(back |> where(id > 1), db, "biggo_test_people")
 print(read_sql<{ id: int }>(db, "select id from biggo_test_people") |> count())
+
+// Rows are added to a table that is there, whatever the order of its columns, and to one that is
+// not there yet.
+write_sql(back |> derive(id = id + 10) |> select(name, id, paid), db, "biggo_test_people", append = true)
+write_sql(from_rows([{ a: 1 }]), db, "biggo_test_added", append = true)
+type Short = { id: int, name: string, paid: decimal, ok: bool? }
+print(read_sql<Short>(db, "select * from biggo_test_people order by id"))
+print(read_sql<{ a: int }>(db, "select a from biggo_test_added") |> distinct(a))
 print(read_sql<{ nope: int }>(db, "select id from biggo_test_people"))
 "#;
     let output = Command::new(env!("CARGO_BIN_EXE_biggo"))
@@ -1714,6 +2034,17 @@ print(read_sql<{ nope: int }>(db, "select id from biggo_test_people"))
 | 2 | xy    | 1234567890123.123456 | null |
 +---+-------+----------------------+------+
 1
++----+-------+----------+-------+
+| id | name  |     paid | ok    |
++----+-------+----------+-------+
+|  2 | สมหญิง | 0.000001 | false |
+| 12 | สมหญิง | 0.000001 | null  |
++----+-------+----------+-------+
++---+
+| a |
++---+
+| 1 |
++---+
 ";
     assert_eq!(stdout, expected, "{stderr}");
     let shown = biggo_plan::source::server(&address).unwrap().unwrap().shown;

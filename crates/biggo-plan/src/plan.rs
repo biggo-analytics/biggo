@@ -1,13 +1,14 @@
 use std::any::Any;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::csv::{CsvOptions, ReadOptions};
+use crate::dates::{Era, Pattern};
 use crate::expr::{AggCall, Expr, SortKey, WindowCall};
 use crate::schema::{ColType, Field, Scalar, Schema};
 use crate::zone::Zone;
-use crate::{Name, Quoted, shown_path, source};
+use crate::{Name, Quoted, shown_path, source, text};
 
 /// A query: a tree of relational operators, each producing a table from its inputs. Plans are
 /// immutable and shared, so one table value can feed several pipelines.
@@ -107,6 +108,46 @@ impl Format {
             Format::Mysql => "mysql",
         }
     }
+
+    /// The function that reads it.
+    pub fn reader(self) -> &'static str {
+        match self {
+            Format::Csv => "read_csv",
+            Format::Parquet => "read_parquet",
+            Format::Json => "read_json",
+            Format::Excel => "read_excel",
+            Format::Sqlite | Format::Postgres | Format::Mysql => "read_sql",
+        }
+    }
+
+    /// Whether a file of this format is text, which is read from its start to its end.
+    pub fn is_text(self) -> bool {
+        matches!(self, Format::Csv | Format::Json)
+    }
+}
+
+/// What queries have to say besides their rows, for the person who runs the program.
+#[derive(Clone, Debug, Default)]
+pub struct Notes(Arc<Mutex<Vec<String>>>);
+
+impl Notes {
+    fn list(&self) -> MutexGuard<'_, Vec<String>> {
+        // Whoever failed while holding the list left it whole.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a note, unless it is there already: a program may use a table more than once.
+    pub fn add(&self, note: String) {
+        let mut notes = self.list();
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
+    }
+
+    /// The notes since this was last asked.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.list())
+    }
 }
 
 /// Reads a file. Rows that fail `filters` are dropped, and only the columns of `schema` are
@@ -131,6 +172,8 @@ pub struct Scan {
     pub filters: Vec<Expr>,
     /// Stop after producing this many rows.
     pub limit: Option<usize>,
+    /// Takes note of the values that were not read.
+    pub notes: Notes,
 }
 
 impl Scan {
@@ -321,12 +364,14 @@ pub enum TableOp {
 impl TableOp {
     /// Builds the plan node. `base_dir` is the directory that relative file paths start from,
     /// and `source` the number that errors name the text by that the operation is written in.
+    /// What the query has to say besides its rows goes to `notes`.
     pub fn build(
         &self,
         mut inputs: Vec<Arc<Plan>>,
         params: &[Scalar],
         base_dir: &Path,
         source: u32,
+        notes: &Notes,
     ) -> Result<Plan, String> {
         let bind = |expr: &Expr| expr.bind(params, source);
         let bind_named = |columns: &[(Arc<str>, Expr)]| -> Vec<(Arc<str>, Expr)> {
@@ -356,20 +401,21 @@ impl TableOp {
                 file_column,
                 options,
             } => {
-                let text = |index: usize, what: &str| match params.get(index) {
+                let words = |index: usize, what: &str| match params.get(index) {
                     Some(Scalar::Str(text)) => Ok(text.clone()),
                     _ => Err(format!("{what} must be a string")),
                 };
-                let path = text(0, "the file path")?;
+                let path = words(0, "the file path")?;
                 let mut query = None;
                 let mut csv = CsvOptions::default();
                 let mut read = ReadOptions {
                     file_column: file_column.clone(),
                     ..ReadOptions::default()
                 };
+                let (mut date, mut datetime, mut era) = (None, None, Era::Common);
                 let mut given = params.iter().skip(1);
                 if *format == Format::Sqlite {
-                    query = Some(text(1, "the query")?);
+                    query = Some(words(1, "the query")?);
                     given.next();
                 }
                 for (name, value) in options.iter().zip(given) {
@@ -397,10 +443,30 @@ impl TableOp {
                         }
                         ("sheet", Scalar::Str(name)) => read.sheet = Some(name.clone()),
                         ("range", Scalar::Str(cells)) => read.range = Some(cells.clone()),
-                        ("zone", Scalar::Str(name)) => read.zone = Some(Zone::named(name)?),
+                        ("zone", Scalar::Str(name)) => {
+                            read.spelling.zone = Some(Zone::named(name)?);
+                        }
+                        ("decimal", Scalar::Str(mark)) => {
+                            read.spelling.decimal = Some(text::decimal_mark(mark)?);
+                        }
+                        ("date_format", Scalar::Str(form)) => date = Some(form),
+                        ("datetime_format", Scalar::Str(form)) => datetime = Some(form),
+                        ("era", Scalar::Str(name)) => era = Era::named(name)?,
+                        ("on_error", Scalar::Str(what)) => {
+                            read.lenient = ReadOptions::lenient(what)?;
+                        }
                         (name, _) => return Err(format!("internal error: the option `{name}`")),
                     }
                 }
+                let form = |form: Option<&Arc<str>>, time: bool| -> Result<_, String> {
+                    let Some(form) = form else {
+                        return Ok(None);
+                    };
+                    let form = Pattern::new(form, era)?;
+                    form.reads(time).map(|()| Some(Arc::new(form)))
+                };
+                read.spelling.date = form(date, false)?;
+                read.spelling.datetime = form(datetime, true)?;
                 // `read_sql` reads a file, or a server when its source is the address of one.
                 // The address is shown without its password.
                 let server = match format {
@@ -416,6 +482,12 @@ impl TableOp {
                         PathBuf::from(server.address),
                         server.shown.into(),
                     ),
+                    None if *path == *source::STANDARD => {
+                        if !format.is_text() {
+                            return Err(source::not_from_stdin(format.reader()));
+                        }
+                        (*format, PathBuf::from(&*path), "standard input".into())
+                    }
                     None => (*format, base_dir.join(&*path), shown_path(&*path).into()),
                 };
                 Plan::Scan(Scan {
@@ -430,6 +502,7 @@ impl TableOp {
                     counted: false,
                     filters: Vec::new(),
                     limit: None,
+                    notes: notes.clone(),
                 })
             }
             TableOp::Filter { predicate } => {

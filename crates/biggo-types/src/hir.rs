@@ -204,6 +204,13 @@ pub enum Builtin {
     Args,
     /// The value of an environment variable, or null if it is not set.
     Env,
+    /// Whether there is a file or a folder of this name.
+    Exists,
+    /// The paths of the files that match a pattern, as a list.
+    ListFiles,
+    /// The text of a file, and a file with a text in it.
+    ReadText,
+    WriteText,
     /// The pieces of a string between its separators, as a list.
     Split,
     /// The day the program started, and the moment it did.
@@ -230,6 +237,7 @@ impl Builtin {
                 | WriteMarkdown
                 | WriteHtml
                 | WriteSqlite
+                | WriteText
                 | Each
                 | Fail
                 | Assert

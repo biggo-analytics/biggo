@@ -7,7 +7,7 @@ use biggo_plan::read::{self, Unread};
 use biggo_plan::{ColType, DataType, Field, Name, Quoted, Zone};
 
 use crate::fields::shortened;
-use crate::written::{Written, has_digit};
+use crate::written::{Form, Style, Written, has_digit};
 
 /// The texts that people and programs often write for a missing value.
 const MARKS: [&str; 17] = [
@@ -106,7 +106,7 @@ fn compact_day(text: &str) -> Option<String> {
     Some(biggo_plan::Scalar::Date(day).to_string())
 }
 
-/// A text without a digit, how many rows have it, and where the first of them is.
+/// A text that differs from the others, how many rows have it, and where the first of them is.
 #[derive(Clone)]
 struct Word {
     text: String,
@@ -116,6 +116,20 @@ struct Word {
 
 /// More different words than this in a column are no slips.
 const FEW: usize = 3;
+
+/// Takes note of `rows` more rows with `text`. `false` if it is one more than there is room for.
+fn count(words: &mut Vec<Word>, text: &str, rows: usize, place: impl Fn() -> String) -> bool {
+    match words.iter().position(|word| word.text == text) {
+        Some(known) => words[known].rows += rows,
+        None if words.len() == FEW => return false,
+        None => words.push(Word {
+            text: text.to_string(),
+            rows,
+            place: place(),
+        }),
+    }
+    true
+}
 
 /// What is known of one column while its values are looked at.
 #[derive(Clone)]
@@ -134,8 +148,9 @@ pub(crate) struct Column {
     words: Vec<Word>,
     /// Whether there are more of them.
     wordy: bool,
-    /// Whether a text with a digit is there that no type reads as it is.
-    other: bool,
+    /// The same of the texts with a digit that no type reads as they are.
+    others: Vec<Word>,
+    many_others: bool,
     written: Written,
     /// Whether every value is a day written as in 20260131, and the first.
     compact: Option<Option<String>>,
@@ -164,7 +179,8 @@ impl Column {
             rows: 0,
             words: Vec::new(),
             wordy: false,
-            other: false,
+            others: Vec::new(),
+            many_others: false,
             written: Written::new(),
             compact: Some(None),
             zones: BTreeSet::new(),
@@ -198,25 +214,15 @@ impl Column {
             _ => self.written.see(text, kind_of(text) != DataType::Str),
         }
         match dtype {
-            DataType::Str if has_digit(text) => self.other = true,
-            DataType::Str => self.word(text, 1, place),
+            DataType::Str if has_digit(text) => {
+                self.many_others |= !count(&mut self.others, text, 1, place);
+            }
+            DataType::Str => self.wordy |= !count(&mut self.words, text, 1, place),
             DataType::DateTime => {
                 self.zones.extend(offset_of(text));
                 self.kind = self.kind.with(Kind::Of(dtype));
             }
             _ => self.kind = self.kind.with(Kind::Of(dtype)),
-        }
-    }
-
-    fn word(&mut self, text: &str, rows: usize, place: impl Fn() -> String) {
-        match self.words.iter().position(|word| word.text == text) {
-            Some(known) => self.words[known].rows += rows,
-            None if self.words.len() == FEW => self.wordy = true,
-            None => self.words.push(Word {
-                text: text.to_string(),
-                rows,
-                place: place(),
-            }),
         }
     }
 
@@ -226,11 +232,16 @@ impl Column {
         self.missing |= other.missing;
         self.marks.extend(other.marks.iter().cloned());
         self.rows += other.rows;
-        for word in &other.words {
-            self.word(&word.text, word.rows, || word.place.clone());
-        }
         self.wordy |= other.wordy;
-        self.other |= other.other;
+        self.many_others |= other.many_others;
+        for word in &other.words {
+            let place = || word.place.clone();
+            self.wordy |= !count(&mut self.words, &word.text, word.rows, place);
+        }
+        for word in &other.others {
+            let place = || word.place.clone();
+            self.many_others |= !count(&mut self.others, &word.text, word.rows, place);
+        }
         self.written.join(&other.written);
         let compact = self.compact.take().zip(other.compact.clone());
         self.compact = compact.map(|(first, others)| first.or(others));
@@ -239,17 +250,27 @@ impl Column {
 
     /// Has the places of its words name the file that they are in.
     pub(crate) fn name_places(&mut self, shown: &str) {
-        for word in &mut self.words {
+        for word in self.words.iter_mut().chain(&mut self.others) {
             word.place = format!("{shown}, {}", word.place);
         }
     }
 
     /// Whether nothing more is known of it than that it holds text.
     pub(crate) fn is_text(&self) -> bool {
-        self.rows > 0 && !self.settle(false).known
+        self.rows > 0 && !self.settle(false, &Forms::default()).known
     }
 
-    fn settle(&self, comma: bool) -> Settled {
+    /// Whether a type reads every value but the words as it is.
+    fn is_plain(&self) -> bool {
+        self.others.is_empty() && !matches!(self.kind, Kind::Of(DataType::Str))
+    }
+
+    /// How the values are written, if all of them may have one form that no type reads as it is.
+    fn formed(&self) -> Option<&Written> {
+        (!self.is_plain() && self.words.is_empty()).then_some(&self.written)
+    }
+
+    fn settle(&self, comma: bool, forms: &Forms) -> Settled {
         let name = &self.name;
         let text = |note: Option<String>| Settled {
             dtype: DataType::Str,
@@ -263,9 +284,15 @@ impl Column {
                 Name(name)
             )));
         }
+        if let Some((form, dtype)) = forms.reads(self) {
+            return Settled {
+                dtype,
+                note: Some(self.written.note_of_form(name, form)),
+                known: true,
+            };
+        }
         let dtype = self.kind.dtype();
-        // Whether a type reads every value but the words.
-        let plain = !self.other && !matches!(self.kind, Kind::Of(DataType::Str));
+        let plain = self.is_plain();
         if plain && self.words.is_empty() {
             let day = self.compact.as_ref().and_then(Option::as_ref);
             let day = day.filter(|_| dtype == DataType::Int);
@@ -275,9 +302,10 @@ impl Column {
                     compact_day(day).unwrap_or_default()
                 )
             });
+            let points = || self.written.note_of_points(name).filter(|_| comma);
             return Settled {
                 dtype,
-                note,
+                note: note.or_else(points),
                 known: self.kind != Kind::Unknown,
             };
         }
@@ -286,18 +314,26 @@ impl Column {
         if self.wordy || words * 3 > self.rows || (plain && self.kind == Kind::Unknown) {
             return text(None);
         }
-        let shown: Vec<String> = self
-            .words
-            .iter()
-            .map(|word| format!("{} in {}", Quoted(&shortened(&word.text)), word.place))
-            .collect();
-        let but = (!shown.is_empty()).then(|| shown.join(" and "));
-        if !plain {
-            return text(self.written.note(name, but.as_deref(), comma));
+        let but = |words: &[Word]| {
+            let shown = words.iter();
+            let shown =
+                shown.map(|word| format!("{} in {}", Quoted(&shortened(&word.text)), word.place));
+            (!words.is_empty()).then(|| shown.collect::<Vec<_>>().join(" and "))
+        };
+        if !plain && let Some(note) = self.written.note(name, but(&self.words).as_deref(), comma) {
+            return text(Some(note));
+        }
+        // So are a few texts with a digit, such as a day that no month has, but not where nearly
+        // every value would be such a text: those are codes.
+        let others: usize = self.others.iter().map(|word| word.rows).sum();
+        let of_a_type = !matches!(self.kind, Kind::Unknown | Kind::Of(DataType::Str));
+        if !of_a_type || self.many_others || (others > 0 && (others + words) * 3 > self.rows) {
+            return text(None);
         }
         let zone = self.zones.first();
         let zone = zone.map_or(String::new(), |zone| format!(", {}", Quoted(zone)));
-        text(but.map(|but| {
+        let odd = [&self.others[..], &self.words].concat();
+        text(but(&odd).map(|but| {
             format!(
                 "`{name}` is {} but for {but}: try_to_{}({}{zone}) makes null of that",
                 dtype.with_article(),
@@ -308,23 +344,99 @@ impl Column {
     }
 }
 
+/// The forms of dates and numbers that the call which reads a file names. There is one of each for
+/// all columns.
+#[derive(Debug, Default)]
+pub(crate) struct Forms {
+    pub(crate) date: Option<&'static Style>,
+    pub(crate) datetime: Option<&'static Style>,
+    pub(crate) decimal: Option<char>,
+}
+
+impl Forms {
+    /// The forms that the columns show. A file writes its dates and its numbers in one way, so a
+    /// column that can be read in one way only decides for the others.
+    fn of(columns: &[Column], comma: bool) -> Forms {
+        let plain = |dtype: DataType| {
+            let columns = columns.iter();
+            columns.filter(move |column| column.is_plain() && column.kind == Kind::Of(dtype))
+        };
+        let mut formed: Vec<&Written> = columns.iter().filter_map(Column::formed).collect();
+        formed.sort_by_key(|written| !written.has_one_mark());
+        let mut forms = Forms::default();
+        for form in formed.iter().filter_map(|written| written.form(comma)) {
+            match form {
+                Form::Dates(style) => {
+                    let known = [forms.date, forms.datetime];
+                    let one_era = known.iter().flatten().all(|known| known.era == style.era);
+                    let (known, dtype) = match style.pattern.is_of_whole_days() {
+                        true => (&mut forms.date, DataType::Date),
+                        false => (&mut forms.datetime, DataType::DateTime),
+                    };
+                    // Dates that are read as they are would not be any more.
+                    if known.is_none() && one_era && plain(dtype).next().is_none() {
+                        *known = Some(style);
+                    }
+                }
+                Form::Numbers { mark, .. } => {
+                    // With a comma before fractions, a point stands between thousands.
+                    let fits = |column: &Column| column.written.numbers(mark).is_some();
+                    let fits = mark == '.' || plain(DataType::Float).all(fits);
+                    if forms.decimal.is_none() && fits {
+                        forms.decimal = Some(mark);
+                    }
+                }
+            }
+        }
+        forms
+    }
+
+    /// Which of the forms the values of a column have, and the type that they are read as. `None`
+    /// if they are read as they are, or not at all.
+    fn reads(&self, column: &Column) -> Option<(Form, DataType)> {
+        let numbers = |written: &Written| match written.numbers(self.decimal?)? {
+            form @ Form::Numbers { whole: true, .. } => Some((form, DataType::Int)),
+            form => Some((form, DataType::Float)),
+        };
+        let Some(written) = column.formed() else {
+            let points = column.words.is_empty() && column.written.has_points();
+            let other = points && column.kind == Kind::Of(DataType::Float);
+            return numbers(&column.written).filter(|_| other && self.decimal == Some(','));
+        };
+        let dates = |style: Option<&'static Style>, dtype: DataType| {
+            let form = style.and_then(|style| written.dates(style));
+            form.map(|form| (form, dtype))
+        };
+        let days = dates(self.date, DataType::Date);
+        days.or_else(|| dates(self.datetime, DataType::DateTime))
+            .or_else(|| written.has_example().then(|| numbers(written)).flatten())
+    }
+}
+
 /// The columns of a file, or of several, as they are declared.
 #[derive(Default)]
 pub(crate) struct Declared {
     pub(crate) fields: Vec<Field>,
     /// The texts that stand for a missing value.
     pub(crate) nulls: Vec<String>,
+    pub(crate) forms: Forms,
 }
 
 /// Declares the columns, with notes on those that cannot be, and on those of which there is
 /// more to say: a row type cannot have a column without a name, or two of one name. `nulls` are
-/// the texts that are known to stand for a missing value.
+/// the texts that are known to stand for a missing value. `forms` says whether the call that
+/// reads the file can name the forms of dates and numbers.
 pub(crate) fn declare(
     columns: &[Column],
     comma: bool,
     nulls: &[String],
+    forms: bool,
     notes: &mut Vec<String>,
 ) -> Declared {
+    let forms = match forms {
+        true => Forms::of(columns, comma),
+        false => Forms::default(),
+    };
     let mut kept: Vec<(&Column, Settled)> = Vec::new();
     for (index, column) in columns.iter().enumerate() {
         if column.name.is_empty() {
@@ -336,7 +448,7 @@ pub(crate) fn declare(
                 column.name
             ));
         } else {
-            let mut settled = column.settle(comma);
+            let mut settled = column.settle(comma, &forms);
             notes.extend(settled.note.take());
             kept.push((column, settled));
         }
@@ -380,6 +492,7 @@ pub(crate) fn declare(
     Declared {
         fields: fields.collect(),
         nulls,
+        forms,
     }
 }
 
@@ -449,7 +562,7 @@ mod tests {
     /// The types of columns with these texts, the texts for null, and the notes.
     fn declared(columns: &[Column]) -> (Vec<String>, Vec<String>, Vec<String>) {
         let mut notes = Vec::new();
-        let declared = declare(columns, false, &[], &mut notes);
+        let declared = declare(columns, false, &[], false, &mut notes);
         let types = declared.fields.iter().map(|field| field.ty.to_string());
         (types.collect(), declared.nulls, notes)
     }
@@ -477,6 +590,86 @@ mod tests {
         );
     }
 
+    /// The types of columns with these texts, and the forms that a call names for them.
+    fn formed(columns: &[Column], comma: bool) -> (Vec<String>, String) {
+        let declared = declare(columns, comma, &[], true, &mut Vec::new());
+        let types = declared.fields.iter().map(|field| field.ty.to_string());
+        let form = |style: Option<&'static Style>| style.map_or("-", |style| style.pattern.text());
+        let Forms {
+            date,
+            datetime,
+            decimal,
+        } = &declared.forms;
+        let decimal = decimal.unwrap_or('-');
+        let forms = format!("{} {} {decimal}", form(*date), form(*datetime));
+        (types.collect(), forms)
+    }
+
+    #[test]
+    fn a_file_writes_its_dates_and_its_numbers_in_one_way() {
+        let day = column("day", &["31/12/2025", "13/06/2025"]);
+        let due = column("due", &["01/02/2025", "03/04/2025"]);
+        let iso = column("iso", &["2025-12-31"]);
+        let at = column("at", &["31/12/2025 10:30"]);
+        let thai = column("thai", &["31/12/2568"]);
+        let price = column("price", &["1,234.50", "3"]);
+        let count = column("count", &["1,000", "20"]);
+        let euro = column("euro", &["1.234,50", "3"]);
+        let share = column("share", &["12%", "7%"]);
+        let plain = column("plain", &["1.5", "2"]);
+
+        // A column that can be read in two ways follows one that cannot.
+        let columns = [due.clone(), day.clone(), at.clone()];
+        let (types, forms) = formed(&columns, false);
+        assert_eq!(types, ["date", "date", "datetime"]);
+        assert_eq!(forms, "%d/%m/%Y %d/%m/%Y %H:%M -");
+        let (types, forms) = formed(&[count.clone(), price.clone()], false);
+        assert_eq!(types, ["int", "float"]);
+        assert_eq!(forms, "- - .");
+        let (types, forms) = formed(&[count.clone(), share.clone(), euro.clone()], false);
+        assert_eq!(types, ["float", "float", "float"]);
+        assert_eq!(forms, "- - ,");
+        // On its own it stays text.
+        assert_eq!(formed(&[due, count], false).0, ["string", "string"]);
+
+        // What is read as it is has to stay so.
+        let (types, forms) = formed(&[iso, day.clone()], false);
+        assert_eq!(types, ["date", "string"]);
+        assert_eq!(forms, "- - -");
+        let (types, forms) = formed(&[plain.clone(), euro], false);
+        assert_eq!(types, ["float", "string"]);
+        assert_eq!(forms, "- - -");
+        assert_eq!(formed(&[plain, price], false).0, ["float", "float"]);
+        // A point that a type takes for the one before a fraction may be none.
+        let grouped = column("grouped", &["1.200", "7", "12.000"]);
+        let mixed = column("mixed", &["1.234,50", "0,5"]);
+        let (types, forms) = formed(&[grouped.clone(), mixed.clone()], true);
+        assert_eq!(types, ["int", "float"]);
+        assert_eq!(forms, "- - ,");
+        let notes = |columns: &[Column], comma| {
+            let mut notes = Vec::new();
+            declare(columns, comma, &[], true, &mut notes);
+            notes
+        };
+        assert_eq!(
+            notes(&[grouped.clone(), mixed], true)[0],
+            "`grouped` holds numbers written like 1.200: `decimal` says how they are read, that \
+             one as 1200"
+        );
+        assert_eq!(
+            notes(std::slice::from_ref(&grouped), true),
+            [
+                "`grouped` holds numbers that can be read in two ways, such as 1.200: that one is \
+              1.2, and with `decimal = \",\"` it is 1200"
+            ]
+        );
+        assert!(notes(&[grouped], false).is_empty());
+        // There is one calendar for all of the file.
+        let (types, forms) = formed(&[thai, day], false);
+        assert_eq!(types, ["date", "string"]);
+        assert_eq!(forms, "%d/%m/%Y - -");
+    }
+
     #[test]
     fn a_word_among_numbers_is_named() {
         let columns = [
@@ -486,11 +679,17 @@ mod tests {
             column("size", &["S", "M", "7"]),
             column("paid", &["Yes", "no", "YES"]),
             column("day", &["20250613", "20250614"]),
+            column("on", &["2025-06-13", "2025-02-30", "2025-06-15"]),
+            column("room", &["101", "102", "102b", "2a"]),
+            column("part", &["7", "8", "9", "9", "10-1", "TBD", "11", "12"]),
         ];
         let (types, nulls, notes) = declared(&columns);
         assert_eq!(
             types,
-            ["string", "string", "string", "string", "string", "int"]
+            [
+                "string", "string", "string", "string", "string", "int", "string", "string",
+                "string"
+            ]
         );
         assert!(nulls.is_empty());
         assert_eq!(
@@ -502,6 +701,9 @@ mod tests {
                 "`paid` holds truth values written like Yes: to_bool(paid) reads them",
                 "`day` holds numbers that look like days: \
                  declared as `date`, 20250613 is 2025-06-13",
+                "`on` is a date but for \"2025-02-30\" in line 3: try_to_date(on) makes null of that",
+                "`part` is an int but for \"10-1\" in line 6 and \"TBD\" in line 7: \
+                 try_to_int(part) makes null of that",
             ]
         );
     }

@@ -2,6 +2,44 @@
 
 What is new in each version, and what a program that was written for the one before may need.
 
+## Not released yet
+
+### New
+
+- [Numbers and dates in the form a file has them](docs/05-data-sources.md#numbers-and-dates-in-another-form):
+  `read_csv<Invoice>("invoices.csv", decimal = ",", date_format = "%d/%m/%Y")` reads `1.234,50 €` and
+  `31/12/2026` straight into `decimal` and `date` columns. `datetime_format` does the same for times,
+  and `era = "buddhist"` for Thai years. `read_json` and `read_excel` take these options too.
+  [`biggo infer`](docs/07-tools.md#biggo-infer) finds the form and writes it into the call, and the
+  message for a value that cannot be read names the option that would read it.
+- [`on_error = "null"`](docs/05-data-sources.md#values-that-cannot-be-read) makes null of a value that
+  cannot be read, in a column that can hold one. A note at the end of the program says how many there
+  are, and where the first is.
+- [Packed files](docs/05-data-sources.md#packed-files): CSV, JSON and text packed with gzip or Zstandard is
+  read like any other, and written packed if the name ends in `.gz` or `.zst`.
+- [`append = true`](docs/05-data-sources.md#adding-to-a-file) in `write_csv`, `write_json` and
+  `write_sql` adds the rows to what is there: all of them, or none.
+- [Standard input and output](docs/05-data-sources.md#standard-input-and-standard-output):
+  `read_csv<T>("-")` and `write_csv(t, "-")`, so that a program can stand between others.
+- [`exists`, `list_files`, `read_text` and `write_text`](docs/05-data-sources.md#files-as-values) work with
+  files as values.
+- `parse_number` reads an amount whose currency stands outside of its parentheses: `(1,200.00) €`.
+
+### Changed
+
+- The four new functions take their names away from a program that declares a function called `exists`,
+  `list_files`, `read_text` or `write_text`.
+- A pattern that cannot read any date, such as `"dd/mm/yyyy"` or `"%d/%m"`, is an error in `parse_date` and
+  its like before the program runs. It used to be one for each value, or null in `try_parse_date`.
+- `%y` with `era = "buddhist"` reads two digits as a year from 2500 to 2599: `69` is 2569, which is 2026.
+- `write_csv` and `write_json` work on all cores, and write a large table more than twice as fast.
+- `biggo infer` names the few values of a column that do not fit its type, and their place.
+
+### Repaired
+
+- `biggo fmt` keeps a function that is the only argument of a call on the line of the call. It used to
+  lay it out in one way, and the next time in the other.
+
 ## 0.3.0
 
 31 December 2026.

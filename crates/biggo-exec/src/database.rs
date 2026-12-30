@@ -14,14 +14,15 @@ use arrow::csv::WriterBuilder;
 use arrow::datatypes::DataType as ArrowType;
 use biggo_plan::read::{self, Unread};
 use biggo_plan::source::Server;
-use biggo_plan::{DataType, Format, Plan, Scalar, Scan, Zone};
+use biggo_plan::{DataType, Format, Plan, Scalar, Scan, Schema, Zone};
 use mysql::prelude::Queryable;
 
 use crate::connect::{self, mysql_reason, postgres_reason as reason};
 use crate::csv::Table;
 use crate::fields::{Nulls, checked};
-use crate::scan::{Gathered, Piece, Pieces, Shape};
-use crate::{Error, Result, collect, expr, for_text_file, sql_name};
+use crate::scan::{Batches, Gathered, Piece, Pieces, Shape};
+use crate::write::for_text_file;
+use crate::{Error, Result, collect, expr, lacking, sql_name};
 
 /// How a null is written in the CSV that crosses the connection, so that it is not taken
 /// for an empty string: a text that no value is likely to be, between two characters that
@@ -54,7 +55,7 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     // The server can stop early only if no row is dropped here after it.
     let limit = scan.limit.filter(|_| scan.filters.is_empty());
     let shape = shape.clone();
-    let piece = move |batches: &mut Vec<RecordBatch>| {
+    let piece = move |batches: &mut Batches| {
         let shown = &shape.file;
         let fail = |err: postgres::Error| Error::new(format!("{shown}: {}", reason(&err)));
         let mut client = connect::postgres(&address, shown)?;
@@ -92,6 +93,7 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
             width: columns.len(),
             places: &places,
             nulls: Nulls::Only(NULL),
+            place: &|_| shown.clone(),
         };
         let lost = |err: io::Error| match err.get_ref().and_then(|err| err.downcast_ref()) {
             Some(err) => Error::new(format!("{shown}: {}", reason(err))),
@@ -103,10 +105,11 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     Ok(Box::new(std::iter::once(Box::new(piece) as Piece)))
 }
 
-/// Writes the rows of `plan` as a table of the database at `address`, in place of the table
-/// of that name if there is one. The table changes all at once, when every row is in it, or
-/// not at all. A decimal is stored as `numeric`, and a duration as its seconds.
-fn write_postgres(plan: &Arc<Plan>, server: &Server, table: &str) -> Result<()> {
+/// Writes the rows of `plan` as a table of the database at `address`. If there is one of that
+/// name, they are added to it if `adding`, and take its place otherwise. The table changes all at
+/// once, when every row is in it, or not at all. A decimal is stored as `numeric`, and a duration
+/// as its seconds.
+fn write_postgres(plan: &Arc<Plan>, server: &Server, table: &str, adding: bool) -> Result<()> {
     let shown = &server.shown;
     let fail = |err: postgres::Error| Error::new(format!("{shown}: {}", reason(&err)));
     let schema = plan.schema();
@@ -129,12 +132,37 @@ fn write_postgres(plan: &Arc<Plan>, server: &Server, table: &str) -> Result<()> 
 
     let mut client = connect::postgres(&server.address, shown)?;
     let mut change = client.transaction().map_err(fail)?;
-    let create = format!(
-        "DROP TABLE IF EXISTS {name}; CREATE TABLE {name} ({})",
-        columns.join(", ")
+    // The columns of the table of that name, if there is one.
+    let there = "SELECT attname::text FROM pg_attribute \
+                 WHERE attrelid = to_regclass($1::text) AND attnum > 0 AND NOT attisdropped \
+                 ORDER BY attnum";
+    let there: Vec<String> = match adding {
+        true => {
+            let rows = change.query(there, &[&name]).map_err(fail)?;
+            rows.iter().map(|row| row.get(0)).collect()
+        }
+        false => Vec::new(),
+    };
+    match there.is_empty() {
+        true => {
+            let create = format!(
+                "DROP TABLE IF EXISTS {name}; CREATE TABLE {name} ({})",
+                columns.join(", ")
+            );
+            change.batch_execute(&create).map_err(fail)?;
+        }
+        false => {
+            if let Some(message) = lacking(&there, &schema, table) {
+                return Err(Error::new(format!("{shown}: {message}")));
+            }
+        }
+    }
+    let names = schema.fields.iter().map(|field| sql_name(&field.name));
+    let names: Vec<String> = names.collect();
+    let copy = format!(
+        "COPY {name} ({}) FROM STDIN (FORMAT CSV, NULL '{NULL}')",
+        names.join(", ")
     );
-    change.batch_execute(&create).map_err(fail)?;
-    let copy = format!("COPY {name} FROM STDIN (FORMAT CSV, NULL '{NULL}')");
     let mut rows = change.copy_in(&copy).map_err(fail)?;
     {
         let mut writer = WriterBuilder::new()
@@ -169,7 +197,7 @@ pub(crate) fn mysql_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     };
     let address = scan.path.to_string_lossy().into_owned();
     let shape = shape.clone();
-    let piece = move |batches: &mut Vec<RecordBatch>| {
+    let piece = move |batches: &mut Batches| {
         let shown = &shape.file;
         let fail = |err: mysql::Error| Error::new(format!("{shown}: {}", mysql_reason(&err)));
         let mut connection = connect::mysql(&address, shown)?;
@@ -269,10 +297,49 @@ fn mysql_text(text: &str, plain_backslash: bool) -> String {
     mysql::Value::Bytes(text.as_bytes().to_vec()).as_sql(plain_backslash)
 }
 
-/// Writes the rows of `plan` as a table of a MySQL database, in place of the table of that
-/// name if there is one. The rows go into a new table, which takes the name when every row
-/// is in it: MySQL cannot undo the making of a table, but it can swap two names at once.
-fn write_mysql(plan: &Arc<Plan>, server: &Server, table: &str) -> Result<()> {
+/// Puts the rows of `batches` into a table of a MySQL database, whose name is written `name`.
+fn insert_mysql(
+    connection: &mut mysql::Conn,
+    name: &str,
+    schema: &Schema,
+    batches: &[RecordBatch],
+    fail: impl Fn(mysql::Error) -> Error,
+) -> Result<()> {
+    // The server says with each answer how it reads a backslash.
+    let plain_backslash = connection.no_backslash_escape();
+    let names = schema.fields.iter().map(|field| mysql_name(&field.name));
+    let names: Vec<String> = names.collect();
+    for batch in batches {
+        // A duration goes as its seconds, and everything else as it is written in text.
+        let batch = for_text_file(batch)?;
+        let texts: Result<Vec<ArrayRef>> = batch.columns().iter().map(expr::to_strings).collect();
+        let texts = texts?;
+        for start in (0..batch.num_rows()).step_by(INSERT_ROWS) {
+            let end = (start + INSERT_ROWS).min(batch.num_rows());
+            let mut insert = format!("INSERT INTO {name} ({}) VALUES ", names.join(", "));
+            for row in start..end {
+                insert.push_str(if row == start { "(" } else { ", (" });
+                for (index, column) in batch.columns().iter().enumerate() {
+                    if index > 0 {
+                        insert.push_str(", ");
+                    }
+                    let name = &schema.fields[index].name;
+                    let text = &texts[index];
+                    insert.push_str(&mysql_literal(column, text, row, name, plain_backslash)?);
+                }
+                insert.push(')');
+            }
+            connection.query_drop(&insert).map_err(&fail)?;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the rows of `plan` as a table of a MySQL database. If there is one of that name, they
+/// are added to it if `adding`: all of them, or none, where the table takes part in transactions.
+/// Otherwise they take its place. They go into a new table then, which takes the name when every
+/// row is in it: MySQL cannot undo the making of a table, but it can swap two names at once.
+fn write_mysql(plan: &Arc<Plan>, server: &Server, table: &str, adding: bool) -> Result<()> {
     let shown = &server.shown;
     let fail = |err: mysql::Error| Error::new(format!("{shown}: {}", mysql_reason(&err)));
     let schema = plan.schema();
@@ -297,45 +364,31 @@ fn write_mysql(plan: &Arc<Plan>, server: &Server, table: &str) -> Result<()> {
     let batches = collect(plan)?;
 
     let mut connection = connect::mysql(&server.address, shown)?;
+    let find = format!(
+        "SELECT column_name FROM information_schema.columns \
+         WHERE table_schema = DATABASE() AND table_name = {} ORDER BY ordinal_position",
+        mysql_text(table, connection.no_backslash_escape())
+    );
+    let there: Vec<String> = connection.query(&find).map_err(fail)?;
+    if adding && !there.is_empty() {
+        if let Some(message) = lacking(&there, &schema, table) {
+            return Err(Error::new(format!("{shown}: {message}")));
+        }
+        // If a row is refused, the connection ends without saying that all are in.
+        connection.query_drop("START TRANSACTION").map_err(fail)?;
+        insert_mysql(&mut connection, &name, &schema, &batches, fail)?;
+        return connection.query_drop("COMMIT").map_err(fail);
+    }
     let drop = format!("DROP TABLE IF EXISTS {next}, {last}");
     connection.query_drop(drop).map_err(fail)?;
     let create = format!("CREATE TABLE {next} ({})", columns.join(", "));
     connection.query_drop(create).map_err(fail)?;
-    // The server says with each answer how it reads a backslash.
-    let plain_backslash = connection.no_backslash_escape();
-    for batch in &batches {
-        // A duration goes as its seconds, and everything else as it is written in text.
-        let batch = for_text_file(batch)?;
-        let texts: Result<Vec<ArrayRef>> = batch.columns().iter().map(expr::to_strings).collect();
-        let texts = texts?;
-        for start in (0..batch.num_rows()).step_by(INSERT_ROWS) {
-            let end = (start + INSERT_ROWS).min(batch.num_rows());
-            let mut insert = format!("INSERT INTO {next} VALUES ");
-            for row in start..end {
-                insert.push_str(if row == start { "(" } else { ", (" });
-                for (index, column) in batch.columns().iter().enumerate() {
-                    if index > 0 {
-                        insert.push_str(", ");
-                    }
-                    let name = &schema.fields[index].name;
-                    let text = &texts[index];
-                    insert.push_str(&mysql_literal(column, text, row, name, plain_backslash)?);
-                }
-                insert.push(')');
-            }
-            connection.query_drop(&insert).map_err(fail)?;
-        }
-    }
+    insert_mysql(&mut connection, &next, &schema, &batches, fail)?;
     // The table of that name, if there is one, steps aside in the same moment.
-    let find = format!(
-        "SELECT 1 FROM information_schema.tables \
-         WHERE table_schema = DATABASE() AND table_name = {}",
-        mysql_text(table, plain_backslash)
-    );
-    let exists: Option<u8> = connection.query_first(find).map_err(fail)?;
-    let swap = match exists {
-        Some(_) => format!("RENAME TABLE {name} TO {last}, {next} TO {name}"),
-        None => format!("RENAME TABLE {next} TO {name}"),
+    let there: Vec<String> = connection.query(&find).map_err(fail)?;
+    let swap = match there.is_empty() {
+        false => format!("RENAME TABLE {name} TO {last}, {next} TO {name}"),
+        true => format!("RENAME TABLE {next} TO {name}"),
     };
     connection.query_drop(swap).map_err(fail)?;
     connection
@@ -343,12 +396,12 @@ fn write_mysql(plan: &Arc<Plan>, server: &Server, table: &str) -> Result<()> {
         .map_err(fail)
 }
 
-/// Writes the rows of `plan` as a table of a database `server`, in place of the table of that
-/// name if there is one.
-pub fn write_server(plan: &Arc<Plan>, server: &Server, table: &str) -> Result<()> {
+/// Writes the rows of `plan` as a table of a database `server`. If it has one of that name, they
+/// are added to it if `adding`, and take its place otherwise.
+pub fn write_server(plan: &Arc<Plan>, server: &Server, table: &str, adding: bool) -> Result<()> {
     match server.format {
-        Format::Mysql => write_mysql(plan, server, table),
-        _ => write_postgres(plan, server, table),
+        Format::Mysql => write_mysql(plan, server, table, adding),
+        _ => write_postgres(plan, server, table, adding),
     }
 }
 

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use biggo_plan::{
     self as plan, AggCall, AggFn, ColType, CsvOptions, DataType, Extra, Field, Format, JoinColumn,
-    JoinKind, Origin, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, Zone,
-    dates, text,
+    JoinKind, Origin, ReadOptions, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall,
+    WindowFn, Zone, dates, source, text,
 };
 use biggo_syntax::ast::{self, BinaryOp, Date, ExprId};
 use biggo_syntax::{Name, Span};
@@ -35,7 +35,7 @@ pub(crate) enum Mode {
     Window,
 }
 
-const VERBS: [&str; 83] = [
+const VERBS: [&str; 87] = [
     "print",
     "read_csv",
     "read_parquet",
@@ -51,6 +51,10 @@ const VERBS: [&str; 83] = [
     "write_parquet",
     "write_json",
     "write_sql",
+    "exists",
+    "list_files",
+    "read_text",
+    "write_text",
     "collect",
     "explain",
     "describe",
@@ -233,6 +237,11 @@ const SHEET: FileOption = text_option("sheet", "the name of the sheet");
 const RANGE: FileOption = text_option("range", "the range");
 const ZONE: FileOption = text_option("zone", "the time zone");
 const FILE_NAME: FileOption = text_option("file_name", "the column for the file name");
+const DECIMAL: FileOption = text_option("decimal", "`decimal`");
+const DATE_FORMAT: FileOption = text_option("date_format", "`date_format`");
+const DATETIME_FORMAT: FileOption = text_option("datetime_format", "`datetime_format`");
+const ERA: FileOption = text_option("era", "the era");
+const ON_ERROR: FileOption = text_option("on_error", "`on_error`");
 const HEADER: FileOption = FileOption {
     name: "header",
     what: "`header`",
@@ -242,6 +251,11 @@ const SKIP: FileOption = FileOption {
     name: "skip",
     what: "`skip`",
     ty: || Type::Int,
+};
+const APPEND: FileOption = FileOption {
+    name: "append",
+    what: "`append`",
+    ty: || Type::Bool,
 };
 const NULLS: FileOption = FileOption {
     name: "nulls",
@@ -253,11 +267,71 @@ const NULLS: FileOption = FileOption {
 /// each its meaning.
 fn read_options(format: Format) -> &'static [FileOption] {
     match format {
-        Format::Csv => &[DELIMITER, ENCODING, HEADER, SKIP, NULLS, ZONE, FILE_NAME],
-        Format::Excel => &[SHEET, RANGE, HEADER, SKIP, NULLS, ZONE, FILE_NAME],
-        Format::Json | Format::Parquet => &[ZONE, FILE_NAME],
+        Format::Csv => &[
+            DELIMITER,
+            ENCODING,
+            HEADER,
+            SKIP,
+            NULLS,
+            DECIMAL,
+            DATE_FORMAT,
+            DATETIME_FORMAT,
+            ERA,
+            ZONE,
+            ON_ERROR,
+            FILE_NAME,
+        ],
+        Format::Excel => &[
+            SHEET,
+            RANGE,
+            HEADER,
+            SKIP,
+            NULLS,
+            DECIMAL,
+            DATE_FORMAT,
+            DATETIME_FORMAT,
+            ERA,
+            ZONE,
+            ON_ERROR,
+            FILE_NAME,
+        ],
+        Format::Json => &[
+            DECIMAL,
+            DATE_FORMAT,
+            DATETIME_FORMAT,
+            ERA,
+            ZONE,
+            ON_ERROR,
+            FILE_NAME,
+        ],
+        Format::Parquet => &[ZONE, FILE_NAME],
         Format::Sqlite | Format::Postgres | Format::Mysql => &[ZONE],
     }
+}
+
+/// The values of all the options that a function which writes takes, in order: those that the call
+/// gives, and for the others what holds without them.
+fn all_options(takes: &[FileOption], given: Given, span: Span) -> Vec<Expr> {
+    let value = |option: &FileOption| {
+        let given = given.iter().find(|(name, _)| *name == option.name);
+        if let Some((_, value)) = given {
+            return value.clone();
+        }
+        let kind = match option.name {
+            "delimiter" => ExprKind::Str(",".into()),
+            "encoding" => ExprKind::Str("utf-8".into()),
+            "sheet" => ExprKind::Str("Sheet1".into()),
+            "append" => ExprKind::Bool(false),
+            name => unreachable!("`{name}` is an option of functions that read"),
+        };
+        Expr::new(kind, (option.ty)(), span)
+    };
+    takes.iter().map(value).collect()
+}
+
+/// Whether a path is written out as that of standard input or output.
+fn is_standard(path: &Expr) -> bool {
+    matches!(&path.kind, ExprKind::Str(path) if **path == *source::STANDARD)
 }
 
 /// The names of options, for a message: "`a`, `b` and `c`".
@@ -410,6 +484,10 @@ impl Cx<'_> {
             "write_parquet" => self.write(call, Builtin::WriteParquet),
             "write_json" => self.write(call, Builtin::WriteJson),
             "write_sql" => self.write(call, Builtin::WriteSqlite),
+            "exists" => self.about_files(call, Builtin::Exists),
+            "list_files" => self.about_files(call, Builtin::ListFiles),
+            "read_text" => self.about_files(call, Builtin::ReadText),
+            "write_text" => self.about_files(call, Builtin::WriteText),
             "collect" => self.table_builtin(call, Builtin::Collect),
             "explain" => self.table_builtin(call, Builtin::Explain),
             "describe" => self.table_builtin(call, Builtin::Describe),
@@ -1117,6 +1195,9 @@ impl Cx<'_> {
         let Some((positional, mut given)) = self.file_args(call, takes, false) else {
             return Expr::error(call.span);
         };
+        if !self.read_options_apply(&schema, &given) {
+            return Expr::error(call.span);
+        }
         // The column that takes the name of the file is settled now. The other options are
         // values that the program can compute.
         let mut file_column = None;
@@ -1155,6 +1236,9 @@ impl Cx<'_> {
                 None => return Expr::error(call.span),
             }
         }
+        if !format.is_text() && is_standard(&params[0]) {
+            return self.error(params[0].span, source::not_from_stdin(name));
+        }
         let (options, values): (Vec<_>, Vec<_>) = given.into_iter().unzip();
         params.extend(values);
         let op = TableOp::Read {
@@ -1166,15 +1250,59 @@ impl Cx<'_> {
         self.table(call.span, op, Vec::new(), params, schema)
     }
 
+    /// Whether there is a column that each of the options is about. One that changes nothing is
+    /// there by mistake: as a rule, the column it is meant for is declared as something else.
+    fn read_options_apply(&mut self, schema: &Schema, given: &Given) -> bool {
+        use DataType::{Date, DateTime, Decimal, Duration, Float, Int, Str};
+        let has = |types: &[DataType]| {
+            let mut columns = schema.fields.iter();
+            columns.any(|field| types.contains(&field.ty.dtype))
+        };
+        let gives = |wanted: FileOption| given.iter().any(|(name, _)| *name == wanted.name);
+        for (name, value) in given {
+            let missing = match *name {
+                "decimal" if !has(&[Int, Float, Decimal, Duration]) => {
+                    "`decimal` is about columns of numbers, and the row type has none"
+                }
+                "date_format" if !has(&[Date]) => {
+                    "`date_format` is about columns of the type `date`, and the row type has none"
+                }
+                "datetime_format" if !has(&[DateTime]) => {
+                    "`datetime_format` is about columns of the type `datetime`, and the row type \
+                     has none"
+                }
+                "era" if !gives(DATE_FORMAT) && !gives(DATETIME_FORMAT) => {
+                    "`era` says how the years in `date_format` and `datetime_format` are counted, \
+                     and the call has neither"
+                }
+                "on_error"
+                    if matches!(&value.kind, ExprKind::Str(what) if &**what == "null")
+                        && !schema
+                            .fields
+                            .iter()
+                            .any(|field| field.ty.nullable && field.ty.dtype != Str) =>
+                {
+                    "`on_error = \"null\"` is about columns that can hold null and are not \
+                     strings, and the row type has none; declare them as in `int?`"
+                }
+                _ => continue,
+            };
+            self.error(value.span, missing);
+            return false;
+        }
+        true
+    }
+
     fn write(&mut self, call: &Call, builtin: Builtin) -> Expr {
         let Some((table, _)) = self.table_arg(call, 0) else {
             return Expr::error(call.span);
         };
-        // What the call can say by name, and what holds when it does not.
-        let (takes, defaults): (&[FileOption], &[&str]) = match builtin {
-            Builtin::WriteCsv => (&[DELIMITER, ENCODING], &[",", "utf-8"]),
-            Builtin::WriteExcel => (&[SHEET], &["Sheet1"]),
-            _ => (&[], &[]),
+        // What the call can say by name.
+        let takes: &[FileOption] = match builtin {
+            Builtin::WriteCsv => &[DELIMITER, ENCODING, APPEND],
+            Builtin::WriteJson | Builtin::WriteSqlite => &[APPEND],
+            Builtin::WriteExcel => &[SHEET],
+            _ => &[],
         };
         let Some((positional, given)) = self.file_args(call, takes, true) else {
             return Expr::error(call.span);
@@ -1186,7 +1314,8 @@ impl Cx<'_> {
             ],
             (Builtin::WriteSqlite, _) => {
                 let message = "`write_sql` takes a table, the path of a SQLite database, \
-                               and the name to store the table under";
+                               and the name to store the table under, and can take `append` \
+                               by name";
                 return self.error(call.span, message);
             }
             (_, [_, path]) => &[(path.value, "the file path")],
@@ -1210,14 +1339,62 @@ impl Cx<'_> {
                 None => return Expr::error(call.span),
             }
         }
-        for (option, &default) in takes.iter().zip(defaults) {
-            let value = given.iter().find(|(name, _)| *name == option.name);
-            args.push(match value {
-                Some((_, value)) => value.clone(),
-                None => Expr::new(ExprKind::Str(default.into()), Type::Str, call.span),
-            });
+        let text = matches!(
+            builtin,
+            Builtin::WriteCsv | Builtin::WriteJson | Builtin::WriteMarkdown | Builtin::WriteHtml
+        );
+        if !text && is_standard(&args[1]) {
+            return self.error(args[1].span, source::not_to_stdout(call.name));
         }
+        args.extend(all_options(takes, given, call.span));
         Expr::new(ExprKind::Builtin(builtin, args), Type::Unit, call.span)
+    }
+
+    /// The functions that work on files and not on tables.
+    fn about_files(&mut self, call: &Call, builtin: Builtin) -> Expr {
+        let takes: &[FileOption] = match builtin {
+            Builtin::ReadText => &[ENCODING],
+            Builtin::WriteText => &[ENCODING, APPEND],
+            _ => &[],
+        };
+        let writes = builtin == Builtin::WriteText;
+        let Some((positional, given)) = self.file_args(call, takes, writes) else {
+            return Expr::error(call.span);
+        };
+        let texts: &[&str] = match builtin {
+            Builtin::WriteText => &["the text", "the file path"],
+            Builtin::ListFiles => &["the pattern"],
+            Builtin::Exists => &["the path"],
+            _ => &["the file path"],
+        };
+        if positional.len() != texts.len() {
+            let options = match takes {
+                [] => String::new(),
+                takes => format!(", and can take {} by name", option_names(takes)),
+            };
+            let takes = match builtin {
+                Builtin::WriteText => "a text and a file path",
+                Builtin::ListFiles => "a pattern such as \"data/*.csv\"",
+                Builtin::Exists => "a path",
+                _ => "a file path",
+            };
+            return self.error(call.span, format!("`{}` takes {takes}{options}", call.name));
+        }
+        let mut args = Vec::with_capacity(texts.len() + takes.len());
+        for (arg, what) in positional.iter().zip(texts) {
+            match self.scalar_arg(arg.value, Type::Str, what) {
+                Some(value) => args.push(value),
+                None => return Expr::error(call.span),
+            }
+        }
+        args.extend(all_options(takes, given, call.span));
+        let ty = match builtin {
+            Builtin::Exists => Type::Bool,
+            Builtin::ListFiles => Type::List(Box::new(Type::Str)),
+            Builtin::ReadText => Type::Str,
+            _ => Type::Unit,
+        };
+        Expr::new(ExprKind::Builtin(builtin, args), ty, call.span)
     }
 
     /// Separates the arguments of a call that reads or writes a file: those before the
@@ -1269,6 +1446,13 @@ impl Cx<'_> {
                 }
                 (ExprKind::Str(text), "encoding") => CsvOptions::encoding(text).map(drop),
                 (ExprKind::Str(name), "zone") => Zone::named(name).map(drop),
+                (ExprKind::Str(mark), "decimal") => text::decimal_mark(mark).map(drop),
+                (ExprKind::Str(name), "era") => dates::Era::named(name).map(drop),
+                (ExprKind::Str(form), "date_format" | "datetime_format") => {
+                    let form = dates::Pattern::new(form, dates::Era::Common);
+                    form.and_then(|form| form.reads(option.name == "datetime_format"))
+                }
+                (ExprKind::Str(what), "on_error") => ReadOptions::lenient(what).map(drop),
                 (_, "skip") if written_int(&value).is_some_and(|lines| lines < 0) => {
                     Err("`skip` cannot be negative".to_string())
                 }
@@ -3653,9 +3837,15 @@ impl Cx<'_> {
                 Some(_) => None,
                 None => Some(dates::Era::Common),
             };
-            if let Some(era) = era
-                && let Err(message) = dates::Pattern::new(pattern, era)
-            {
+            let checked = |era| {
+                let pattern = dates::Pattern::new(pattern, era)?;
+                match func {
+                    ScalarFn::FormatDate => Ok(()),
+                    ScalarFn::ParseDate | ScalarFn::TryParseDate => pattern.reads(false),
+                    _ => pattern.reads(true),
+                }
+            };
+            if let Some(Err(message)) = era.map(checked) {
                 return self.error(args[1].span, message);
             }
         }

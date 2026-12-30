@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::Read as _;
-use std::ops::{Deref, Range};
+use std::ops::{Deref, DerefMut, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,17 +18,21 @@ use arrow::datatypes::{
     DataType as ArrowType, Decimal128Type, Float32Type, Float64Type, Int64Type, TimeUnit,
 };
 use biggo_plan::read::{self, Read, Unread};
+use biggo_plan::source::STANDARD;
 use biggo_plan::{
-    ColType, DataType, Expr, Field, Format, Quoted, Scalar, Scan, Schema, Zone, shown_path,
+    ColType, DataType, Expr, Field, Format, Notes, Quoted, Scalar, Scan, Schema, Spelling, Zone,
+    shown_path,
 };
+use encoding_rs::{Encoding, UTF_8};
 use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch, decimals, scalars_to_array};
 use crate::expr::{eval_array, to_strings};
-use crate::fields::{Bad, Fault, Notation, Nulls, Plainly, Texts, checked, column};
+use crate::fields::{Bad, Fault, Lost, Notation, Nulls, Plainly, Texts, checked, column};
 use crate::guard::guarded;
 use crate::mapped::Mapped;
-use crate::{BatchIter, Error, Result, csv, json, parts, stop};
+use crate::packed::{Packing, Unpacked, not_packed};
+use crate::{BatchIter, Error, Result, csv, json, parts, stdin, stop, written};
 
 /// Rows per batch. Large enough that per-batch overhead is small, small enough that a batch
 /// of a few columns stays in the cache.
@@ -56,6 +60,9 @@ pub fn scan(scan: &Scan) -> Result<BatchIter> {
         } else {
             rayon::current_num_threads()
         },
+        lost: Unreadable::default(),
+        whole: false,
+        notes: scan.notes.clone(),
     }))
 }
 
@@ -73,7 +80,7 @@ fn pieces(scan: &Scan) -> Result<Pieces> {
     })?;
     Ok(Box::new(pieces.map(move |piece| {
         let shape = shape.clone();
-        Box::new(move |batches: &mut Vec<_>| guarded(&shape.file, || piece(batches))) as Piece
+        Box::new(move |batches: &mut Batches| guarded(&shape.file, || piece(batches))) as Piece
     })))
 }
 
@@ -99,10 +106,32 @@ fn files(scan: &Scan) -> Result<Vec<Scan>> {
     Ok(files.collect())
 }
 
+/// The files that match `path` as a pattern, of which there has to be one. `None` if the path is
+/// no pattern.
+pub(crate) fn matching(path: &Path, shown: &str) -> Result<Option<Vec<(PathBuf, String)>>> {
+    match matches(path, shown)? {
+        Some(found) if found.is_empty() => {
+            let place = crate::looked_in(path, shown);
+            Err(Error::new(format!("no file matches {shown}{place}")))
+        }
+        found => Ok(found),
+    }
+}
+
+/// The names of the files that match a pattern, or of the one file that `path` is the path of: as
+/// a program writes them, in the order of their names.
+pub fn list_files(path: &Path, shown: &str) -> Result<Vec<String>> {
+    Ok(match matches(path, shown)? {
+        Some(found) => found.into_iter().map(|(_, shown)| shown).collect(),
+        None if path.is_file() => vec![shown.to_string()],
+        None => Vec::new(),
+    })
+}
+
 /// The files that match `path` as a pattern, which `*`, `?` or `[` make it unless there is a
 /// file of that name, each with what messages call it. They come in the order of their names, so
 /// that a query reads them the same way each time. `None` if the path is no pattern.
-pub(crate) fn matching(path: &Path, shown: &str) -> Result<Option<Vec<(PathBuf, String)>>> {
+fn matches(path: &Path, shown: &str) -> Result<Option<Vec<(PathBuf, String)>>> {
     let pattern = path.to_string_lossy();
     if !pattern.contains(['*', '?', '[']) || path.exists() {
         return Ok(None);
@@ -132,18 +161,98 @@ pub(crate) fn matching(path: &Path, shown: &str) -> Result<Option<Vec<(PathBuf, 
         };
         found.push((path, named));
     }
-    match found.is_empty() {
-        true => {
-            let place = crate::looked_in(path, shown);
-            Err(Error::new(format!("no file matches {shown}{place}")))
+    Ok(Some(found))
+}
+
+/// The text of a file, or of what came in through standard input, in UTF-8 unless an `encoding`
+/// is named. A packed file is unpacked, and the mark that some programs put at the start of a
+/// text is not a part of it.
+pub fn read_text(path: &Path, shown: &str, encoding: Option<&'static Encoding>) -> Result<String> {
+    let text = match shown == STANDARD {
+        true => Text::Given(stdin::given()?),
+        false => Text::of(crate::open(path, shown)?, shown)?,
+    };
+    let mut text = Arc::new(text);
+    if let Some(packing) = Packing::of(&text) {
+        text = Arc::new(Text::Held(
+            Unpacked::new(&text, packing, shown)?.rest(Vec::new())?,
+        ));
+    }
+    let encoding = encoding.unwrap_or(UTF_8);
+    text.read(shown, |text| match encoding.decode(text) {
+        (text, _, false) => Ok(text.into_owned()),
+        (_, used, true) => Err(Error::new(format!(
+            "{shown} is not {} text; if it is in another encoding, name it, as in \
+             `encoding = \"tis-620\"`",
+            match used == UTF_8 {
+                true => "UTF-8".to_string(),
+                false => used.name().to_ascii_lowercase(),
+            }
+        ))),
+    })
+}
+
+/// What the pieces of a file are decoded into: batches of its rows.
+#[derive(Default)]
+pub(crate) struct Batches {
+    list: Vec<RecordBatch>,
+    /// The values that are null because they could not be read.
+    pub(crate) lost: Unreadable,
+}
+
+impl Deref for Batches {
+    type Target = Vec<RecordBatch>;
+
+    fn deref(&self) -> &Vec<RecordBatch> {
+        &self.list
+    }
+}
+
+impl DerefMut for Batches {
+    fn deref_mut(&mut self) -> &mut Vec<RecordBatch> {
+        &mut self.list
+    }
+}
+
+/// How many values could not be read, with what a message says of the first.
+#[derive(Default)]
+pub(crate) struct Unreadable {
+    count: usize,
+    first: Option<String>,
+}
+
+impl Unreadable {
+    /// Adds values that come after those that are known.
+    pub(crate) fn add(&mut self, count: usize, first: impl FnOnce() -> String) {
+        if self.count == 0 && count > 0 {
+            self.first = Some(first());
         }
-        false => Ok(Some(found)),
+        self.count += count;
+    }
+
+    fn join(&mut self, others: Unreadable) {
+        self.add(others.count, || others.first.unwrap_or_default());
+    }
+
+    /// The note about these values, if there are any. A query that did not want all rows does
+    /// not know how many more there are.
+    fn note(&self, whole: bool) -> Option<String> {
+        let first = self.first.as_ref()?;
+        Some(match (whole, self.count) {
+            (true, 1) => format!("null stands for a value that could not be read: {first}"),
+            (true, count) => {
+                format!("null stands for {count} values that could not be read; the first: {first}")
+            }
+            (false, _) => {
+                format!("null stands for values that could not be read; the first: {first}")
+            }
+        })
     }
 }
 
 /// A part of a file that can be decoded independently of the others. It adds its batches to
 /// those it is given; after an error, the batches before it are there.
-pub(crate) type Piece = Box<dyn FnOnce(&mut Vec<RecordBatch>) -> Result<()> + Send>;
+pub(crate) type Piece = Box<dyn FnOnce(&mut Batches) -> Result<()> + Send>;
 
 /// The pieces of a file in order, which are made as they are asked for.
 pub(crate) type Pieces = Box<dyn Iterator<Item = Piece> + Send>;
@@ -153,13 +262,34 @@ pub(crate) fn failed(err: Error) -> Piece {
     Box::new(|_| Err(err))
 }
 
+/// What is ready to be handed on.
+enum Ready {
+    Batch(RecordBatch),
+    /// What there is to note of the batches after it, which are those of one piece.
+    Lost(Unreadable),
+}
+
 struct ScanIter {
     pieces: Pieces,
-    ready: VecDeque<RecordBatch>,
+    ready: VecDeque<Ready>,
     /// The error of a piece, to report once the batches of the pieces before it are given.
     error: Option<Error>,
     remaining: Option<usize>,
     group: usize,
+    /// The values that were not read in the pieces that the batches so far are of.
+    lost: Unreadable,
+    /// Whether every piece has been handed on.
+    whole: bool,
+    notes: Notes,
+}
+
+/// A scan is over when nobody wants more of it, which may be before its end.
+impl Drop for ScanIter {
+    fn drop(&mut self) {
+        if let Some(note) = self.lost.note(self.whole) {
+            self.notes.add(note);
+        }
+    }
 }
 
 impl Iterator for ScanIter {
@@ -170,14 +300,22 @@ impl Iterator for ScanIter {
             if self.remaining == Some(0) {
                 return None;
             }
-            if let Some(mut batch) = self.ready.pop_front() {
-                if let Some(remaining) = &mut self.remaining {
-                    batch = batch.slice(0, batch.num_rows().min(*remaining));
-                    *remaining -= batch.num_rows();
+            match self.ready.pop_front() {
+                Some(Ready::Batch(mut batch)) => {
+                    if let Some(remaining) = &mut self.remaining {
+                        batch = batch.slice(0, batch.num_rows().min(*remaining));
+                        *remaining -= batch.num_rows();
+                    }
+                    return Some(Ok(batch));
                 }
-                return Some(Ok(batch));
+                Some(Ready::Lost(lost)) => {
+                    self.lost.join(lost);
+                    continue;
+                }
+                None => {}
             }
             if let Some(err) = self.error.take() {
+                self.lost = Unreadable::default();
                 return Some(Err(err));
             }
             if let Err(err) = stop::check() {
@@ -186,6 +324,7 @@ impl Iterator for ScanIter {
             }
             let group: Vec<Piece> = self.pieces.by_ref().take(self.group).collect();
             if group.is_empty() {
+                self.whole = true;
                 return None;
             }
             self.group = rayon::current_num_threads();
@@ -193,15 +332,18 @@ impl Iterator for ScanIter {
             // other: a piece that fails stops the scan only when the reader gets to it,
             // however many cores were decoding ahead.
             let decode = |piece: Piece| {
-                let mut batches = Vec::new();
+                let mut batches = Batches::default();
                 let done = piece(&mut batches);
                 (batches, done)
             };
-            let decoded: Vec<(Vec<RecordBatch>, Result<()>)> =
-                group.into_par_iter().map(decode).collect();
+            let decoded: Vec<(Batches, Result<()>)> = group.into_par_iter().map(decode).collect();
             for (batches, done) in decoded {
-                let filled = batches.into_iter().filter(|batch| batch.num_rows() > 0);
-                self.ready.extend(filled);
+                if batches.lost.count > 0 {
+                    self.ready.push_back(Ready::Lost(batches.lost));
+                }
+                let batches = batches.list.into_iter();
+                let filled = batches.filter(|batch| batch.num_rows() > 0);
+                self.ready.extend(filled.map(Ready::Batch));
                 if let Err(err) = done {
                     self.pieces = Box::new(std::iter::empty());
                     self.error = Some(err);
@@ -210,6 +352,16 @@ impl Iterator for ScanIter {
             }
         }
     }
+}
+
+/// The rows of a piece of text whose values are not read yet.
+pub(crate) struct Cells<'a, T> {
+    pub(crate) texts: &'a T,
+    /// How many of them are to be read, from the first on.
+    pub(crate) count: usize,
+    /// In which column of `texts` each column that is read stands.
+    pub(crate) places: &'a [usize],
+    pub(crate) nulls: Nulls<'a>,
 }
 
 /// What a scan makes of the columns it decodes: it checks them against their declared
@@ -228,6 +380,12 @@ pub(crate) struct Shape {
     pub(crate) filters: Vec<Expr>,
     /// The zone by whose clocks to read times with an offset from UTC.
     pub(crate) zone: Option<Zone>,
+    /// The forms that numbers and dates have, if they are not the usual ones.
+    pub(crate) spelling: Option<Spelling>,
+    /// Whether a value that cannot be read is null, where a column can hold one.
+    pub(crate) lenient: bool,
+    /// Whether the call that reads the source can name the forms of numbers and dates.
+    takes_forms: bool,
     limit: Option<usize>,
 }
 
@@ -261,7 +419,12 @@ impl Shape {
             name: name.into_iter().find(|f| wanted(&f.name)).cloned(),
             output: (*scan.schema).clone(),
             filters: scan.filters.clone(),
-            zone: scan.read.zone,
+            zone: scan.read.spelling.zone,
+            spelling: Some(&scan.read.spelling)
+                .filter(|spelling| !spelling.is_plain())
+                .cloned(),
+            lenient: scan.read.lenient,
+            takes_forms: matches!(scan.format, Format::Csv | Format::Json | Format::Excel),
             limit: scan.limit,
         }
     }
@@ -278,6 +441,9 @@ impl Shape {
             output: schema,
             filters: Vec::new(),
             zone: None,
+            spelling: None,
+            lenient: false,
+            takes_forms: false,
             limit: None,
         }
     }
@@ -291,30 +457,76 @@ impl Shape {
             .unwrap_or(usize::MAX)
     }
 
+    /// The message for a value of `field` that cannot stand there, with what may mend it. `kind`
+    /// is what the source calls a column.
+    pub(crate) fn told(&self, fault: &Fault, field: &Field, kind: &str) -> String {
+        let hint = match fault {
+            Fault::Unread(text, why) if self.takes_forms => self.hint(text, *why, field),
+            _ => String::new(),
+        };
+        format!("{}{hint}", fault.message(field, kind))
+    }
+
+    /// The option of the call that has a value read which is written in another way than usual.
+    fn hint(&self, text: &str, why: Unread, field: &Field) -> String {
+        let dtype = field.ty.dtype;
+        if self.lenient && !field.ty.nullable {
+            return format!(
+                "; `on_error = \"null\"` makes null of it if the column is declared `{}?`",
+                dtype.name()
+            );
+        }
+        // A string of JSON comes with its quotes.
+        let bare = text
+            .strip_prefix('"')
+            .and_then(|text| text.strip_suffix('"'));
+        let text = bare.unwrap_or(text);
+        let known = self.spelling.as_ref().and_then(|known| known.decimal);
+        let option = match dtype {
+            _ if why != Unread::Form => None,
+            DataType::Int | DataType::Float | DataType::Decimal => match known {
+                None => written::number_option(text),
+                Some(_) => None,
+            },
+            DataType::Date | DataType::DateTime => written::date_option(text, dtype),
+            _ => None,
+        };
+        option.map_or(String::new(), |option| {
+            format!("; if the file writes them like this, say so with {option}")
+        })
+    }
+
     /// The column of that name which the program declared.
     pub(crate) fn declares(&self, name: &str) -> Option<&Field> {
         self.declared.field(name)
     }
 
-    /// Reads the first `count` rows of `texts`, where `places` says in which of its columns
-    /// each column that is read stands. At a value that cannot be read it stops after the
-    /// rows before that one, and returns the row, which column it is in, and what it is.
+    /// Reads the values of `cells`. At one that cannot be read it stops after the rows before
+    /// that one, and returns the row, which column it is in, and what it is. Of the values that
+    /// are null because they cannot be read, `told` says what a message does.
     pub(crate) fn rows<T: Texts, N: Notation>(
         &self,
-        texts: &T,
-        count: usize,
-        places: &[usize],
-        nulls: Nulls,
+        cells: &Cells<T>,
         notation: &N,
-        batches: &mut Vec<RecordBatch>,
+        batches: &mut Batches,
+        told: impl Fn(usize, usize, Fault) -> String,
     ) -> Result<Option<(usize, usize, Fault)>> {
+        let &Cells {
+            texts,
+            count,
+            places,
+            nulls,
+        } = cells;
         for start in (0..count).step_by(BATCH_ROWS) {
             let mut rows = start..(start + BATCH_ROWS).min(count);
             let mut wrong = None;
             let mut columns: Vec<ArrayRef> = Vec::with_capacity(places.len());
+            let (mut lost, mut first): (usize, Option<(usize, usize, Fault)>) = (0, None);
             for (index, (field, &place)) in self.read.fields.iter().zip(places).enumerate() {
-                let read = |rows: Range<usize>| -> std::result::Result<ArrayRef, Bad> {
-                    column(texts, rows, place, field, nulls, notation)
+                let mut unread = Lost::default();
+                let mut read = |rows: Range<usize>| -> std::result::Result<ArrayRef, Bad> {
+                    let unread = self.lenient.then_some(&mut unread);
+                    column(texts, rows, place, field, nulls, notation, unread)
                 };
                 columns.push(match read(rows.clone()) {
                     Ok(values) => values,
@@ -325,6 +537,12 @@ impl Shape {
                         read(rows.clone()).expect("the rows before the first fault have none")
                     }
                 });
+                lost += unread.count;
+                if let Some((row, fault)) = unread.first
+                    && first.as_ref().is_none_or(|(before, ..)| row < *before)
+                {
+                    first = Some((row, index, fault));
+                }
             }
             for column in &mut columns {
                 *column = column.slice(0, rows.len());
@@ -334,6 +552,9 @@ impl Shape {
             }
             if wrong.is_some() {
                 return Ok(wrong);
+            }
+            if let Some((row, index, fault)) = first {
+                batches.lost.add(lost, || told(row, index, fault));
             }
         }
         Ok(None)
@@ -509,7 +730,7 @@ impl<'s> Gathered<'s> {
     /// them is an error, the rows before this one are handed on first.
     pub(crate) fn row(
         &mut self,
-        batches: &mut Vec<RecordBatch>,
+        batches: &mut Batches,
         mut value: impl FnMut(usize, &Field) -> Result<Scalar>,
     ) -> Result<()> {
         for (index, field) in self.shape.read.fields.iter().enumerate() {
@@ -530,7 +751,7 @@ impl<'s> Gathered<'s> {
     }
 
     /// Makes a batch of the rows that no batch has yet.
-    pub(crate) fn flush(&mut self, batches: &mut Vec<RecordBatch>) -> Result<()> {
+    pub(crate) fn flush(&mut self, batches: &mut Batches) -> Result<()> {
         let rows = std::mem::take(&mut self.rows);
         if rows == 0 {
             return Ok(());
@@ -552,15 +773,20 @@ pub(crate) fn open(scan: &Scan) -> Result<File> {
     crate::open(&scan.path, &scan.display_path)
 }
 
-/// The bytes of a file: the file itself, mapped into memory, or a copy.
+/// The bytes of a file: the file itself, mapped into memory, or a copy. Or what was given to
+/// the program through standard input.
 pub(crate) enum Text {
     Mapped(Box<Mapped>),
     Held(Vec<u8>),
+    Given(&'static [u8]),
 }
 
 impl Text {
     pub(crate) fn open(scan: &Scan) -> Result<Text> {
-        Text::of(open(scan)?, &scan.display_path)
+        match scan.path == Path::new(STANDARD) {
+            true => Ok(Text::Given(stdin::given()?)),
+            false => Text::of(open(scan)?, &scan.display_path),
+        }
     }
 
     /// The text of an open file, which messages call `shown`.
@@ -592,7 +818,7 @@ impl Text {
     }
 
     /// Whether another program wrote to the file since it was opened.
-    fn changed(&self) -> bool {
+    pub(crate) fn changed(&self) -> bool {
         matches!(self, Text::Mapped(data) if data.changed())
     }
 }
@@ -608,7 +834,7 @@ pub(crate) fn changed(shown: &str) -> Error {
 pub(crate) fn reading(
     text: &Arc<Text>,
     file: &str,
-    piece: impl FnOnce(&mut Vec<RecordBatch>) -> Result<()> + Send + 'static,
+    piece: impl FnOnce(&mut Batches) -> Result<()> + Send + 'static,
 ) -> Piece {
     let (text, file) = (text.clone(), file.to_string());
     Box::new(move |batches| watched(&file, || text.changed(), batches, piece))
@@ -619,13 +845,14 @@ pub(crate) fn reading(
 pub(crate) fn watched(
     file: &str,
     written: impl FnOnce() -> bool,
-    batches: &mut Vec<RecordBatch>,
-    piece: impl FnOnce(&mut Vec<RecordBatch>) -> Result<()>,
+    batches: &mut Batches,
+    piece: impl FnOnce(&mut Batches) -> Result<()>,
 ) -> Result<()> {
     let before = batches.len();
     let done = guarded(file, || piece(batches));
     if written() {
         batches.truncate(before);
+        batches.lost = Unreadable::default();
         return Err(changed(file));
     }
     done
@@ -638,6 +865,7 @@ impl Deref for Text {
         match self {
             Text::Mapped(data) => data,
             Text::Held(data) => data,
+            Text::Given(data) => data,
         }
     }
 }
@@ -709,7 +937,7 @@ pub(crate) fn declared(
             let field = Field::new(field.name.clone(), ColType::nullable(dtype));
             let rows = 0..texts.len();
             let read =
-                crate::fields::column(texts, rows, 0, &field, Nulls::None, &Plainly { zone });
+                crate::fields::column(texts, rows, 0, &field, Nulls::None, &Plainly { zone }, None);
             return read.map(Some).map_err(|(_, fault)| fault);
         }
         (_, DataType::Int) if int => recast(&wanted)?,
@@ -861,11 +1089,9 @@ fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let Some(query) = scan.query.clone() else {
         return Err(Error::new("internal error: a SQLite scan without a query"));
     };
-    if !scan.path.exists() {
-        return Err(crate::no_such_file(&scan.path, &shape.file));
-    }
+    not_packed(&scan.path, &shape.file)?;
     let (path, shape) = (scan.path.clone(), shape.clone());
-    let piece = move |batches: &mut Vec<RecordBatch>| {
+    let piece = move |batches: &mut Batches| {
         use rusqlite::OpenFlags;
         let fail = |err: rusqlite::Error| Error::new(format!("{}: {err}", shape.file));
         // No other thread uses the connection, so SQLite does not have to guard it.

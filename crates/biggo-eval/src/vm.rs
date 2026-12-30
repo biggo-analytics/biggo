@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use biggo_exec::Difference;
-use biggo_plan::{BinaryOp, CsvOptions, Plan, Scalar, ScalarFn, scalar};
+use biggo_exec::{Difference, Unwritten};
+use biggo_plan::{BinaryOp, CsvOptions, Notes, Plan, Scalar, ScalarFn, scalar, shown_path, source};
 use biggo_syntax::{Diagnostic, SourceFile, Span};
 use biggo_types::hir::{Builtin, Conversion, Program};
 
@@ -122,6 +122,8 @@ pub struct Vm<W> {
     /// What `now()` gives, in microseconds since 1970-01-01T00:00:00: the moment the program
     /// first asked. It does not move after that, so a program sees one "now" all through.
     started: Option<i64>,
+    /// What the queries had to say besides their rows.
+    notes: Notes,
 }
 
 impl<W: Write> Vm<W> {
@@ -141,7 +143,14 @@ impl<W: Write> Vm<W> {
             own_scalars: true,
             args: Rc::new([]),
             started: None,
+            notes: Notes::default(),
         }
+    }
+
+    /// What the queries since this was last asked had to say besides their rows, for the person
+    /// who runs the program: that some values of a file could not be read, for one.
+    pub fn notes(&mut self) -> Vec<String> {
+        self.notes.take()
     }
 
     pub fn output(&mut self) -> &mut W {
@@ -743,10 +752,8 @@ impl<W: Write> Vm<W> {
                         tables.push(plan);
                     }
                     let proto = &frame.proto;
-                    match site
-                        .op
-                        .build(tables, &scalars, &proto.module.dir, proto.source)
-                    {
+                    let (dir, source) = (&proto.module.dir, proto.source);
+                    match site.op.build(tables, &scalars, dir, source, &self.notes) {
                         Ok(plan) => self.stack.push(Value::Table(Arc::new(plan))),
                         Err(message) => return self.fail(&frame, message),
                     }
@@ -833,6 +840,68 @@ impl<W: Write> Vm<W> {
         self.fail(frame, message)
     }
 
+    /// Writes a table to the output of the program, as the function `builtin` does to a file.
+    fn write_out(
+        &mut self,
+        frame: &Frame,
+        builtin: Builtin,
+        plan: &Arc<Plan>,
+        args: &[Value],
+    ) -> Result<Value> {
+        let text = |index: usize| match &args[index] {
+            Value::Str(text) => text.clone(),
+            other => unreachable!("the checker passes a string here, not {other}"),
+        };
+        self.flush(frame)?;
+        let written = match builtin {
+            Builtin::WriteCsv => match csv_options(&text(2), &text(3)) {
+                Ok(options) => {
+                    // Rows that are added to others do not need the names of the columns.
+                    let header = !matches!(args[4], Value::Bool(true));
+                    biggo_exec::csv_to(plan, &mut self.out, options, header)
+                }
+                Err(message) => return self.fail(frame, message),
+            },
+            Builtin::WriteJson => biggo_exec::json_to(plan, &mut self.out),
+            Builtin::WriteMarkdown | Builtin::WriteHtml => {
+                let text = match builtin {
+                    Builtin::WriteMarkdown => biggo_exec::to_markdown(plan),
+                    _ => biggo_exec::to_html(plan),
+                };
+                match text {
+                    Ok(text) => {
+                        let written = self.out.write_all(text.as_bytes());
+                        written.map_err(Unwritten::Output)
+                    }
+                    Err(err) => Err(Unwritten::Query(err)),
+                }
+            }
+            _ => {
+                let name = match builtin {
+                    Builtin::WriteParquet => "write_parquet",
+                    Builtin::WriteExcel => "write_excel",
+                    _ => "write_sql",
+                };
+                return self.fail(frame, source::not_to_stdout(name));
+            }
+        };
+        self.was_written(frame, written)
+    }
+
+    /// What a function gives that has written to the output of the program.
+    fn was_written(
+        &mut self,
+        frame: &Frame,
+        written: std::result::Result<(), Unwritten>,
+    ) -> Result<Value> {
+        match written {
+            Ok(()) => {}
+            Err(Unwritten::Query(err)) => return self.refuse(frame, err),
+            Err(Unwritten::Output(err)) => self.written(frame, Err(err))?,
+        }
+        Ok(Value::Unit)
+    }
+
     fn builtin(&mut self, frame: &Frame, builtin: Builtin, args: Vec<Value>) -> Result<Value> {
         let table = |index: usize| match &args[index] {
             Value::Table(plan) => plan.clone(),
@@ -845,6 +914,10 @@ impl<W: Write> Vm<W> {
         let int = |index: usize| match &args[index] {
             Value::Int(value) => *value,
             other => unreachable!("the checker passes an int here, not {other}"),
+        };
+        let truth = |index: usize| match &args[index] {
+            Value::Bool(value) => *value,
+            other => unreachable!("the checker passes a bool here, not {other}"),
         };
         let path = |index: usize| frame.proto.module.dir.join(&*text(index));
         match builtin {
@@ -910,46 +983,47 @@ impl<W: Write> Vm<W> {
                     self.write(frame, &text)?;
                     return Ok(Value::Unit);
                 }
+                if *text(1) == *source::STANDARD {
+                    return self.write_out(frame, builtin, &plan, &args);
+                }
                 // `write_sql` writes to a server when it is given the address of one.
                 let server = match builtin {
-                    Builtin::WriteSqlite => biggo_plan::source::server(&text(1)),
-                    _ => biggo_plan::source::not_a_file(&text(1)).map_or(Ok(None), Err),
+                    Builtin::WriteSqlite => source::server(&text(1)),
+                    _ => source::not_a_file(&text(1)).map_or(Ok(None), Err),
                 };
                 let server = match server {
                     Ok(server) => server,
                     Err(message) => return self.fail(frame, message),
                 };
-                if let Some(parent) = path.parent().filter(|_| server.is_none()) {
-                    // Failing to create the directory shows up as failing to create the file.
-                    let _ = std::fs::create_dir_all(parent);
+                if server.is_none() {
+                    make_folder_of(&path);
                 }
                 self.flush(frame)?;
                 let target = biggo_exec::Target::new(path, &*text(1));
                 let written = match builtin {
                     Builtin::WriteCsv => {
-                        // The checker has looked at options that are written out; one
-                        // that the program computed is looked at here.
-                        let delimiter = CsvOptions::delimiter(&text(2));
-                        let encoding = CsvOptions::output_encoding(&text(3));
-                        let options = match (delimiter, encoding) {
-                            (Ok(delimiter), Ok(encoding)) => CsvOptions {
-                                delimiter,
-                                encoding,
-                            },
-                            (Err(message), _) | (_, Err(message)) => {
-                                return self.fail(frame, message);
-                            }
+                        let options = match csv_options(&text(2), &text(3)) {
+                            Ok(options) => options,
+                            Err(message) => return self.fail(frame, message),
                         };
-                        biggo_exec::write_csv(&plan, &target, options)
+                        match truth(4) {
+                            true => biggo_exec::add_csv(&plan, &target, options),
+                            false => biggo_exec::write_csv(&plan, &target, options),
+                        }
                     }
                     Builtin::WriteParquet => biggo_exec::write_parquet(&plan, &target),
-                    Builtin::WriteJson => biggo_exec::write_json(&plan, &target),
+                    Builtin::WriteJson => match truth(2) {
+                        true => biggo_exec::add_json(&plan, &target),
+                        false => biggo_exec::write_json(&plan, &target),
+                    },
                     Builtin::WriteExcel => biggo_exec::write_excel(&plan, &target, &text(2)),
                     Builtin::WriteMarkdown => biggo_exec::write_markdown(&plan, &target),
                     Builtin::WriteHtml => biggo_exec::write_html(&plan, &target),
                     _ => match server {
-                        Some(server) => biggo_exec::write_server(&plan, &server, &text(2)),
-                        None => biggo_exec::write_sqlite(&plan, &target, &text(2)),
+                        Some(server) => {
+                            biggo_exec::write_server(&plan, &server, &text(2), truth(3))
+                        }
+                        None => biggo_exec::write_sqlite(&plan, &target, &text(2), truth(3)),
                     },
                 };
                 match written {
@@ -957,6 +1031,55 @@ impl<W: Write> Vm<W> {
                     Err(err) => self.refuse(frame, err),
                 }
             }
+            Builtin::WriteText => {
+                if self.explain {
+                    return Ok(Value::Unit);
+                }
+                let (written, shown) = (text(0), text(1));
+                if let Some(message) = source::not_a_file(&shown) {
+                    return self.fail(frame, message);
+                }
+                let encoding = match CsvOptions::output_encoding(&text(2)) {
+                    Ok(encoding) => encoding,
+                    Err(message) => return self.fail(frame, message),
+                };
+                if *shown == *source::STANDARD {
+                    self.flush(frame)?;
+                    let written = biggo_exec::text_to(&written, &mut self.out, encoding);
+                    return self.was_written(frame, written);
+                }
+                let path = path(1);
+                make_folder_of(&path);
+                let target = biggo_exec::Target::new(path, &*shown);
+                match biggo_exec::write_text(&written, &target, encoding, truth(3)) {
+                    Ok(()) => Ok(Value::Unit),
+                    Err(err) => self.refuse(frame, err),
+                }
+            }
+            Builtin::ReadText => {
+                let shown = text(0);
+                if let Some(message) = source::not_a_file(&shown) {
+                    return self.fail(frame, message);
+                }
+                let encoding = match CsvOptions::encoding(&text(1)) {
+                    Ok(encoding) => encoding,
+                    Err(message) => return self.fail(frame, message),
+                };
+                match biggo_exec::read_text(&path(0), &shown_path(&*shown), encoding) {
+                    Ok(text) => Ok(Value::Str(text.into())),
+                    Err(err) => self.refuse(frame, err),
+                }
+            }
+            Builtin::Exists => Ok(Value::Bool(path(0).exists())),
+            Builtin::ListFiles => match biggo_exec::list_files(&path(0), &shown_path(&*text(0))) {
+                Ok(names) => Ok(Value::List(
+                    names
+                        .into_iter()
+                        .map(|name| Value::Str(name.into()))
+                        .collect(),
+                )),
+                Err(err) => self.refuse(frame, err),
+            },
             Builtin::Collect => {
                 let plan = table(0);
                 self.before_query(frame, &plan)?;
@@ -1107,6 +1230,22 @@ impl<W: Write> Vm<W> {
                 unreachable!("{builtin:?} is compiled to instructions of its own")
             }
         }
+    }
+}
+
+/// The options of a CSV file to write. The checker has looked at those that are written out; one
+/// that the program computed is looked at here.
+fn csv_options(delimiter: &str, encoding: &str) -> std::result::Result<CsvOptions, String> {
+    Ok(CsvOptions {
+        delimiter: CsvOptions::delimiter(delimiter)?,
+        encoding: CsvOptions::output_encoding(encoding)?,
+    })
+}
+
+/// Makes the folder that a file is to be in. That this fails shows as failing to write the file.
+fn make_folder_of(path: &Path) {
+    if let Some(folder) = path.parent() {
+        let _ = std::fs::create_dir_all(folder);
     }
 }
 

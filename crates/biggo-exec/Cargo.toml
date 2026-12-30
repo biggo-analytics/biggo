@@ -11,6 +11,7 @@ biggo-plan.workspace = true
 bytes = "1"
 calamine = { version = "0.41.0", features = ["dates"] }
 encoding_rs = "0.8.42"
+flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 glob = "0.3.4"
 hashbrown = "0.17.1"
 memchr = "2"
@@ -29,6 +30,7 @@ serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 tokio-postgres-rustls = "0.14.0"
 unicode-width.workspace = true
 webpki-roots = "1.0.12"
+zstd = { version = "0.14.4", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

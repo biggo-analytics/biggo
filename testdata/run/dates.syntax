@@ -76,9 +76,12 @@
   (call parse_date "29/02/2567" "%d/%m/%Y" (era: "buddhist"))
   (call parse_datetime "05/01/2569" "%d/%m/%Y" (era: "buddhist")))
 (call print
+  (call parse_date "09/10/69" "%d/%m/%y" (era: "buddhist"))
+  (call parse_date "29/02/00" "%d/%m/%y"))
+(call print
   (call try_parse_date "31/02/2026" "%d/%m/%Y")
   (call try_parse_date "29/02/2568" "%d/%m/%Y" (era: "buddhist"))
-  (call try_parse_datetime "x" "%Y"))
+  (call try_parse_datetime "x" "%F"))
 (call print
   (call time_bucket moment (call minutes 15))
   (call time_bucket moment (call hours 1))
@@ -101,7 +104,7 @@
   (call add_months none 1)
   (call days_between none friday)
   (call format_date none "%Y")
-  (call parse_date blank "%Y"))
+  (call parse_date blank "%F"))
 (call print
   (call format_date friday blank)
   (call make_date 2026 1 (call to_int blank)))

@@ -4,6 +4,24 @@ use std::path::Path;
 
 use crate::plan::Format;
 
+/// What a program writes in place of the path of a file for standard input, where it reads, and
+/// for standard output, where it writes. A file of this name is `./-`.
+pub const STANDARD: &str = "-";
+
+/// What is wrong with standard input as what the function `name` reads, unless that is text.
+pub fn not_from_stdin(name: &str) -> String {
+    format!(
+        "`{name}` cannot read from standard input, which can only be read from its start to its \
+         end; it needs a file"
+    )
+}
+
+/// What is wrong with standard output as the place that the function `name` writes to, unless that
+/// writes text.
+pub fn not_to_stdout(name: &str) -> String {
+    format!("`{name}` cannot write to standard output, which is for text; it needs a file")
+}
+
 /// A database server.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Server {

@@ -1,0 +1,48 @@
+// Rows that are added to a file or to a table of a database that is there.
+
+type Line = { day: date, note: string?, amount: decimal }
+let first: list<Line> = [
+  { day: @2026-01-05, note: "a, \"b\"", amount: 1.50d },
+  { day: @2026-01-06, note: null, amount: 2.25d },
+]
+let second: list<Line> = [{ day: @2026-01-07, note: "ข้อความ", amount: 3.00d }]
+
+fn both(read: fn() -> table<Line>) -> table<Line> {
+  let found = read()
+  assert_eq(found |> collect(), union(from_rows(first), from_rows(second)))
+  found
+}
+
+write_csv(from_rows(first), "out/adding/log.csv")
+write_csv(from_rows(second), "out/adding/log.csv", append = true)
+print(read_text("out/adding/log.csv"))
+both(fn() { read_csv<Line>("out/adding/log.csv") }) |> print()
+
+write_json(from_rows(first), "out/adding/log.json")
+write_json(from_rows(second), "out/adding/log.json", append = true)
+print(read_text("out/adding/log.json"))
+both(fn() { read_json<Line>("out/adding/log.json") }) |> count() |> print()
+
+write_sql(from_rows(first), "out/adding/log.db", "log")
+write_sql(from_rows(second), "out/adding/log.db", "log", append = true)
+both(fn() { read_sql<Line>("out/adding/log.db", "select * from log") }) |> count() |> print()
+
+// A file that is not there, or has nothing in it, is written from its start.
+write_text("", "out/adding/new.csv")
+write_csv(from_rows(second), "out/adding/new.csv", append = true)
+print(read_text("out/adding/new.csv"))
+write_sql(from_rows(second), "out/adding/log.db", "other")
+write_sql(from_rows(second), "out/adding/log.db", "other", append = false)
+print(read_sql<{ n: int }>("out/adding/log.db", "select count(*) as n from other"))
+
+// The last line of a file that somebody wrote by hand may have no end.
+write_text("day,note,amount\n2026-01-01,x,1", "out/adding/hand.csv")
+write_csv(from_rows(second), "out/adding/hand.csv", append = true)
+print(read_text("out/adding/hand.csv"))
+
+// The rows can come from the file that they are added to, and the columns of a table can be in
+// another order, or be missing if they may.
+write_csv(read_csv<Line>("out/adding/log.csv"), "out/adding/log.csv", append = true)
+print(read_csv<Line>("out/adding/log.csv") |> count())
+write_sql(from_rows(second) |> select(amount, day), "out/adding/log.db", "log", append = true)
+print(read_sql<Line>("out/adding/log.db", "select * from log") |> tail(1))

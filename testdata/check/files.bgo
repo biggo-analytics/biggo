@@ -1,0 +1,27 @@
+// Mistakes in the functions about files, in adding to a file, and in the names of standard input
+// and standard output.
+type Row = { id: int }
+let rows = from_rows([{ id: 1 }])
+
+exists()
+exists(1)
+let names: list<int> = list_files("*.csv")
+read_text("a.txt", "utf-8")
+read_text("a.txt", encoding = "klingon")
+let size: int = read_text("a.txt")
+write_text("a.txt")
+write_text(rows, "a.txt")
+write_text("some text", "a.txt", append = "yes")
+let done = write_text("some text", "a.txt")
+
+write_csv(rows, "a.csv", append = 1)
+write_csv(rows, "a.csv", append)
+write_parquet(rows, "a.parquet", append = true)
+write_excel(rows, "a.xlsx", append = true)
+
+read_parquet<Row>("-")
+read_excel<Row>("-")
+read_sql<Row>("-", "select 1 as id")
+write_parquet(rows, "-")
+write_excel(rows, "-")
+write_sql(rows, "-", "rows")

@@ -450,13 +450,23 @@ fn ungrouped(whole: &str, decimal: char) -> Option<String> {
 /// either side or parentheses (`(120)`). `decimal` is the mark before the fraction. `None`
 /// for anything else.
 pub fn parse_number(text: &str, decimal: char) -> Option<f64> {
+    // The words that are floats too, such as `inf`, are not numbers of this kind.
+    let value: f64 = plain_number(text, decimal)?.parse().ok()?;
+    value.is_finite().then_some(value)
+}
+
+/// The same number as `read` takes it: `-1234.5`, or `45e-2` for a percentage.
+pub fn plain_number(text: &str, decimal: char) -> Option<String> {
     let (mut text, mut negative) = (text.trim(), false);
     let (mut signed, mut unit, mut percent) = (false, false, false);
     // What stands around the number, from the outside in, and each of it once.
     loop {
-        let bare = if let Some(rest) = text.strip_prefix('(').filter(|_| !signed) {
+        let inside = text
+            .strip_prefix('(')
+            .and_then(|text| text.strip_suffix(')'));
+        let bare = if let Some(rest) = inside.filter(|_| !signed) {
             (signed, negative) = (true, true);
-            rest.strip_suffix(')')?
+            rest
         } else if let Some(rest) = text.strip_prefix(['-', '−', '+']).filter(|_| !signed) {
             (signed, negative) = (true, !text.starts_with('+'));
             rest
@@ -467,7 +477,10 @@ pub fn parse_number(text: &str, decimal: char) -> Option<f64> {
             (unit, percent) = (true, true);
             rest
         } else if !unit && text.contains(|c: char| c.is_ascii_digit()) {
-            let digit = |c: char| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '−' | '+');
+            // A sign may stand between the currency and the number, and so may a parenthesis.
+            let digit = |c: char| {
+                c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '−' | '+' | '(' | ')')
+            };
             let start = text.find(digit).unwrap_or(0);
             let end = text.rfind(digit).map_or(text.len(), |last| {
                 last + text[last..].chars().next().map_or(0, char::len_utf8)
@@ -498,11 +511,21 @@ pub fn parse_number(text: &str, decimal: char) -> Option<f64> {
         return None;
     }
     let whole = ungrouped(whole, decimal)?;
+    if whole.is_empty() && fraction.is_empty() {
+        return None;
+    }
     let exponent = exponent.checked_sub(if percent { 2 } else { 0 })?;
-    // The words that are floats too, such as `inf`, have not come this far.
-    let value: f64 = format!("{whole}.{fraction}e{exponent}").parse().ok()?;
-    let value = if negative { -value } else { value };
-    value.is_finite().then_some(value)
+    let mut plain = String::with_capacity(whole.len() + fraction.len() + 2);
+    plain.push_str(if negative { "-" } else { "" });
+    plain.push_str(&whole);
+    if !fraction.is_empty() {
+        plain.push('.');
+        plain.push_str(fraction);
+    }
+    if exponent != 0 {
+        plain.push_str(&format!("e{exponent}"));
+    }
+    Some(plain)
 }
 
 /// Compiles a regular expression. The error says what is wrong with `pattern` on one line.
@@ -569,6 +592,8 @@ mod tests {
             ("-$5.00", -5.0),
             ("$-5.00", -5.0),
             ("($5.00)", -5.0),
+            ("฿(1,234.50)", -1234.5),
+            ("(1,000.00) €", -1000.0),
             ("฿1,234.50", 1234.5),
             ("1,500 บาท", 1500.0),
             ("US$ 12", 12.0),
@@ -590,6 +615,10 @@ mod tests {
             "1.2.3",
             "12abc",
             "12 kg",
+            "12 (kg)",
+            "(12",
+            "-(12)",
+            "€ (12) €",
             "twelve",
             "inf",
             "nan",

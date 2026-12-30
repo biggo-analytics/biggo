@@ -202,7 +202,7 @@ error: unknown encoding "klingon"; some that are known are "utf-8", "tis-620", "
 38 | read_csv<Sale>("sales.csv", encoding = "klingon")
    |                                        ^^^^^^^^^
 
-error: `read_csv` has no argument `separator`; it takes delimiter, encoding, header, skip, nulls, zone, file_name
+error: `read_csv` has no argument `separator`; it takes delimiter, encoding, header, skip, nulls, decimal, date_format, datetime_format, era, zone, on_error, file_name
   --> check/text.bgo:39:29
    |
 39 | read_csv<Sale>("sales.csv", separator = ";")
@@ -220,19 +220,19 @@ error: positional arguments must come before named arguments
 41 | read_csv<Sale>("sales.csv", delimiter = ";", "x")
    |                                              ^^^
 
-error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `header`, `skip`, `nulls`, `zone` and `file_name` by name
+error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `header`, `skip`, `nulls`, `decimal`, `date_format`, `datetime_format`, `era`, `zone`, `on_error` and `file_name` by name
   --> check/text.bgo:42:1
    |
 42 | read_csv<Sale>(delimiter = ";")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `header`, `skip`, `nulls`, `zone` and `file_name` by name
+error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `header`, `skip`, `nulls`, `decimal`, `date_format`, `datetime_format`, `era`, `zone`, `on_error` and `file_name` by name
   --> check/text.bgo:43:1
    |
 43 | read_csv<Sale>("a.csv", "b.csv")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `read_json` has no argument `encoding`; it takes zone, file_name
+error: `read_json` has no argument `encoding`; it takes decimal, date_format, datetime_format, era, zone, on_error, file_name
   --> check/text.bgo:44:31
    |
 44 | read_json<Sale>("sales.json", encoding = "tis-620")
@@ -262,19 +262,19 @@ error: the delimiter must be one ASCII character other than a quote or a line br
 48 | write_csv(sales, "out.csv", delimiter = "::")
    |                                         ^^^^
 
-error: `write_csv` has no argument `header`; it takes delimiter, encoding
+error: `write_csv` has no argument `header`; it takes delimiter, encoding, append
   --> check/text.bgo:49:29
    |
 49 | write_csv(sales, "out.csv", header = false)
    |                             ^^^^^^
 
-error: `write_csv` takes a table and a file path, and can take `delimiter` and `encoding` by name
+error: `write_csv` takes a table and a file path, and can take `delimiter`, `encoding` and `append` by name
   --> check/text.bgo:50:1
    |
 50 | write_csv(sales, delimiter = ";")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `write_json` does not take named arguments
+error: `write_json` has no argument `delimiter`; it takes append
   --> check/text.bgo:51:31
    |
 51 | write_json(sales, "out.json", delimiter = ";")

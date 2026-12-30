@@ -34,7 +34,9 @@ output.
 | 2 | the command is used incorrectly |
 | 130 | the program was stopped with Ctrl-C. One that another signal ends has the code that the shell gives for it, such as 143 for `SIGTERM` |
 
-Program output goes to standard output. Errors go to standard error.
+Program output goes to standard output. Errors go to standard error, and so do notes, which say something
+about a program that ran, such as how many values of a file
+[could not be read](05-data-sources.md#values-that-cannot-be-read). A note does not change the exit code.
 
 ## biggo run
 
@@ -88,6 +90,10 @@ cat report.bgo | biggo run - 2026-01 north
 
 Paths in such a program are relative to the folder you run the command from. `biggo explain`
 and `biggo check` take `-` the same way, and `biggo explain` takes `-e`.
+
+A program can also take its data from standard input and write a table to standard output, to stand
+between other commands: see
+[Standard input and standard output](05-data-sources.md#standard-input-and-standard-output).
 
 Ctrl-C stops a program, and so does a signal such as `SIGTERM`. A file that it was writing is
 removed: under the name that the program gave it, a file is either whole or as it was before.
@@ -429,8 +435,8 @@ what is in a file.
 
 | File | What is looked at |
 | --- | --- |
-| `.csv`, `.tsv`, `.txt` | The header and the first 10,000 rows. The delimiter is found among `,` `;` tab and `\|` |
-| `.json`, `.jsonl`, `.ndjson` | The first 10,000 objects, of lines or of one array |
+| `.csv`, `.tsv`, `.txt`, also with `.gz` or `.zst` after it | The header and the first 10,000 rows. The delimiter is found among `,` `;` tab and `\|` |
+| `.json`, `.jsonl`, `.ndjson`, also with `.gz` or `.zst` after it | The first 10,000 objects, of lines or of one array |
 | `.parquet` | The schema in the file, which is exact |
 | `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods` | The first sheet, or the one named after the file, as in `biggo infer book.xlsx Targets`; the other sheets are listed in a comment |
 | `.db`, `.sqlite`, `.sqlite3` | The declared columns of the table named after the file, as in `biggo infer shop.db orders` |
@@ -445,6 +451,10 @@ How a column of a text file gets its type:
 - A number that starts with a zero, such as a postal code `01000` or a telephone number, is a
   `string`: as a number it would lose the zero. So is one with a plus and seven digits or more.
 - A column with an empty field in the sample is nullable (`int?`).
+- Dates and numbers that the file writes in [another form](05-data-sources.md#numbers-and-dates-in-another-form),
+  as `31/12/2026` or `1.234,50`, get their types too, and the call says which form it is. There is one
+  form for all of a file. Where the day or the month may come first, or a comma may stand before a
+  fraction or between thousands, a column that can only be read in one way decides for the others.
 - Texts such as `N/A`, `-` and `NULL` among numbers, dates and other values that can be read are
   taken for missing values, and the call has them in `nulls`. That option goes for every column, so
   a comment names the columns of other texts that have them too. A country `NA` among other
@@ -453,13 +463,13 @@ How a column of a text file gets its type:
 - What is printed is always one type and one `let`, whatever the names in the file are.
 
 Comments above the type say what there is to know besides: that a column has no name or the name of
-another, that a JSON field holds a list, and how the values are written that no type reads as they
-are, with the call that does:
+another, that a JSON field holds a list, which forms the call names, and for a column that stays text
+although its values stand for something else, the function that reads them:
 
 ```text
 $ biggo infer orders.csv
-// `paid on` holds dates written like 05/01/2569: parse_date(`paid on`, "%d/%m/%Y", era = "buddhist") reads them
-// `share` holds numbers written like 12.5%: parse_number(share) reads that one as 0.125
+// `paid on` holds dates written like 25/12/2568: `date_format` says how they are read, that one as 2025-12-25
+// `share` holds numbers written like 12.5%: `decimal` says how they are read, that one as 0.125
 // `sent` holds dates that can be read in two ways, such as 02/01/2026: parse_date(sent, "%d/%m/%Y") reads that one as 2026-01-02, and parse_date(sent, "%m/%d/%Y") as 2026-02-01
 // `open` holds truth values written like Yes: to_bool(open) reads them
 // `boxes` is an int but for "TBD" in line 4: try_to_int(boxes) makes null of that
@@ -467,19 +477,20 @@ $ biggo infer orders.csv
 type Orders = {
   `Order ID`: int,
   zip: string,
-  `paid on`: string?,
-  share: string,
+  `paid on`: date?,
+  share: float,
   sent: string,
   open: string,
   boxes: string,
 }
 
-let orders = read_csv<Orders>("orders.csv", delimiter = ";", nulls = ["N/A"])
+let orders = read_csv<Orders>("orders.csv", delimiter = ";", nulls = ["N/A"], decimal = ".", date_format = "%d/%m/%Y", era = "buddhist")
 ```
 
-A call is named only if it reads every value in the sample. Where the day or the month may come
-first, or a comma may stand before a fraction or between thousands, both calls are named: which one
-is right is for you to say.
+A form, or a function, is named only if it reads every value in the sample. Where no column decides what
+a value means, both ways are named, as for `sent`: which one is right is for you to say. For a column
+like `boxes`, in which a few values do not fit, there is also
+[`on_error = "null"`](05-data-sources.md#values-that-cannot-be-read).
 
 A pattern in quotes describes the files that one call reads together:
 

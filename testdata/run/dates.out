@@ -16,6 +16,7 @@ October Friday false true 2569
 09/10/2569 09/10/69
 2026-10-09 2026-10-09 2026-01-05T10:30:00
 2024-02-29 2026-01-05T00:00:00
+2026-10-09 2000-02-29
 null null null
 2026-10-09T14:30:00 2026-10-09T14:00:00 1969-12-31T18:00:00
 1791557099 0 1970-01-02T00:00:00 1970-01-01T00:00:01.5 1969-12-31T23:59:59
@@ -52,9 +53,9 @@ null null
 | null    |
 +---------+
 error: cannot read 'bad' as a date in the pattern `%d/%m/%Y`
-  --> run/dates.bgo:76:29
+  --> run/dates.bgo:78:29
    |
-76 | print(rows |> select(read = parse_date(text, "%d/%m/%Y", era = "buddhist")))
+78 | print(rows |> select(read = parse_date(text, "%d/%m/%Y", era = "buddhist")))
    |                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = in the row with text = "bad"
    = `try_parse_date` gives null instead

@@ -40,10 +40,10 @@ bytecode ── VM ──► values (int, string, list, record, closure, ...)
 | Crate | Role | Approximate size |
 | --- | --- | --- |
 | `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 4,200 lines |
-| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 9,500 |
-| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 5,800 |
-| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 16,600 |
-| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 4,600 |
+| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 9,700 |
+| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 6,400 |
+| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 18,300 |
+| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 4,800 |
 | `biggo-fmt` | formatter | 850 |
 | `biggo-lsp` | language server | 700 |
 | `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,800 |
@@ -54,7 +54,7 @@ nothing about the language (it takes a plan in and returns Arrow batches). What 
 single value, such as what counts as a date or what `like` matches, is in `biggo-plan`. The main
 external dependencies are `arrow` / `parquet` (data format and compute kernels), `rayon` (thread
 pool), `rusqlite` (bundled SQLite), `postgres`, `mysql` and `rustls` (database servers), `calamine`
-and `rust_xlsxwriter` (Excel), `memmap2`, `hashbrown`.
+and `rust_xlsxwriter` (Excel), `flate2` and `zstd` (packed files), `memmap2`, `hashbrown`.
 
 ## Front end: from text to AST
 
@@ -236,7 +236,16 @@ are decoded as many at a time as there are cores, and the scan's filter runs ins
 of a piece is fixed and does not depend on the number of cores, so that the batches that flow out are the
 same on every machine. In a piece the fields are found first, and then each wanted column is read from
 top to bottom. Every source reads a text as `biggo_plan::read` says, so that a value which is written the
-same is read the same from a CSV file, a workbook or a database.
+same is read the same from a CSV file, a workbook or a database. Where the call names another form for
+numbers or dates, a `Spelling` (`biggo-plan/src/spelling.rs`) reads the texts instead, in all of the
+sources that take one. A value that cannot be read is a `Fault`: it ends the piece, or, with
+`on_error = "null"`, it is null, and the piece counts it. What there is to say of a whole query is kept
+in the `Notes` of its plan, which the command prints when the program has ended.
+
+A packed file (`packed.rs`) has to be unpacked from its start to its end. One core does that and cuts what
+comes out at the same places as if it were a file, so that the batches are the same. The pieces are decoded
+by the other cores while it goes on. What comes in through standard input (`stdin.rs`) is held in memory,
+and read like a file that is mapped.
 
 Of a Parquet file (`parts.rs`), the row groups are left out whose least and greatest values show that
 no row can pass the filter (`row_groups.rs`). A piece is a part of a row group that takes about 32 MiB
@@ -247,8 +256,12 @@ all; if few do, only their values are decoded in the other columns. A `count` de
 A text file is mapped into memory (`mapped.rs`), which survives that another program cuts the file
 off meanwhile. A Parquet file is opened once for all of its pieces (`shared.rs`). After each piece the
 reader asks whether another program wrote to the file. The libraries for Parquet and Excel can panic at
-a damaged file, and `guard.rs` makes an error of that. A file is written under another name and gets
-its own once it is whole (`draft.rs`).
+a damaged file, and `guard.rs` makes an error of that.
+
+**Writing**: a file is written under another name and gets its own once it is whole (`draft.rs`). Rows that
+are added to a file are gathered in a file beside it too, and copied to its end when all of them are there;
+if that fails, the file is cut back to the length it had. CSV and JSON text (`write.rs`) is made of one
+batch on each core, and written in the order of the batches.
 
 **Keys** (`keys.rs`), by which rows are grouped or joined, have one of three forms: a number or a date
 is a word of 8 bytes, a single text is its bytes, and anything else is encoded as bytes in Arrow's row

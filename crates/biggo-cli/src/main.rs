@@ -15,7 +15,7 @@ use std::process::ExitCode;
 
 use biggo_eval::{Failure, Outcome, Session, StaticErrors};
 use biggo_exec::{Target, write_file};
-use biggo_syntax::{Interner, SourceFile, shown_path};
+use biggo_syntax::{Interner, SourceFile, shown_path, visible};
 
 const USAGE: &str = "\
 usage: biggo <command> [args]
@@ -227,6 +227,7 @@ fn shown(path: &str) -> String {
 fn read(path: &str) -> Option<String> {
     let text = match path {
         STDIN => {
+            biggo_exec::take_stdin("the program itself comes from there");
             let mut text = String::new();
             io::stdin().read_to_string(&mut text).map(|_| text)
         }
@@ -373,6 +374,14 @@ fn screen_width() -> Option<usize> {
     (width.0 > 0).then_some(width.0.into())
 }
 
+/// Shows what the queries of a program had to say besides their rows. It is not a part of the
+/// output of the program.
+fn print_notes(notes: &[String]) {
+    for note in notes {
+        eprintln!("note: {}", visible(note));
+    }
+}
+
 /// Runs a program. `bundled` are the files it imports, when they come with it and are not
 /// to be read from disk: their paths from `base_dir`, and their sources.
 fn run_source(
@@ -397,6 +406,7 @@ fn run_source(
     }
     let result = session.run(name, source, Outcome::Unused);
     let flushed = session.vm().output().flush();
+    print_notes(&session.vm().notes());
     match result {
         Ok(_) => match flushed {
             Ok(()) => 0,

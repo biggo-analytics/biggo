@@ -1,0 +1,28 @@
+// Files as values: whether they are there, their names, and their text.
+
+print(exists("data/sales.csv"), exists("data"), exists("data/none.csv"))
+print(list_files("data/logs/*.csv"))
+print(list_files("data/logs/none*"), list_files("data/sales.csv"), list_files("data"))
+
+// A program can work with whatever files there are.
+type Hits = { day: date, hits: int }
+list_files("data/logs/*.csv") |> each(fn(path) {
+  let hits = read_csv<Hits>(path)
+  print(path, count(hits))
+})
+
+let text = "one\ntwo\r\nสาม"
+write_text(text, "out/files/text.txt")
+print(read_text("out/files/text.txt") == text)
+write_text("\nfour\n", "out/files/text.txt", append = true)
+print(split(read_text("out/files/text.txt"), "\n"))
+"ราคา ฿5" |> write_text("out/files/thai.txt", encoding = "tis-620")
+print(read_text("out/files/thai.txt", encoding = "tis-620"))
+write_text("", "out/files/empty.txt")
+print(read_text("out/files/empty.txt") == "", exists("out/files/empty.txt"))
+
+// The text of a page that a program puts together.
+let sales = read_csv<{ region: string, qty: int }>("data/sales.csv")
+let page = "# Sales\n\n" + to_markdown(sales |> group(region) |> agg(units = sum(qty)) |> sort(region))
+write_text(page, "out/files/report.md")
+print(read_text("out/files/report.md"))

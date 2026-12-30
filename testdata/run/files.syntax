@@ -1,0 +1,38 @@
+(call print
+  (call exists "data/sales.csv")
+  (call exists "data")
+  (call exists "data/none.csv"))
+(call print (call list_files "data/logs/*.csv"))
+(call print
+  (call list_files "data/logs/none*")
+  (call list_files "data/sales.csv")
+  (call list_files "data"))
+(type Hits {day: date, hits: int})
+(|>
+  (call list_files "data/logs/*.csv")
+  (call each
+    (lambda (path)
+      (block
+        (let hits (call read_csv <Hits> path))
+        (call print path (call count hits))))))
+(let text "one\ntwo\r\nสาม")
+(call write_text text "out/files/text.txt")
+(call print (== (call read_text "out/files/text.txt") text))
+(call write_text "\nfour\n" "out/files/text.txt" (append: true))
+(call print (call split (call read_text "out/files/text.txt") "\n"))
+(|> "ราคา ฿5" (call write_text "out/files/thai.txt" (encoding: "tis-620")))
+(call print (call read_text "out/files/thai.txt" (encoding: "tis-620")))
+(call write_text "" "out/files/empty.txt")
+(call print
+  (== (call read_text "out/files/empty.txt") "")
+  (call exists "out/files/empty.txt"))
+(let sales (call read_csv <{region: string, qty: int}> "data/sales.csv"))
+(let page
+  (+ "# Sales\n\n"
+    (call to_markdown
+      (|> sales
+        (call group region)
+        (call agg (units: (call sum qty)))
+        (call sort region)))))
+(call write_text page "out/files/report.md")
+(call print (call read_text "out/files/report.md"))

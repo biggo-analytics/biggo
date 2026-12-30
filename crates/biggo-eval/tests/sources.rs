@@ -72,9 +72,15 @@ const NUMBERS: &[&str] = &[
     "2e20",
 ];
 
-const FILES: [(&str, &str, &str); 5] = [
+const FILES: [(&str, &str, &str); 7] = [
     ("write_csv(t, \"t.csv\")", "read_csv", "\"t.csv\""),
+    ("write_csv(t, \"t.csv.gz\")", "read_csv", "\"t.csv.gz\""),
     ("write_json(t, \"t.json\")", "read_json", "\"t.json\""),
+    (
+        "write_json(t, \"t.json.zst\")",
+        "read_json",
+        "\"t.json.zst\"",
+    ),
     ("write_excel(t, \"t.xlsx\")", "read_excel", "\"t.xlsx\""),
     (
         "write_parquet(t, \"t.parquet\")",
@@ -117,6 +123,9 @@ fn written(folder: &Path, values: &[String]) -> impl Fn(usize, &str, &str) -> Ve
             run(&mut session, &program).unwrap_or_else(|message| {
                 let name = format!("`c{index}`");
                 let (_, why) = message.split_once(&name).unwrap_or(("", &message));
+                // A file of texts may write them in another way, which an option can say.
+                let why = why.split("; if the file writes them like this").next();
+                let why = why.unwrap_or_default();
                 // A typed file says it of the whole column.
                 match why.contains("which cannot be read as") {
                     true => "error".into(),
@@ -185,15 +194,15 @@ fn a_number_is_the_same_value_in_every_file() {
             let digits = number.trim_start_matches(['-', '0', '.']).len();
             match ty {
                 // `2.0` in a CSV file is a text with a point in it, which no int has.
-                "int" if number.contains(['.', 'e']) => drop(found.remove(0)),
+                "int" if number.contains(['.', 'e']) => drop(found.drain(..2)),
                 // A text says all of its digits. A float is sure of 15, which are those of
                 // the decimal.
                 "decimal" if digits > 16 => {
-                    let mut texts = found.drain(..2);
+                    let mut texts = found.drain(..4);
                     assert!(texts.all(|text| text.contains("6 digits after the point")));
                 }
                 // Neither is it a truth value there, or in JSON, as the text `1` is.
-                "bool" if number.contains('.') => drop(found.drain(..2)),
+                "bool" if number.contains('.') => drop(found.drain(..4)),
                 _ => {}
             }
             compared.push((format!("{number} as {ty}"), found));

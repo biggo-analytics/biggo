@@ -4,9 +4,10 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use arrow::datatypes::DataType as ArrowType;
-use biggo_plan::{ColType, DataType, Field, Format, Quoted, Zone, scalar};
+use biggo_plan::{ColType, DataType, Field, Format, Quoted, Spelling, Zone, scalar};
 use calamine::DataRef;
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
@@ -16,8 +17,10 @@ use crate::columns::{Column, Kind, declare, kind_of};
 use crate::csv::{Place, after_blank_lines, header_names, line_end, line_of, row_end};
 use crate::fields::shortened;
 use crate::guard::guarded;
-use crate::json::{OuterCommas, after_mark, array_items};
+use crate::json::{OuterCommas, after_mark, array_items, starts_array};
+use crate::packed::{Packing, Unpacked, not_packed};
 use crate::scan::{Text, matching};
+use crate::written::Style;
 use crate::{Error, Result, excel};
 
 /// The rows that the types of a text file are worked out from.
@@ -25,8 +28,13 @@ pub const SAMPLE_ROWS: usize = 10_000;
 
 type Object = serde_json::Map<String, serde_json::Value>;
 
-/// The bytes of a JSON array that are looked through for its first items.
+/// The bytes of a JSON array that are looked through for its first items, and of a packed file
+/// that are unpacked at first.
 const SAMPLE_BYTES: usize = 16 << 20;
+
+/// The bytes of a packed file after which something that is wrong with its rows is not laid to
+/// the end of what is unpacked.
+const MOST_BYTES: usize = 256 << 20;
 
 /// What is known of a file before it is looked at.
 #[derive(Default)]
@@ -60,6 +68,8 @@ pub struct Guess {
     pub query: Option<String>,
     /// The zone to read times by that come with their offset from UTC, if there are any.
     pub zone: Option<String>,
+    /// How the dates, the times and the numbers are written, if that is to be said.
+    pub spelling: Spelling,
     /// The texts that stand for a missing value, those that were known among them.
     pub nulls: Vec<String>,
     /// The rows of each file that were looked at, if that may not be all of them.
@@ -113,16 +123,39 @@ fn zone_of(columns: &[Column], notes: &mut Vec<String>) -> Option<String> {
 }
 
 /// What `look` finds in the text of a file.
-fn of_text(
-    path: &Path,
-    shown: &str,
-    look: impl FnOnce(&[u8], &str) -> Result<Look>,
-) -> Result<Look> {
-    let text = Text::of(crate::open(path, shown)?, shown)?;
-    if text.is_empty() {
-        return Err(Error::new(format!("{shown} is empty")));
+fn of_text(path: &Path, shown: &str, look: impl Fn(&[u8], &str) -> Result<Look>) -> Result<Look> {
+    let text = Arc::new(Text::of(crate::open(path, shown)?, shown)?);
+    let empty = || Error::new(format!("{shown} is empty"));
+    let Some(packing) = Packing::of(&text) else {
+        if text.is_empty() {
+            return Err(empty());
+        }
+        return text.read(shown, |text| look(text, shown));
+    };
+    // Of a packed file no more is unpacked than it takes.
+    let mut unpacked = Unpacked::new(&text, packing, shown)?;
+    let mut held = Vec::new();
+    unpacked.fill(&mut held, SAMPLE_BYTES)?;
+    if held.is_empty() {
+        return Err(empty());
     }
-    text.read(shown, |text| look(text, shown))
+    if starts_array(&held) {
+        return look(&unpacked.rest(held)?, shown);
+    }
+    loop {
+        let found = look(&held, shown);
+        // Where the bytes that are there end, a row or a character may not. That is far behind
+        // the rows that are looked at, unless these are very long.
+        let sure = match &found {
+            Ok(look) => !look.whole,
+            Err(_) => held.len() >= MOST_BYTES,
+        };
+        if sure || unpacked.ended() {
+            return found;
+        }
+        let enough = held.len() * 4;
+        unpacked.fill(&mut held, enough)?;
+    }
 }
 
 /// The delimiter that cuts the first rows of a file into the same number of fields, and
@@ -377,8 +410,12 @@ fn kind_of_text(text: &str) -> DataType {
 
 fn look_at_parquet(path: &Path, shown: &str) -> Result<Look> {
     let file = crate::open(path, shown)?;
-    let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
-        .map_err(|err| Error::new(format!("{shown} is not a Parquet file: {err}")))?;
+    let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new());
+    if metadata.is_err() {
+        not_packed(path, shown)?;
+    }
+    let metadata =
+        metadata.map_err(|err| Error::new(format!("{shown} is not a Parquet file: {err}")))?;
     let mut notes = Vec::new();
     let mut columns = Vec::new();
     for field in metadata.schema().fields() {
@@ -462,9 +499,7 @@ fn declared_type(declared: &str) -> Option<DataType> {
 
 fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
     let fail = |err: rusqlite::Error| Error::new(format!("{shown}: {err}"));
-    if !path.exists() {
-        return Err(crate::no_such_file(path, shown));
-    }
+    not_packed(path, shown)?;
     let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
     let connection = rusqlite::Connection::open_with_flags(path, flags).map_err(fail)?;
     let tables: Vec<String> = {
@@ -527,7 +562,7 @@ fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         seen += 1;
     }
     let mut notes = Vec::new();
-    let found = declare(&held, false, &[], &mut notes).fields;
+    let found = declare(&held, false, &[], false, &mut notes).fields;
     let fields = columns
         .drain(..)
         .zip(&found)
@@ -563,6 +598,7 @@ fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         encoding: None,
         sheets: Vec::new(),
         query: Some(query),
+        spelling: Spelling::default(),
         nulls: Vec::new(),
         sampled: None,
         notes,
@@ -631,8 +667,18 @@ fn look_at_excel(path: &Path, shown: &str, known: &Known) -> Result<Look> {
     })
 }
 
+/// The path without the ending that says how the file is packed, if it has one: that of
+/// `sales.csv.gz` is `sales.csv`.
+pub fn unpacked_path(path: &Path) -> PathBuf {
+    match Packing::named(path) {
+        Some(_) => path.with_extension(""),
+        None => path.to_path_buf(),
+    }
+}
+
 /// The format that the name of a file says it is in.
 pub fn format_of(path: &Path) -> Option<Format> {
+    let path = unpacked_path(path);
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match extension.as_str() {
         "csv" | "tsv" | "txt" => Format::Csv,
@@ -784,10 +830,18 @@ pub fn infer(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         };
         // Where a semicolon stands between the columns, a comma does in the numbers.
         let comma = look.delimiter == b';';
-        let declared = declare(&look.columns, comma, &known.nulls, &mut look.notes);
+        let forms = format != Format::Parquet;
+        let declared = declare(&look.columns, comma, &known.nulls, forms, &mut look.notes);
+        let form = |style: Option<&Style>| style.map(|style| Arc::new(style.pattern.clone()));
         Guess {
             format,
             fields: declared.fields,
+            spelling: Spelling {
+                zone: None,
+                decimal: declared.forms.decimal,
+                date: form(declared.forms.date),
+                datetime: form(declared.forms.datetime),
+            },
             zone: zone_of(&look.columns, &mut look.notes),
             delimiter: look.delimiter,
             encoding: look.encoding,

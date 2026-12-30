@@ -223,6 +223,10 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
         ParseDate | TryParseDate | ParseDateTime | TryParseDateTime => {
             let texts = Strs::new(first);
             let pattern = pattern(args)?;
+            if let Some(pattern) = &pattern {
+                let time = matches!(func, ParseDateTime | TryParseDateTime);
+                pattern.reads(time).map_err(Error::new)?;
+            }
             let strict = matches!(func, ParseDate | ParseDateTime);
             // The text that does not fit the pattern is an error, unless null was asked for.
             let refuse = |text: &str, pattern: &Pattern| {

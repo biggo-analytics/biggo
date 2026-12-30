@@ -566,7 +566,9 @@ impl<'a> Formatter<'a> {
         let fits = function.start - first <= LEADING_WIDTH
             && !self.has_line_break(first, function.start)
             && !self.has_comment_before(function.start);
-        if last.name.is_some() || !several_lines || !fits || self.is_parenthesized(last.value) {
+        // The parentheses around an only argument are those of the call.
+        let parenthesized = !leading.is_empty() && self.is_parenthesized(last.value);
+        if last.name.is_some() || !several_lines || !fits || parenthesized {
             return None;
         }
         let mut parts = vec![text("(")];

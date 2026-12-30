@@ -19,9 +19,9 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::draft::{Draft, Target};
 use crate::expr::to_strings;
-use crate::fields::checked;
+use crate::fields::{Fault, checked};
 use crate::guard::guarded_write;
-use crate::scan::{Gathered, Piece, Pieces, Shape, watched};
+use crate::scan::{Batches, Gathered, Piece, Pieces, Shape, Unreadable, watched};
 use crate::shared::Shared;
 use crate::{Error, Result, execute, optimize};
 
@@ -357,23 +357,28 @@ pub(crate) fn text(cell: &DataRef) -> Option<String> {
 /// Reads a cell as a value of the type `dtype`. A cell knows what it holds, a number, text,
 /// a truth value or a time, whatever its column is declared as.
 fn value(cell: &DataRef, dtype: DataType, options: &ReadOptions) -> Read<Scalar> {
-    let of_text = |text: &str| {
+    let spelling = &options.spelling;
+    let is_null = |text: &str| {
         // Text around a number or a date is typed by hand, and often has a space after it.
         let null = |null: &Arc<str>| match dtype {
             DataType::Str => **null == *text,
             _ => **null == *text.trim(),
         };
-        match text.is_empty() || options.nulls.iter().any(null) {
-            true => Ok(Scalar::Null),
-            false => read::value(text, dtype, options.zone),
-        }
+        text.is_empty() || options.nulls.iter().any(null)
+    };
+    let of_text = |text: &str| match is_null(text) {
+        true => Ok(Scalar::Null),
+        false => spelling.value(text, dtype),
     };
     match cell {
         DataRef::Empty | DataRef::Error(_) => Ok(Scalar::Null),
-        DataRef::String(text) | DataRef::DateTimeIso(text) | DataRef::DurationIso(text) => {
-            of_text(text)
-        }
+        DataRef::String(text) => of_text(text),
         DataRef::SharedString(text) => of_text(text),
+        // The program that wrote the workbook gives these their form.
+        DataRef::DateTimeIso(text) | DataRef::DurationIso(text) => match is_null(text) {
+            true => Ok(Scalar::Null),
+            false => read::value(text, dtype, spelling.zone),
+        },
         DataRef::Int(value) => read::of_int(*value, dtype),
         DataRef::Float(value) => read::of_float(*value, dtype),
         DataRef::Bool(value) => match dtype {
@@ -410,7 +415,7 @@ pub(crate) fn cell_in<'c, 'w>(cells: &'c [(u32, DataRef<'w>)], column: u32) -> &
     }
 }
 
-fn read(scan: &Scan, shape: &Shape, batches: &mut Vec<RecordBatch>) -> Result<()> {
+fn read(scan: &Scan, shape: &Shape, batches: &mut Batches) -> Result<()> {
     let (file, options) = (&shape.file, &scan.read);
     let (name, range) = (options.sheet.as_deref(), options.range.as_deref());
     let mut sheet = Sheet::open(&scan.path, file, name, range)?;
@@ -463,6 +468,7 @@ fn read(scan: &Scan, shape: &Shape, batches: &mut Vec<RecordBatch>) -> Result<()
     }
 
     let mut gathered = Gathered::new(shape);
+    let mut lost = Unreadable::default();
     while let Some(row) = next.filter(|_| gathered.wants_more()) {
         gathered.row(batches, |index, field| {
             let cell = cell_in(&cells, places[index]);
@@ -471,10 +477,17 @@ fn read(scan: &Scan, shape: &Shape, batches: &mut Vec<RecordBatch>) -> Result<()
                 DataRef::Error(error) => error.to_string(),
                 cell => text(cell).unwrap_or_default(),
             });
-            value.map_err(|fault| {
-                let place = cell_name((row, places[index]));
-                let what = fault.message(field, "column");
-                Error::new(format!("{file}, sheet {name}, cell {place}: {what}"))
+            value.or_else(|fault| {
+                let message = || {
+                    let place = cell_name((row, places[index]));
+                    let what = shape.told(&fault, field, "column");
+                    format!("{file}, sheet {name}, cell {place}: {what}")
+                };
+                if shape.lenient && field.ty.nullable && matches!(fault, Fault::Unread(..)) {
+                    lost.add(1, message);
+                    return Ok(Scalar::Null);
+                }
+                Err(Error::new(message()))
             })
         })?;
         next = match rows.next(&mut cells) {
@@ -485,12 +498,13 @@ fn read(scan: &Scan, shape: &Shape, batches: &mut Vec<RecordBatch>) -> Result<()
             }
         };
     }
+    batches.lost = lost;
     gathered.flush(batches)
 }
 
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let (scan, shape) = (scan.clone(), shape.clone());
-    let piece = move |batches: &mut Vec<RecordBatch>| {
+    let piece = move |batches: &mut Batches| {
         let source = Shared::open(&scan.path, &shape.file)?;
         watched(
             &shape.file,

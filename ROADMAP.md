@@ -45,13 +45,13 @@ catalog below, a line that starts with `[x]` is done, and a row of a table is st
 | --- | --- |
 | Language | Static typing throughout, functions, lambdas, `match`, lists, records, maps, `import`, functions of the program on columns, functions over any table that has the columns they name |
 | Types | `int` `float` `bool` `string` `date` `datetime` `duration` `decimal`, and a nullable form of each |
-| Library | About 240 built-in functions: math, safe conversion, dates and calendars, strings and regular expressions, aggregates, window functions, lists and maps |
+| Library | About 245 built-in functions: math, safe conversion, dates and calendars, strings and regular expressions, aggregates, window functions, lists and maps |
 | Tables | `where` `select` `derive` `group` + `agg` `join` (7 kinds) `sort` `window` `pivot` `unpivot` `explode` `union` `intersect` `except` `distinct` `sample`, and statistics (`corr` `linreg` `describe` `histogram`) |
-| Data sources | CSV (any delimiter and encoding, titles, no header, texts for null), Excel, Parquet, JSON (lines or one array), SQLite, PostgreSQL, MySQL, many files by a pattern; `biggo infer` writes the row type of a file |
-| Output | `print`, Markdown and HTML, and a `write_` function for CSV, Excel, Parquet, JSON Lines, SQLite, PostgreSQL and MySQL |
+| Data sources | CSV (any delimiter and encoding, titles, no header, texts for null, numbers and dates in another form), Excel, Parquet, JSON (lines or one array), SQLite, PostgreSQL, MySQL, many files by a pattern, files packed with gzip or Zstandard, standard input; `biggo infer` writes the row type of a file |
+| Output | `print`, Markdown and HTML, and a `write_` function for CSV, Excel, Parquet, JSON Lines, SQLite, PostgreSQL and MySQL; rows added to a file or a table; standard output |
 | Engine | Column-at-a-time execution on Apache Arrow, a rule-based optimizer, every stage in parallel, the same result and the same errors for any number of threads |
 | Tools | `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` (errors, hover, completion, formatting), and a VS Code extension |
-| Testing | About 300 automated tests. One runs the 130 example programs in the documentation and compares their output with what the documentation shows; 80 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, and read damaged files; two read and write a real PostgreSQL and a real MySQL server in CI |
+| Testing | About 300 automated tests. One runs the 140 example programs in the documentation and compares their output with what the documentation shows; 90 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, and read damaged files; two read and write a real PostgreSQL and a real MySQL server in CI |
 
 The main limitations today, which the rest of the plan comes from:
 
@@ -287,18 +287,14 @@ its first argument.
 
 Exists: `read_csv` and `write_csv` (with `delimiter`, `encoding`, `header`, `skip`, `nulls`),
 `read_excel` `write_excel`, `read_parquet` `write_parquet`, `read_json` `write_json` (JSON Lines and
-arrays), `read_sql` `write_sql` (SQLite, PostgreSQL and MySQL), patterns that match many files, `zone`
-for times with an offset from UTC, `args()`, `env()`, `biggo infer`.
+arrays), `read_sql` `write_sql` (SQLite, PostgreSQL and MySQL), patterns that match many files, packed
+files, `"-"` for standard input and output, `append`, `decimal`, `date_format` and `era` for numbers and
+dates in another form, `zone` for times with an offset from UTC, `on_error`, `exists`, `list_files`,
+`read_text` `write_text`, `args()`, `env()`, `biggo infer`.
 
 | Feature | What it does | Priority |
 | --- | --- | --- |
-| `read_csv(..., date_format = "%d/%m/%Y", decimal = ",")` | Dates and numbers in the form the file uses, read straight into `date` and `float` columns | Should |
-| `read_csv(..., on_error = "null")` | A value that does not fit its column becomes null, and the number of such values is reported, instead of the first one stopping the query | Should |
-| compressed files | `.csv.gz`, `.json.gz`, `.zst` | Should |
-| standard input and output | `read_csv<T>("-")` and `write_csv(t, "-")`, to use biggo between other commands | Should |
 | pushdown of `where` | biggo's `where` becomes part of the SQL, so the database does that work. The columns and `take` already are for PostgreSQL, and `take` for MySQL. A `take` also ends the reading of a SQLite database, but its filter runs after the rows are read out | Should |
-| appending | `write_csv(t, path, append = true)`, `write_sql(t, path, name, mode = "append")` | Should |
-| files as values | `exists(path)`, `list_files(pattern)`, `read_text(path)`, `write_text(path, s)` | Should |
 | nested JSON | A field inside an object, named by its path in the row type | Should |
 | SQL Server | Through `read_sql` | Later |
 | partitioned Parquet | Reading and writing a directory split by the values of a column | Later |
@@ -313,6 +309,13 @@ for times with an offset from UTC, `args()`, `env()`, `biggo infer`.
 - [x] JSON files that are one array, in addition to JSON Lines
 - [x] Many files in one call, by a pattern such as `"logs/2026-*.csv"`, with the path of each
       row's file in a column (`file_name = "..."`)
+- [x] Numbers and dates in the form a file has them, read straight into their types: `decimal = ","`,
+      `date_format = "%d/%m/%Y"`, `datetime_format`, `era = "buddhist"`. `biggo infer` finds the form
+- [x] `on_error = "null"`: a value that cannot be read becomes null, and a note says how many did
+- [x] Files packed with gzip or Zstandard, read and written part by part
+- [x] Standard input and output as `"-"`, to use biggo between other commands
+- [x] `append = true` for CSV, JSON Lines, text and the tables of a database: all rows, or none
+- [x] Files as values: `exists(path)`, `list_files(pattern)`, `read_text(path)`, `write_text(s, path)`
 - [x] `env(name)` for paths and passwords that do not belong in a program
 - [x] PostgreSQL and MySQL (and MariaDB) through `read_sql` and `write_sql` with an address,
       encrypted connections, and a `take` that stops the server early

@@ -1,0 +1,113 @@
+error: `exists` takes a path
+ --> check/files.bgo:6:1
+  |
+6 | exists()
+  | ^^^^^^^^
+
+error: the path must be string, found int
+ --> check/files.bgo:7:8
+  |
+7 | exists(1)
+  |        ^
+
+error: expected list<int>, found list<string>
+ --> check/files.bgo:8:24
+  |
+8 | let names: list<int> = list_files("*.csv")
+  |                        ^^^^^^^^^^^^^^^^^^^
+
+error: `read_text` takes a file path, and can take `encoding` by name
+ --> check/files.bgo:9:1
+  |
+9 | read_text("a.txt", "utf-8")
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: unknown encoding "klingon"; some that are known are "utf-8", "tis-620", "windows-874", "windows-1252" and "utf-16le"
+  --> check/files.bgo:10:31
+   |
+10 | read_text("a.txt", encoding = "klingon")
+   |                               ^^^^^^^^^
+
+error: expected int, found string
+  --> check/files.bgo:11:17
+   |
+11 | let size: int = read_text("a.txt")
+   |                 ^^^^^^^^^^^^^^^^^^
+
+error: `write_text` takes a text and a file path, and can take `encoding` and `append` by name
+  --> check/files.bgo:12:1
+   |
+12 | write_text("a.txt")
+   | ^^^^^^^^^^^^^^^^^^^
+
+error: the text must be string, found table<{id: int}>
+  --> check/files.bgo:13:12
+   |
+13 | write_text(rows, "a.txt")
+   |            ^^^^
+
+error: `append` must be bool, found string
+  --> check/files.bgo:14:43
+   |
+14 | write_text("some text", "a.txt", append = "yes")
+   |                                           ^^^^^
+
+error: `append` must be bool, found int
+  --> check/files.bgo:17:35
+   |
+17 | write_csv(rows, "a.csv", append = 1)
+   |                                   ^
+
+error: `write_csv` takes a table and a file path, and can take `delimiter`, `encoding` and `append` by name
+  --> check/files.bgo:18:1
+   |
+18 | write_csv(rows, "a.csv", append)
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: `write_parquet` does not take named arguments
+  --> check/files.bgo:19:34
+   |
+19 | write_parquet(rows, "a.parquet", append = true)
+   |                                  ^^^^^^
+
+error: `write_excel` has no argument `append`; it takes sheet
+  --> check/files.bgo:20:29
+   |
+20 | write_excel(rows, "a.xlsx", append = true)
+   |                             ^^^^^^
+
+error: `read_parquet` cannot read from standard input, which can only be read from its start to its end; it needs a file
+  --> check/files.bgo:22:19
+   |
+22 | read_parquet<Row>("-")
+   |                   ^^^
+
+error: `read_excel` cannot read from standard input, which can only be read from its start to its end; it needs a file
+  --> check/files.bgo:23:17
+   |
+23 | read_excel<Row>("-")
+   |                 ^^^
+
+error: `read_sql` cannot read from standard input, which can only be read from its start to its end; it needs a file
+  --> check/files.bgo:24:15
+   |
+24 | read_sql<Row>("-", "select 1 as id")
+   |               ^^^
+
+error: `write_parquet` cannot write to standard output, which is for text; it needs a file
+  --> check/files.bgo:25:21
+   |
+25 | write_parquet(rows, "-")
+   |                     ^^^
+
+error: `write_excel` cannot write to standard output, which is for text; it needs a file
+  --> check/files.bgo:26:19
+   |
+26 | write_excel(rows, "-")
+   |                   ^^^
+
+error: `write_sql` cannot write to standard output, which is for text; it needs a file
+  --> check/files.bgo:27:17
+   |
+27 | write_sql(rows, "-", "rows")
+   |                 ^^^

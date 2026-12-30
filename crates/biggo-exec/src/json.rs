@@ -7,16 +7,16 @@ use std::fmt;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
 use biggo_plan::read::{self, Read, Unread};
-use biggo_plan::{Scan, Zone, nearest};
+use biggo_plan::{Scan, Spelling, nearest};
 use rayon::prelude::*;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::value::RawValue;
 
 use crate::csv::{line_end, line_of};
 use crate::fields::{Fault, Notation, Nulls, Texts, shortened};
-use crate::scan::{PIECE_BYTES, Pieces, Shape, Text, reading};
+use crate::packed::{Cut, Packing, Parts, Unpacked};
+use crate::scan::{Batches, Cells, PIECE_BYTES, Piece, Pieces, Shape, Text, failed, reading};
 use crate::{Error, Result};
 
 /// Where a file starts, after the byte order mark that some programs put there.
@@ -25,6 +25,12 @@ pub(crate) fn after_mark(data: &[u8]) -> usize {
         true => 3,
         false => 0,
     }
+}
+
+/// Whether what starts like this is a JSON array.
+pub(crate) fn starts_array(data: &[u8]) -> bool {
+    let mut text = data[after_mark(data)..].iter();
+    text.find(|byte| !byte.is_ascii_whitespace()) == Some(&b'[')
 }
 
 /// If `data` is one JSON array, the range of what is between its brackets.
@@ -144,19 +150,45 @@ impl Iterator for Ranges {
                 }
             });
         }
-        // A line that begins with a brace begins an object. One that does not may belong to
-        // the object above it.
-        let mut end = start + self.target;
-        while end < data.len() {
-            end = line_end(data, end);
-            if data.get(end) == Some(&b'{') {
-                self.start = end;
-                return Some(start..end);
-            }
+        if let Some(end) = object_start(&data[start..], self.target) {
+            self.start = start + end;
+            return Some(start..start + end);
         }
         self.done = true;
         (start < data.len()).then_some(start..data.len())
     }
+}
+
+/// Where the first line after `from` is that begins an object, as one does that begins with a
+/// brace. One that does not may belong to the object above it.
+fn object_start(data: &[u8], from: usize) -> Option<usize> {
+    let mut end = from;
+    while end < data.len() {
+        end = line_end(data, end);
+        if data.get(end) == Some(&b'{') {
+            return Some(end);
+        }
+    }
+    None
+}
+
+/// The objects of a packed file that are not in an array, cut as `Ranges` cuts them.
+fn parts(
+    unpacked: Unpacked,
+    mut held: Vec<u8>,
+    target: usize,
+) -> Parts<impl FnMut(&[u8]) -> Cut + Send> {
+    held.drain(..after_mark(&held));
+    Parts::new(unpacked, held, 0, move |held| {
+        match object_start(held, target) {
+            Some(end) => Cut::At(end),
+            None => {
+                // Twice as far as was searched for nothing, since it is searched again.
+                let searched = held.len().saturating_sub(target);
+                Cut::Beyond(target + (2 * searched).max(target / 32))
+            }
+        }
+    })
 }
 
 /// The values of the wanted fields of a run of objects, as they are written in the file.
@@ -381,10 +413,9 @@ impl Visitor<'_> for Key<'_, '_> {
     }
 }
 
-/// How JSON writes values: a text between quotes, with escapes in it, and others as they are.
-struct Json {
-    zone: Option<Zone>,
-}
+/// How JSON writes values: a text between quotes, with escapes in it, and others as they are. The
+/// forms that the program named are those of the texts.
+struct Json(Spelling);
 
 /// What a JSON string says, and any other value as it is written.
 fn said(raw: &str) -> Read<Cow<'_, str>> {
@@ -404,27 +435,36 @@ impl Notation for Json {
     fn int(&self, raw: &str) -> Read<i64> {
         // A number in JSON is not an int or a float: `2.0` is 2.
         match raw.starts_with('"') {
-            true => read::int(&said(raw)?),
+            true => self.0.int(&said(raw)?),
             false => read::whole(raw),
         }
     }
     fn float(&self, raw: &str) -> Read<f64> {
-        read::float(&said(raw)?)
+        match raw.starts_with('"') {
+            true => self.0.float(&said(raw)?),
+            false => read::float(raw),
+        }
     }
     fn decimal(&self, raw: &str) -> Read<i128> {
-        read::decimal(&said(raw)?)
+        match raw.starts_with('"') {
+            true => self.0.decimal(&said(raw)?),
+            false => read::decimal(raw),
+        }
     }
     fn boolean(&self, raw: &str) -> Read<bool> {
         read::boolean(&said(raw)?)
     }
     fn date(&self, raw: &str) -> Read<i32> {
-        read::date(&said(raw)?, self.zone)
+        self.0.date(&said(raw)?)
     }
     fn datetime(&self, raw: &str) -> Read<i64> {
-        read::datetime(&said(raw)?, self.zone)
+        self.0.datetime(&said(raw)?)
     }
     fn duration(&self, raw: &str) -> Read<i64> {
-        read::duration(&said(raw)?)
+        match raw.starts_with('"') {
+            true => self.0.duration(&said(raw)?),
+            false => read::duration(raw),
+        }
     }
     /// A number or a truth value is a string too: that of its text.
     fn string(&self, raw: &str, bytes: &mut Vec<u8>) -> Read<()> {
@@ -439,11 +479,15 @@ impl Notation for Json {
     }
 }
 
-/// A file of JSON objects. A field that an object lacks reads as null.
+/// A file of JSON objects, or a part of a packed one. A field that an object lacks reads as null.
 struct File {
     shape: Arc<Shape>,
     text: Arc<Text>,
     items: Option<Range<usize>>,
+    /// The lines of the file that are before the text.
+    lines: usize,
+    /// For a part, all of the file, as it is packed.
+    whole: Option<(Arc<Text>, Packing)>,
 }
 
 impl File {
@@ -463,21 +507,31 @@ impl File {
                 let before = OuterCommas::of(&self.text[items.start..at]).count();
                 format!("{}, item {}", self.shape.file, before + 1)
             }
-            None => format!("{}, line {}", self.shape.file, line_of(&self.text, at)),
+            None => {
+                let line = self.lines + line_of(&self.text, at);
+                format!("{}, line {line}", self.shape.file)
+            }
         }
     }
 
     /// Whether any object of the file has the field `name`.
     fn has(&self, name: &str) -> bool {
-        let ranges = Ranges::new(self.text.clone(), self.items.clone(), PIECE_BYTES);
-        let ranges: Vec<Range<usize>> = ranges.collect();
-        ranges.into_par_iter().any(|range| {
+        let seen = |text: &[u8]| {
             let names = [name];
             let mut grid = Grid::new(&names);
-            let text = self.text(range).unwrap_or("");
+            let text = std::str::from_utf8(text).unwrap_or("");
             grid.fill(text, self.array(), usize::MAX);
             grid.seen[0]
-        })
+        };
+        if let Some((packed, packing)) = &self.whole {
+            let unpacked = Unpacked::new(packed, *packing, &self.shape.file);
+            let parts = unpacked.map(|unpacked| parts(unpacked, Vec::new(), PIECE_BYTES));
+            let mut parts = parts.into_iter().flatten().map_while(Result::ok);
+            return parts.any(|part| seen(&part.text));
+        }
+        let ranges = Ranges::new(self.text.clone(), self.items.clone(), PIECE_BYTES);
+        let ranges: Vec<Range<usize>> = ranges.collect();
+        ranges.into_par_iter().any(|range| seen(&self.text[range]))
     }
 
     /// What to say of a field that no object of the file has. `others` are the names of
@@ -511,7 +565,7 @@ impl File {
 
     /// Reads a piece of the file. The first one also looks for wanted fields that are not in
     /// the file at all.
-    fn read(&self, range: Range<usize>, first: bool, batches: &mut Vec<RecordBatch>) -> Result<()> {
+    fn read(&self, range: Range<usize>, first: bool, batches: &mut Batches) -> Result<()> {
         let shape = &*self.shape;
         let names: Vec<&str> = shape.read.fields.iter().map(|field| &*field.name).collect();
         let mut grid = Grid::new(&names);
@@ -536,9 +590,20 @@ impl File {
         }
 
         let places: Vec<usize> = (0..names.len()).collect();
-        let notation = Json { zone: shape.zone };
-        let rows = grid.rows();
-        let bad = shape.rows(&grid, rows, &places, Nulls::None, &notation, batches)?;
+        let plain = || Spelling::plain(shape.zone);
+        let notation = Json(shape.spelling.clone().unwrap_or_else(plain));
+        let cells = Cells {
+            texts: &grid,
+            count: grid.rows(),
+            places: &places,
+            nulls: Nulls::None,
+        };
+        let told = |row: usize, index: usize, fault: Fault| {
+            let place = self.place(range.start + grid.starts[row]);
+            let what = shape.told(&fault, &shape.read.fields[index], "field");
+            format!("{place}: {what}")
+        };
+        let bad = shape.rows(&cells, &notation, batches, told)?;
         if let Some((row, place, fault)) = bad {
             let field = &shape.read.fields[place];
             // Which is the word for it when no object has the field.
@@ -546,11 +611,7 @@ impl File {
                 let known: Vec<&str> = grid.known.iter().map(|name| &**name).collect();
                 return Err(self.no_field(&field.name, &known));
             }
-            let place = self.place(range.start + grid.starts[row]);
-            return Err(Error::new(format!(
-                "{place}: {}",
-                fault.message(field, "field")
-            )));
+            return Err(Error::new(told(row, place, fault)));
         }
         match wrong {
             Some((at, what)) => {
@@ -562,25 +623,55 @@ impl File {
     }
 }
 
+/// A piece that reads a part of `file`, which may be its first.
+fn piece(file: Arc<File>, range: Range<usize>, first: bool) -> Piece {
+    let (text, shown) = (file.text.clone(), file.shape.file.clone());
+    reading(&text, &shown, move |batches| {
+        file.read(range, first, batches)
+    })
+}
+
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
-    let text = Arc::new(Text::open(scan)?);
-    let items = text.read(&scan.display_path, |text| {
-        array_items(text, &scan.display_path)
-    })?;
+    let shown = &scan.display_path;
+    let mut text = Arc::new(Text::open(scan)?);
+    if let Some(packing) = Packing::of(&text) {
+        let mut unpacked = Unpacked::new(&text, packing, shown)?;
+        let mut held = Vec::new();
+        unpacked.fill(&mut held, PIECE_BYTES)?;
+        if !starts_array(&held) {
+            let shape = shape.clone();
+            let parts = parts(unpacked, held, PIECE_BYTES).enumerate();
+            return Ok(Box::new(parts.map(move |(index, part)| match part {
+                Err(err) => failed(err),
+                Ok(part) => {
+                    let whole = 0..part.text.len();
+                    let file = File {
+                        shape: shape.clone(),
+                        text: part.text,
+                        items: None,
+                        lines: part.lines,
+                        whole: Some((text.clone(), packing)),
+                    };
+                    piece(Arc::new(file), whole, index == 0)
+                }
+            })));
+        }
+        // An array is looked at from both of its ends.
+        text = Arc::new(Text::Held(unpacked.rest(held)?));
+    }
+    let items = text.read(shown, |text| array_items(text, shown))?;
     let ranges = Ranges::new(text.clone(), items.clone(), PIECE_BYTES);
     let file = Arc::new(File {
         shape: shape.clone(),
         text,
         items,
+        lines: 0,
+        whole: None,
     });
-    let pieces = ranges.enumerate().map(move |(index, range)| {
-        let (text, shown) = (file.text.clone(), file.shape.file.clone());
-        let file = file.clone();
-        reading(&text, &shown, move |batches| {
-            file.read(range, index == 0, batches)
-        })
-    });
-    Ok(Box::new(pieces))
+    let pieces = ranges.enumerate();
+    Ok(Box::new(pieces.map(move |(index, range)| {
+        piece(file.clone(), range, index == 0)
+    })))
 }
 
 #[cfg(test)]
@@ -588,6 +679,7 @@ mod tests {
     use biggo_plan::{ColType, DataType, Field};
 
     use super::*;
+    use crate::packed::tests::gzip;
 
     /// Reads a text as a file cut into pieces of about `target` bytes: the rows as text, and
     /// the message if there is one.
@@ -598,7 +690,7 @@ mod tests {
             .collect();
         let shape = Arc::new(Shape::plain("x.json", fields));
         let text = Arc::new(Text::Held(text.as_bytes().to_vec()));
-        let mut batches = Vec::new();
+        let mut batches = Batches::default();
         let mut run = || {
             let items = array_items(&text, "x.json")?;
             let ranges = Ranges::new(text.clone(), items.clone(), target);
@@ -606,6 +698,8 @@ mod tests {
                 shape: shape.clone(),
                 text: text.clone(),
                 items,
+                lines: 0,
+                whole: None,
             };
             for (index, range) in ranges.enumerate() {
                 file.read(range, index == 0, &mut batches)?;
@@ -614,7 +708,7 @@ mod tests {
         };
         let message = run().err().map_or(String::new(), |err: Error| err.message);
         let mut rows = Vec::new();
-        for batch in &batches {
+        for batch in batches.iter() {
             let texts = batch.columns().iter().map(|column| {
                 let texts = crate::expr::to_strings(column).unwrap();
                 let texts = arrow::array::AsArray::as_string::<i32>(&texts).iter();
@@ -666,6 +760,34 @@ mod tests {
         }
         for empty in ["", "\n", "[]", " [ \n ] "] {
             assert_eq!(read(empty, &[("id", INT)], 10), (vec![], String::new()));
+        }
+    }
+
+    #[test]
+    fn a_packed_text_is_cut_where_the_text_is() {
+        let long = format!("{{\"id\":1,\"s\":\"{}\"}}\n", "x".repeat(300));
+        let texts = [
+            "{\"id\":1}\n{\"id\":2}\r\n\n{\"id\":3}\r{\n\"id\":4}\n".to_string(),
+            "{\"id\":1} {\"id\":2}\n  {\"id\":3}\n{\"id\":4}".to_string(),
+            format!("\u{feff}{{\"id\":0}}\n{long}{{\"id\":2}}\n{long}{long}"),
+            "\n\n{\"id\":1}\n".to_string(),
+            "{\"id\":1".to_string(),
+            String::new(),
+        ];
+        for text in &texts {
+            let source = Arc::new(Text::Held(text.as_bytes().to_vec()));
+            let packed = Arc::new(Text::Held(gzip(text.as_bytes())));
+            for target in [1, 7, 11, 40, 64, 320, 1000] {
+                let ranges = Ranges::new(source.clone(), None, target);
+                let known: Vec<&[u8]> = ranges.map(|range| &source[range]).collect();
+                let mut unpacked = Unpacked::new(&packed, Packing::Gzip, "x.json.gz").unwrap();
+                let mut held = Vec::new();
+                unpacked.fill(&mut held, 5).unwrap();
+                let parts = parts(unpacked, held, target).map(|part| part.unwrap().text);
+                let found: Vec<Arc<Text>> = parts.collect();
+                let found: Vec<&[u8]> = found.iter().map(|part| &part[..]).collect();
+                assert_eq!(found, known, "{text:?} cut at {target}");
+            }
         }
     }
 

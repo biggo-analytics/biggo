@@ -1,0 +1,45 @@
+// Numbers and dates in the form that a file has them in.
+
+type Order = {
+  order: int,
+  day: date,
+  shipped: datetime?,
+  amount: decimal,
+  share: float,
+  units: int?,
+}
+let orders = read_csv<Order>(
+  "data/european.csv",
+  delimiter = ";",
+  decimal = ",",
+  date_format = "%d/%m/%Y",
+  datetime_format = "%d/%m/%Y %H:%M",
+)
+print(orders)
+print(orders |> where(shipped - to_datetime(day) > days(1) and amount < 0.0) |> select(order, units))
+
+type Bill = { `เลขที่`: int, `วันที่`: date?, `เวลา`: datetime?, `ยอด`: float }
+let bills = read_csv<Bill>(
+  "data/thai_dates.csv",
+  decimal = ".",
+  date_format = "%d/%m/%Y",
+  datetime_format = "%d/%m/%Y %H:%M",
+  era = "buddhist",
+)
+print(bills)
+
+// The options can be computed.
+let mark = if count(bills) > 1 { "," } else { "." }
+print(read_csv<{ amount: float }>("data/european.csv", delimiter = ";", decimal = mark))
+
+// A value that cannot be read is null where the column can hold one.
+type Line = { id: int, day: date?, units: int?, price: float? }
+let lines = read_csv<Line>("data/untidy.csv", on_error = "null")
+print(lines)
+print(lines |> where(is_null(day)) |> select(id))
+print(lines |> drop_nulls() |> count())
+type Quote = { id: int, day: date?, price: float? }
+print(read_json<Quote>("data/untidy.json", decimal = ",", date_format = "%d/%m/%Y", on_error = "null"))
+
+// It stops the program otherwise.
+print(read_csv<Line>("data/untidy.csv", on_error = "stop"))

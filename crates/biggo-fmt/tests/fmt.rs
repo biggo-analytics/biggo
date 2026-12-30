@@ -200,6 +200,11 @@ fn functions_as_values() {
         "xs |> fold(0, fn(sum, x) { let y = x * 2\n sum + y })",
         "xs\n  |> fold(0, fn(sum, x) {\n    let y = x * 2\n    sum + y\n  })\n",
     );
+    // Also when it is the only argument, with parentheses of its own or on a line of its own.
+    let only = "xs\n  |> each(fn(x) {\n    print(x)\n  })\n";
+    check("xs |> each(fn(x) {\nprint(x)\n})", only);
+    check("xs |> each((fn(x) {\nprint(x)\n}))", only);
+    check("xs\n|> each(\n  fn(x) {\n    print(x)\n  },\n)", only);
     // Not when what comes before it needs lines of its own.
     check(
         "each(\n  xs,\n  fn(x) {\n    print(x)\n  },\n)",
