@@ -15,10 +15,11 @@ use arrow::datatypes::{
     TimestampMicrosecondType,
 };
 use arrow::error::ArrowError;
-use biggo_plan::{BinaryOp, DataType, Expr, ExprKind, ScalarFn, scalar};
+use biggo_plan::read::Unread;
+use biggo_plan::{BinaryOp, DataType, Expr, ExprKind, ScalarFn, Zone, scalar};
 
 use crate::convert::{arrow_type, decimals, scalar_array};
-use crate::{Error, Result};
+use crate::{Error, Result, fields};
 
 /// The value of an expression for a batch: one value per row, or a single value that holds
 /// for every row.
@@ -175,13 +176,43 @@ fn cast(array: &ArrayRef, to: &ArrowType) -> Result<ArrayRef> {
     Ok(cast_with_options(array, to, &options)?)
 }
 
-/// Converts values as a program asks with `to_int` and its like, and says which value does
-/// not convert in the words of the language.
-fn convert(array: &ArrayRef, to: DataType) -> Result<ArrayRef> {
-    cast(array, &arrow_type(to)).map_err(|err| match crate::scan::quoted_value(&err.0) {
-        Some(value) => Error(format!("cannot convert '{value}' to {}", to.with_article())),
-        None => err,
-    })
+/// Converts values as a program asks with `to_int` and its like. A value that does not
+/// convert is an error, or null if the program asked for that. `zone` says by whose clocks
+/// to read a text that has an offset from UTC.
+pub(crate) fn convert(
+    array: &ArrayRef,
+    to: DataType,
+    zone: Option<Zone>,
+    or_null: bool,
+) -> Result<ArrayRef> {
+    if let Some(texts) = array.as_string_opt::<i32>() {
+        return fields::convert(texts, to, zone, or_null);
+    }
+    let converted = arrow::compute::cast(array, &arrow_type(to))?;
+    if !or_null && converted.null_count() > array.null_count() {
+        let lost = |&row: &usize| array.is_valid(row) && converted.is_null(row);
+        let row = (0..array.len()).find(lost).unwrap_or(0);
+        let value = to_strings(&array.slice(row, 1))?;
+        return Err(Error(format!(
+            "cannot convert {} to {}{}",
+            value.as_string::<i32>().value(0),
+            to.with_article(),
+            Unread::Range.advice(to)
+        )));
+    }
+    Ok(converted)
+}
+
+/// The zone that an argument names, which is the same for every row.
+pub(crate) fn zone(name: Option<&Col>) -> Result<Option<Zone>> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let names = name.values().as_string::<i32>();
+    match names.is_empty() || names.is_null(0) {
+        true => Ok(None),
+        false => Zone::named(names.value(0)).map(Some).map_err(Error),
+    }
 }
 
 /// Wraps the result of a kernel: single if both operands were.
@@ -611,10 +642,11 @@ fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Res
                 })?;
                 Ok(Arc::new(result) as ArrayRef)
             }
-            _ => convert(array, dtype),
+            _ => convert(array, dtype, None, false),
         }),
         ScalarFn::ToFloat | ScalarFn::ToDecimal | ScalarFn::ToDate | ScalarFn::ToDateTime => {
-            first.map(|array| convert(array, dtype))
+            let zone = zone(args.first())?;
+            first.map(|array| convert(array, dtype, zone, false))
         }
         ScalarFn::Substring
         | ScalarFn::Replace
@@ -647,6 +679,8 @@ fn call(func: ScalarFn, mut args: Vec<Col>, dtype: DataType, rows: usize) -> Res
         | ScalarFn::Week
         | ScalarFn::Quarter
         | ScalarFn::DayOfYear
+        | ScalarFn::ToZone
+        | ScalarFn::ToUtc
         | ScalarFn::StartOfWeek
         | ScalarFn::StartOfMonth
         | ScalarFn::StartOfQuarter

@@ -803,7 +803,8 @@ fn files_that_do_not_fit_their_options_are_explained() {
         (
             format!("print(read_json<{{ id: int }}>(\"{data}/bad_array.json\"))"),
             format!(
-                "error: {data}/bad_array.json: every item must be one JSON object, but one is 5"
+                "error: {data}/bad_array.json, item 2: every item must be one JSON object, but this \
+                 one is 5"
             ),
         ),
         (
@@ -837,12 +838,15 @@ fn files_that_do_not_fit_their_options_are_explained() {
         ),
         (
             format!("print(read_excel<{{ id: int, branch: int }}>(\"{data}/book.xlsx\", skip = 3))"),
-            format!("error: column `branch` of {data}/book.xlsx: cannot read 'north' as an int"),
+            format!(
+                "error: {data}/book.xlsx, sheet \"Sales\", cell B5: cannot read 'north' as an int \
+                 for column `branch`"
+            ),
         ),
         (
             format!("print(read_excel<{{ id: int, units: int }}>(\"{data}/book.xlsx\", skip = 3))"),
             format!(
-                "error: column `units` of {data}/book.xlsx has missing values, \
+                "error: {data}/book.xlsx, sheet \"Sales\", cell C6: column `units` has no value, \
                  but is declared `int`; declare it `int?`"
             ),
         ),

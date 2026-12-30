@@ -13,7 +13,7 @@
       (priced: (call count price))
       (last: (call max at))
       (longest: (call max took)))))
-(type Loose {id: string, units: string?, note: string, sold on: string, ok: string})
+(type Loose {id: string, units: string?, note: string?, sold on: string, ok: string})
 (call print
   (|>
     (call read_excel <Loose> "data/book.xlsx" (skip: 3))
@@ -53,9 +53,14 @@
   (|> summary (call select branch units))
   "out/named.xlsx"
   (sheet: "By branch"))
+(call write_excel
+  (|> summary (call select branch units))
+  "out/named.xlsx"
+  (sheet: "By branch"))
 (call print
   (|>
     (call read_excel <{branch: string, units: int?}> "out/named.xlsx"
       (sheet: "By branch")
       (file_name: "branch"))
     (call count)))
+(call write_excel summary "data/book.xlsx" (sheet: "Plain"))

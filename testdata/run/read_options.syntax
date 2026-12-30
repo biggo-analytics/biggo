@@ -1,4 +1,4 @@
-(type Line {id: int, region: string?, units: int?, price: float?, note: string})
+(type Line {id: int, region: string?, units: int?, price: float?, note: string?})
 (let report
   (call read_csv <Line> "data/report_title.csv"
     (skip: 3)

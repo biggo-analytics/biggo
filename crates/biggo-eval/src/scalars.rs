@@ -153,7 +153,7 @@ pub fn call(func: ScalarFn, args: &[Value]) -> Option<Result<Value, String>> {
         (Trunc, [Value::Float(value), Value::Int(digits)]) => {
             Value::Float(scalar::float_trunc(*value, *digits))
         }
-        (ParseNumber, [Value::Str(value)]) => match strings::parse_number(value) {
+        (ParseNumber, [Value::Str(value)]) => match strings::parse_number(value, '.') {
             Some(number) => Value::Float(number),
             None => Value::Null,
         },

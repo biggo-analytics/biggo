@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use biggo_plan::{
     self as plan, AggCall, AggFn, ColType, CsvOptions, DataType, Extra, Field, Format, JoinColumn,
-    JoinKind, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, dates, text,
+    JoinKind, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn, Zone, dates, text,
 };
 use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp, Date, ExprId};
@@ -204,7 +204,6 @@ pub(crate) fn pass_through(field: &Field) -> (Arc<str>, plan::Expr) {
     )
 }
 
-/// The whole number that an expression writes out, with or without a minus sign.
 /// An argument that a call which reads or writes a file takes by name.
 #[derive(Clone, Copy)]
 struct FileOption {
@@ -212,84 +211,48 @@ struct FileOption {
     /// How a message refers to the value.
     what: &'static str,
     ty: fn() -> Type,
-    /// The value when the call leaves the argument out.
-    default: fn(Span) -> Expr,
 }
 
-const FILE_NAME: FileOption = FileOption {
-    name: "file_name",
-    what: "the column for the file name",
-    ty: || Type::Str,
-    default: |span| Expr::new(ExprKind::Null, Type::Null, span),
-};
-
-/// What `read_csv` takes by name. `write_csv` takes the first two. The column for the file
-/// name is last, where `read` looks for it.
-const READ_CSV_OPTIONS: [FileOption; 6] = [
-    FileOption {
-        name: "delimiter",
-        what: "the delimiter",
-        ty: || Type::Str,
-        default: |span| Expr::new(ExprKind::Str(",".into()), Type::Str, span),
-    },
-    FileOption {
-        name: "encoding",
-        what: "the encoding",
-        ty: || Type::Str,
-        default: |span| Expr::new(ExprKind::Str("utf-8".into()), Type::Str, span),
-    },
-    FileOption {
-        name: "header",
-        what: "`header`",
-        ty: || Type::Bool,
-        default: |span| Expr::new(ExprKind::Bool(true), Type::Bool, span),
-    },
-    FileOption {
-        name: "skip",
-        what: "`skip`",
-        ty: || Type::Int,
-        default: |span| Expr::new(ExprKind::Int(0), Type::Int, span),
-    },
-    FileOption {
-        name: "nulls",
-        what: "`nulls`",
-        ty: || Type::List(Box::new(Type::Str)),
-        default: |span| {
-            let none = Type::List(Box::new(Type::Str));
-            Expr::new(ExprKind::List(Vec::new()), none, span)
-        },
-    },
-    FILE_NAME,
-];
-
-/// An option of `read_excel` that the call can leave out, where null means that it did.
-const fn optional(name: &'static str, what: &'static str) -> FileOption {
+const fn text_option(name: &'static str, what: &'static str) -> FileOption {
     FileOption {
         name,
         what,
         ty: || Type::Str,
-        default: |span| Expr::new(ExprKind::Null, Type::Null, span),
     }
 }
 
-/// What `read_excel` takes by name: the sheet and the block of cells, then what `read_csv`
-/// takes to say how a table is laid out.
-const READ_EXCEL_OPTIONS: [FileOption; 6] = [
-    optional("sheet", "the name of the sheet"),
-    optional("range", "the range"),
-    READ_CSV_OPTIONS[2],
-    READ_CSV_OPTIONS[3],
-    READ_CSV_OPTIONS[4],
-    FILE_NAME,
-];
-
-/// The sheet that `write_excel` writes, which is named `Sheet1` unless the call names it.
-const WRITE_SHEET: FileOption = FileOption {
-    name: "sheet",
-    what: "the name of the sheet",
-    ty: || Type::Str,
-    default: |span| Expr::new(ExprKind::Str("Sheet1".into()), Type::Str, span),
+const DELIMITER: FileOption = text_option("delimiter", "the delimiter");
+const ENCODING: FileOption = text_option("encoding", "the encoding");
+const SHEET: FileOption = text_option("sheet", "the name of the sheet");
+const RANGE: FileOption = text_option("range", "the range");
+const ZONE: FileOption = text_option("zone", "the time zone");
+const FILE_NAME: FileOption = text_option("file_name", "the column for the file name");
+const HEADER: FileOption = FileOption {
+    name: "header",
+    what: "`header`",
+    ty: || Type::Bool,
 };
+const SKIP: FileOption = FileOption {
+    name: "skip",
+    what: "`skip`",
+    ty: || Type::Int,
+};
+const NULLS: FileOption = FileOption {
+    name: "nulls",
+    what: "`nulls`",
+    ty: || Type::List(Box::new(Type::Str)),
+};
+
+/// What the functions that read a file or a database take by name. `TableOp::build` gives
+/// each its meaning.
+fn read_options(format: Format) -> &'static [FileOption] {
+    match format {
+        Format::Csv => &[DELIMITER, ENCODING, HEADER, SKIP, NULLS, ZONE, FILE_NAME],
+        Format::Excel => &[SHEET, RANGE, HEADER, SKIP, NULLS, ZONE, FILE_NAME],
+        Format::Json | Format::Parquet => &[ZONE, FILE_NAME],
+        Format::Sqlite | Format::Postgres | Format::Mysql => &[ZONE],
+    }
+}
 
 /// The names of options, for a message: "`a`, `b` and `c`".
 fn option_names(options: &[FileOption]) -> String {
@@ -303,6 +266,7 @@ fn option_names(options: &[FileOption]) -> String {
     }
 }
 
+/// The whole number that an expression writes out, with or without a minus sign.
 fn written_int(expr: &Expr) -> Option<i64> {
     match &expr.kind {
         ExprKind::Int(number) => Some(*number),
@@ -799,6 +763,7 @@ impl Cx<'_> {
                         let fixed: &[(usize, &str)] = match func {
                             ScalarFn::Round | ScalarFn::Trunc => &[(1, "the number of digits")],
                             ScalarFn::Hash => &[(1, "the seed")],
+                            ScalarFn::ParseNumber => &[(1, "the decimal mark")],
                             ScalarFn::Like | ScalarFn::RegexCount => &[(1, "the pattern")],
                             ScalarFn::FormatPercent => &[(1, "the number of decimals")],
                             ScalarFn::FormatNumber => {
@@ -811,6 +776,12 @@ impl Cx<'_> {
                             | ScalarFn::ParseDateTime
                             | ScalarFn::TryParseDate
                             | ScalarFn::TryParseDateTime => &[(1, "the pattern"), (2, "the era")],
+                            ScalarFn::ToZone
+                            | ScalarFn::ToUtc
+                            | ScalarFn::ToDate
+                            | ScalarFn::ToDateTime
+                            | ScalarFn::TryToDate
+                            | ScalarFn::TryToDateTime => &[(1, "the time zone")],
                             _ => &[],
                         };
                         for (index, what) in fixed {
@@ -1036,31 +1007,30 @@ impl Cx<'_> {
         if schema.fields.is_empty() {
             return self.error(row_type.span, "the row type needs at least one column");
         }
-        let takes: &[FileOption] = match format {
-            Format::Csv => &READ_CSV_OPTIONS,
-            Format::Excel => &READ_EXCEL_OPTIONS,
-            Format::Json | Format::Parquet => &[FILE_NAME],
-            Format::Sqlite | Format::Postgres | Format::Mysql => &[],
-        };
-        let Some((positional, mut options)) = self.file_args(call, takes, false) else {
+        let takes = read_options(format);
+        let Some((positional, mut given)) = self.file_args(call, takes, false) else {
             return Expr::error(call.span);
         };
         // The column that takes the name of the file is settled now. The other options are
         // values that the program can compute.
-        let file_column = match options.pop().filter(|_| !takes.is_empty()).flatten() {
-            Some(column) => match self.file_column(&schema, &column) {
-                Some(column) => Some(column),
-                None => return Expr::error(call.span),
-            },
-            None => None,
-        };
+        let mut file_column = None;
+        if let Some(at) = given.iter().position(|(name, _)| *name == FILE_NAME.name) {
+            file_column = self.file_column(&schema, &given.remove(at).1);
+            if file_column.is_none() {
+                return Expr::error(call.span);
+            }
+        }
         let texts: &[(ExprId, &str)] = match (format, positional) {
             (Format::Sqlite, [path, query]) => &[
                 (path.value, "the database path"),
                 (query.value, "the query"),
             ],
             (Format::Sqlite, _) => {
-                let message = "`read_sql` takes the path of a SQLite database and a query";
+                let message = format!(
+                    "`read_sql` takes the path of a SQLite database and a query, \
+                     and can take {} by name",
+                    option_names(takes)
+                );
                 return self.error(call.span, message);
             }
             (_, [path]) => &[(path.value, "the file path")],
@@ -1079,13 +1049,13 @@ impl Cx<'_> {
                 None => return Expr::error(call.span),
             }
         }
-        let defaults = takes.iter().map(|option| (option.default)(call.span));
-        let options = options.into_iter().zip(defaults);
-        params.extend(options.map(|(given, default)| given.unwrap_or(default)));
+        let (options, values): (Vec<_>, Vec<_>) = given.into_iter().unzip();
+        params.extend(values);
         let op = TableOp::Read {
             format,
             schema: schema.clone(),
             file_column,
+            options,
         };
         self.table(call.span, op, Vec::new(), params, schema)
     }
@@ -1094,12 +1064,13 @@ impl Cx<'_> {
         let Some((table, _)) = self.table_arg(call, 0) else {
             return Expr::error(call.span);
         };
-        let takes: &[FileOption] = match builtin {
-            Builtin::WriteCsv => &READ_CSV_OPTIONS[..2],
-            Builtin::WriteExcel => &[WRITE_SHEET],
-            _ => &[],
+        // What the call can say by name, and what holds when it does not.
+        let (takes, defaults): (&[FileOption], &[&str]) = match builtin {
+            Builtin::WriteCsv => (&[DELIMITER, ENCODING], &[",", "utf-8"]),
+            Builtin::WriteExcel => (&[SHEET], &["Sheet1"]),
+            _ => (&[], &[]),
         };
-        let Some((positional, options)) = self.file_args(call, takes, true) else {
+        let Some((positional, given)) = self.file_args(call, takes, true) else {
             return Expr::error(call.span);
         };
         let texts: &[(ExprId, &str)] = match (builtin, positional) {
@@ -1133,21 +1104,25 @@ impl Cx<'_> {
                 None => return Expr::error(call.span),
             }
         }
-        let defaults = takes.iter().map(|option| (option.default)(call.span));
-        let options = options.into_iter().zip(defaults);
-        args.extend(options.map(|(given, default)| given.unwrap_or(default)));
+        for (option, &default) in takes.iter().zip(defaults) {
+            let value = given.iter().find(|(name, _)| *name == option.name);
+            args.push(match value {
+                Some((_, value)) => value.clone(),
+                None => Expr::new(ExprKind::Str(default.into()), Type::Str, call.span),
+            });
+        }
         Expr::new(ExprKind::Builtin(builtin, args), Type::Unit, call.span)
     }
 
     /// Separates the arguments of a call that reads or writes a file: those before the
     /// first named one, and the options in `takes`, which are given by name. Returns the
-    /// first, and for each option of `takes` the value the call gives it, if it gives one.
+    /// first, and the name and the value of each option that the call gives.
     fn file_args<'c>(
         &mut self,
         call: &Call<'c>,
         takes: &[FileOption],
         writing: bool,
-    ) -> Option<(&'c [ArgSrc], Vec<Option<Expr>>)> {
+    ) -> Option<(&'c [ArgSrc], Vec<(&'static str, Expr)>)> {
         let args = call.args;
         if takes.is_empty() {
             return self
@@ -1156,7 +1131,7 @@ impl Cx<'_> {
         }
         let named = args.iter().position(|arg| arg.name.is_some());
         let (positional, options) = args.split_at(named.unwrap_or(args.len()));
-        let mut given: Vec<Option<Expr>> = vec![None; takes.len()];
+        let mut given: Vec<(&'static str, Expr)> = Vec::new();
         for arg in options {
             let Some(name) = arg.name else {
                 let span = self.ast.span(arg.value);
@@ -1167,7 +1142,7 @@ impl Cx<'_> {
                 return None;
             };
             let written = self.text(name.name);
-            let Some(index) = takes.iter().position(|option| option.name == &*written) else {
+            let Some(option) = takes.iter().find(|option| option.name == &*written) else {
                 let message = format!(
                     "`{}` has no argument `{written}`; it takes {}",
                     call.name,
@@ -1176,11 +1151,10 @@ impl Cx<'_> {
                 self.error(name.span, message);
                 return None;
             };
-            if given[index].is_some() {
+            if given.iter().any(|(name, _)| *name == option.name) {
                 self.error(name.span, format!("`{written}` is given twice"));
                 return None;
             }
-            let option = &takes[index];
             let value = self.scalar_arg(arg.value, (option.ty)(), option.what)?;
             // A value that is written out is checked now. Any other is checked when the
             // program runs.
@@ -1190,6 +1164,7 @@ impl Cx<'_> {
                     CsvOptions::output_encoding(text).map(drop)
                 }
                 (ExprKind::Str(text), "encoding") => CsvOptions::encoding(text).map(drop),
+                (ExprKind::Str(name), "zone") => Zone::named(name).map(drop),
                 (_, "skip") if written_int(&value).is_some_and(|lines| lines < 0) => {
                     Err("`skip` cannot be negative".to_string())
                 }
@@ -1203,7 +1178,7 @@ impl Cx<'_> {
                 self.error(value.span, message);
                 return None;
             }
-            given[index] = Some(value);
+            given.push((option.name, value));
         }
         Some((positional, given))
     }
@@ -2937,6 +2912,10 @@ impl Cx<'_> {
             /// An int that is not null.
             Count,
             Int,
+            /// A string, where the same function without a time zone takes more.
+            Text,
+            /// The name of a time zone.
+            Zone,
         }
         let name = call.name;
         // The functions that write and read dates take the era of their years by name.
@@ -2948,14 +2927,22 @@ impl Cx<'_> {
                 | ScalarFn::TryParseDate
                 | ScalarFn::TryParseDateTime
         );
-        let era = call
-            .args
-            .last()
-            .filter(|arg| dated && arg.name.is_some_and(|name| &*self.text(name.name) == "era"));
-        let positional = &call.args[..call.args.len() - usize::from(era.is_some())];
-        if dated && let Some(other) = positional.iter().find_map(|arg| arg.name) {
+        let by_name = match func {
+            _ if dated => Some("era"),
+            // The mark between the whole part of a number and its fraction.
+            ScalarFn::ParseNumber => Some("decimal"),
+            _ => None,
+        };
+        let named = call.args.last().filter(|arg| {
+            let name = arg.name.map(|name| self.text(name.name));
+            name.is_some_and(|name| by_name == Some(&*name))
+        });
+        let positional = &call.args[..call.args.len() - usize::from(named.is_some())];
+        if let Some(by_name) = by_name
+            && let Some(other) = positional.iter().find_map(|arg| arg.name)
+        {
             let message = format!(
-                "`{name}` has no argument `{}`; the one it takes by name is `era`",
+                "`{name}` has no argument `{}`; the one it takes by name is `{by_name}`",
                 self.text(other.name)
             );
             return self.error(other.span, message);
@@ -2993,6 +2980,15 @@ impl Cx<'_> {
             _ => {}
         }
         let wants: &[Want] = match func {
+            ScalarFn::ToDate
+            | ScalarFn::ToDateTime
+            | ScalarFn::TryToDate
+            | ScalarFn::TryToDateTime
+                if args.len() == 2 =>
+            {
+                &[Want::Text, Want::Zone]
+            }
+            ScalarFn::ToZone | ScalarFn::ToUtc => &[Want::Moment, Want::Zone],
             ScalarFn::IsNull
             | ScalarFn::ToString
             | ScalarFn::ToInt
@@ -3026,6 +3022,7 @@ impl Cx<'_> {
             ScalarFn::Div => &[Want::Int, Want::Int],
             ScalarFn::Trunc if args.len() == 2 => &[Want::Fraction, Want::Count],
             ScalarFn::Trunc => &[Want::Fraction],
+            ScalarFn::ParseNumber if named.is_some() => &[Want::Str, Want::Str],
             ScalarFn::ParseNumber => &[Want::Str],
             ScalarFn::Greatest | ScalarFn::Least | ScalarFn::NullIf => {
                 unreachable!("checked above")
@@ -3054,13 +3051,13 @@ impl Cx<'_> {
             }
             ScalarFn::MakeDate => &[Want::Int, Want::Int, Want::Int],
             ScalarFn::MakeDateTime => &[Want::Int; 6],
-            ScalarFn::FormatDate if era.is_some() => &[Want::Day, Want::Str, Want::Str],
+            ScalarFn::FormatDate if named.is_some() => &[Want::Day, Want::Str, Want::Str],
             ScalarFn::FormatDate => &[Want::Day, Want::Str],
             ScalarFn::ParseDate
             | ScalarFn::ParseDateTime
             | ScalarFn::TryParseDate
             | ScalarFn::TryParseDateTime
-                if era.is_some() =>
+                if named.is_some() =>
             {
                 &[Want::Str, Want::Str, Want::Str]
             }
@@ -3132,6 +3129,11 @@ impl Cx<'_> {
                 | ScalarFn::TrimLeft
                 | ScalarFn::TrimRight
                 | ScalarFn::FormatPercent => "1 or 2 arguments".to_string(),
+                ScalarFn::ToDate
+                | ScalarFn::ToDateTime
+                | ScalarFn::TryToDate
+                | ScalarFn::TryToDateTime => "1 argument, or a string and a time zone".to_string(),
+                ScalarFn::ToZone | ScalarFn::ToUtc => "a datetime and a time zone".to_string(),
                 ScalarFn::FormatNumber => "2 or 3 arguments".to_string(),
                 _ if dated => {
                     let what = if func == ScalarFn::FormatDate {
@@ -3140,6 +3142,9 @@ impl Cx<'_> {
                         "a string"
                     };
                     format!("{what} and a pattern, and can take `era` by name")
+                }
+                ScalarFn::ParseNumber => {
+                    "a string, and can take `decimal` by name, as in `decimal = \",\"`".into()
                 }
                 _ => format!("{} argument{plural}", wants.len()),
             };
@@ -3175,7 +3180,8 @@ impl Cx<'_> {
                     _ => true,
                 },
                 Want::Number | Want::Float | Want::Fraction => number,
-                Want::Str => ty.dtype == Str,
+                Want::Str | Want::Text => ty.dtype == Str,
+                Want::Zone => ty == ColType::required(Str),
                 Want::Day | Want::Moment => matches!(ty.dtype, Date | DateTime),
                 Want::Duration => ty.dtype == Duration,
                 Want::Amount => matches!(ty.dtype, Int | Float),
@@ -3186,6 +3192,17 @@ impl Cx<'_> {
                 let expected = match want {
                     Want::Number | Want::Float | Want::Fraction | Want::Amount => "a number",
                     Want::Str => "a string",
+                    Want::Text if matches!(ty.dtype, Date | DateTime) => {
+                        let message = format!(
+                            "`{name}` takes a time zone to read a string that comes with its \
+                             offset from UTC, and this is {}; `to_zone` and `to_utc` move a \
+                             datetime",
+                            ty.dtype.with_article()
+                        );
+                        return self.error(arg.span, message);
+                    }
+                    Want::Text => "a string",
+                    Want::Zone => "the name of a time zone",
                     Want::Day => "a date or a datetime",
                     Want::Moment => "a datetime",
                     Want::Duration => "a duration",
@@ -3213,6 +3230,24 @@ impl Cx<'_> {
                 first = dtype;
             }
             nullable |= ty.nullable;
+        }
+        // So is a time zone.
+        for (arg, _) in args
+            .iter()
+            .zip(wants)
+            .filter(|(_, want)| **want == Want::Zone)
+        {
+            if let ExprKind::Str(zone) = &arg.kind
+                && let Err(message) = Zone::named(zone)
+            {
+                return self.error(arg.span, message);
+            }
+        }
+        if func == ScalarFn::ParseNumber
+            && let Some(ExprKind::Str(mark)) = args.get(1).map(|mark| &mark.kind)
+            && let Err(message) = text::decimal_mark(mark)
+        {
+            return self.error(args[1].span, message);
         }
         // A date pattern that is written out is checked now, with its era.
         if dated && let ExprKind::Str(pattern) = &args[1].kind {
@@ -3382,6 +3417,8 @@ impl Cx<'_> {
             | ScalarFn::TryParseDate => Date,
             ScalarFn::ToDateTime
             | ScalarFn::TryToDateTime
+            | ScalarFn::ToZone
+            | ScalarFn::ToUtc
             | ScalarFn::MakeDateTime
             | ScalarFn::ParseDateTime
             | ScalarFn::TryParseDateTime

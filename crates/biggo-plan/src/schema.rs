@@ -2,7 +2,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use biggo_syntax::ast::Date;
-use biggo_syntax::scalar;
+use biggo_syntax::{Name, Quoted, scalar};
 
 /// The type of the values stored in a column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -132,38 +132,6 @@ impl fmt::Display for Schema {
     }
 }
 
-/// Formats a column name as it is written in source: in backticks unless it is a plain word.
-pub struct Name<'a>(pub &'a str);
-
-impl fmt::Display for Name<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut chars = self.0.chars();
-        let plain = chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
-            && chars.all(|c| c == '_' || c.is_alphanumeric() || !c.is_ascii());
-        let keyword = matches!(
-            self.0,
-            "let"
-                | "match"
-                | "import"
-                | "type"
-                | "fn"
-                | "if"
-                | "else"
-                | "and"
-                | "or"
-                | "not"
-                | "true"
-                | "false"
-                | "null"
-        );
-        if plain && !keyword {
-            f.write_str(self.0)
-        } else {
-            write!(f, "`{}`", self.0)
-        }
-    }
-}
-
 /// A single value of a column type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Scalar {
@@ -191,7 +159,7 @@ impl fmt::Display for Scalar {
             Scalar::Bool(value) => write!(f, "{value}"),
             Scalar::Int(value) => write!(f, "{value}"),
             Scalar::Float(value) => write!(f, "{value:?}"),
-            Scalar::Str(value) => write!(f, "{value:?}"),
+            Scalar::Str(value) => write!(f, "{}", Quoted(value)),
             Scalar::Date(days) => match Date::from_days(*days) {
                 Some(date) => write!(f, "{date}"),
                 None => write!(f, "date({days})"),

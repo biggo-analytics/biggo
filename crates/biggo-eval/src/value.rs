@@ -3,7 +3,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use biggo_plan::{Plan, Scalar, scalar};
+use biggo_plan::{Plan, Quoted, Scalar, scalar};
 use biggo_syntax::ast::Date;
 
 /// A runtime value. Cloning is cheap: everything bigger than a number is reference-counted.
@@ -235,7 +235,7 @@ impl fmt::Display for Repr<'_> {
             Value::Int(value) => write!(f, "{value}"),
             // `{:?}` keeps the `.0` on whole numbers, so floats stay distinct from ints.
             Value::Float(value) => write!(f, "{value:?}"),
-            Value::Str(text) => write_quoted(f, text),
+            Value::Str(text) => write!(f, "{}", Quoted(text)),
             Value::Date(days) => {
                 f.write_str("@")?;
                 write_date(f, *days)
@@ -277,22 +277,4 @@ impl fmt::Display for Repr<'_> {
             Value::Table(plan) => write!(f, "<table {}>", plan.schema()),
         }
     }
-}
-
-/// Writes `text` as a string literal, escaping only what the lexer requires. Unlike `{:?}`, this
-/// leaves combining marks alone, so Thai text stays readable.
-fn write_quoted(f: &mut fmt::Formatter<'_>, text: &str) -> fmt::Result {
-    f.write_str("\"")?;
-    for c in text.chars() {
-        match c {
-            '"' => f.write_str("\\\"")?,
-            '\\' => f.write_str("\\\\")?,
-            '\n' => f.write_str("\\n")?,
-            '\t' => f.write_str("\\t")?,
-            '\r' => f.write_str("\\r")?,
-            '\0' => f.write_str("\\0")?,
-            _ => fmt::Write::write_char(f, c)?,
-        }
-    }
-    f.write_str("\"")
 }

@@ -1,0 +1,44 @@
+(type Payment {id: int, at: datetime, amount: decimal})
+(let bangkok "Asia/Bangkok")
+(let payments (call read_csv <Payment> "data/payments.csv" (zone: bangkok)))
+(fn months(t: table<Payment>)
+  (block
+    (|> t
+      (call group (month: (call month_name at)))
+      (call agg (paid: (call sum amount))))))
+(call print payments (call months payments))
+(call print
+  (call months (call read_csv <Payment> "data/payments.csv" (zone: "UTC"))))
+(call print
+  (call read_csv <{id: int, at: date}> "data/payments.csv" (zone: "-05:00")))
+(call print
+  (call read_json <{id: int, at: datetime?}> "data/payments.json"
+    (zone: bangkok)))
+(call explain
+  (|>
+    (call read_json <{id: int, at: datetime?}> "data/payments.json"
+      (zone: bangkok))
+    (call where (> id 1))))
+(call print
+  (|> payments
+    (call take 1)
+    (call select at
+      (utc: (call to_utc at bangkok))
+      (tokyo: (call to_zone (call to_utc at bangkok) "Asia/Tokyo")))))
+(let new_york "America/New_York")
+(call print
+  (call to_zone @2026-03-08T06:59:59 new_york)
+  (call to_zone @2026-03-08T07:00:00 new_york))
+(call print
+  (call to_utc @2026-11-01T01:30:00 new_york)
+  (call to_utc @2026-03-08T02:30:00 new_york))
+(let text "2026-01-05T23:30:00-05:00")
+(call print
+  (call to_datetime text bangkok)
+  (call to_date text bangkok)
+  (call to_datetime "2026-01-05" bangkok))
+(call print
+  (call try_to_datetime text)
+  (call try_to_datetime text "UTC")
+  (call try_to_date "soon" "UTC"))
+(call print (call read_csv <Payment> "data/payments.csv"))

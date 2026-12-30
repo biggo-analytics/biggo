@@ -2,9 +2,11 @@
 //! program in a block of bytes reserved inside it; an executable that finds a program there
 //! runs it instead of reading a command line.
 
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use biggo_eval::{Session, normalize};
+use biggo_exec::{Target, write_file};
 use biggo_syntax::shown_path;
 
 /// The size of the reserved block, which bounds the size of an embedded program.
@@ -91,6 +93,17 @@ pub fn build(path: &str, output: &str) -> Result<(), String> {
     let name = Path::new(path)
         .file_name()
         .map_or(path.into(), |name| name.to_string_lossy());
+    // The program is worth more than the executable that would take its place.
+    let same = |other: &Path| match (std::fs::canonicalize(output), std::fs::canonicalize(other)) {
+        (Ok(output), Ok(other)) => output == other,
+        _ => false,
+    };
+    if same(Path::new(path)) || session.imported().any(same) {
+        return Err(format!(
+            "{} is part of the program; name another file for the executable with `-o`",
+            shown_path(output)
+        ));
+    }
     // The files the program imports go into the executable with it.
     let mut files = vec![(name.to_string(), source)];
     let mut imported: Vec<&Path> = session.imported().collect();
@@ -133,29 +146,32 @@ pub fn build(path: &str, output: &str) -> Result<(), String> {
     executable[start + MAGIC.len()..start + HEADER].copy_from_slice(&length);
     executable[start + HEADER..start + HEADER + program.len()].copy_from_slice(&program);
 
-    std::fs::write(output, executable)
-        .map_err(|err| format!("cannot write {}: {err}", shown_path(output)))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let executable = std::fs::Permissions::from_mode(0o755);
-        std::fs::set_permissions(output, executable)
-            .map_err(|err| format!("cannot make {output} executable: {err}"))?;
-    }
-    // macOS refuses to run an executable whose contents no longer match its signature.
-    #[cfg(target_os = "macos")]
-    {
-        let signed = std::process::Command::new("codesign")
-            .args(["--force", "--sign", "-", output])
-            .output();
-        match signed {
-            Ok(result) if result.status.success() => {}
-            Ok(result) => {
-                let reason = String::from_utf8_lossy(&result.stderr);
-                return Err(format!("cannot sign {output}: {}", reason.trim()));
+    let target = Target::new(output, output);
+    // The name goes into the signature.
+    #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+    let program = Path::new(output).file_name().unwrap_or_default();
+    write_file(&target, |mut file, path| -> Result<(), String> {
+        file.write_all(&executable).map_err(|err| err.to_string())?;
+        // macOS refuses to run an executable whose contents no longer match its signature.
+        #[cfg(target_os = "macos")]
+        {
+            let signed = std::process::Command::new("codesign")
+                .args(["--force", "--sign", "-", "--identifier"])
+                .args([program, path.as_os_str()])
+                .output()
+                .map_err(|err| format!("codesign, which signs it, does not run: {err}"))?;
+            if !signed.status.success() {
+                let reason = String::from_utf8_lossy(&signed.stderr);
+                return Err(format!("codesign cannot sign it: {}", reason.trim()));
             }
-            Err(err) => return Err(format!("cannot run codesign to sign {output}: {err}")),
         }
-    }
-    Ok(())
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let executable = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(path, executable).map_err(|err| err.to_string())?;
+        }
+        Ok(())
+    })
+    .map_err(|err| err.to_string())
 }

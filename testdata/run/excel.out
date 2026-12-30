@@ -22,7 +22,7 @@
 +----+-------+------+------------+-------+
 | 1  | 10    | ok   | 2026-01-05 | true  |
 | 2  | null  | NA   | 2026-01-06 | false |
-| 3  |  5    |      | 2026-02-28 | true  |
+| 3  |  5    | null | 2026-02-28 | true  |
 | 4  | 12    | 42   | 2026-03-01 | true  |
 +----+-------+------+------------+-------+
 +---------+-------+
@@ -63,3 +63,8 @@ optimized plan:
 | south  | null  | 7.25 | 2026-01-06 | 2026-01-06T17:45:30 | false  |
 +--------+-------+------+------------+---------------------+--------+
 4
+error: cannot write data/book.xlsx: the workbook that is there has other sheets, which would be lost: Sales, สาขา, Block; write to another file, or delete this one first
+  --> run/excel.bgo:51:1
+   |
+51 | write_excel(summary, "data/book.xlsx", sheet = "Plain")
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

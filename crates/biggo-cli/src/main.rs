@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use biggo_eval::{Failure, Session, StaticErrors};
+use biggo_exec::{Target, write_file};
 use biggo_syntax::{Interner, SourceFile, shown_path};
 
 const USAGE: &str = "\
@@ -226,8 +227,11 @@ fn fmt(paths: &[&str], check: bool) -> u8 {
                 status = 1;
             }
             Ok(formatted) => {
-                if let Err(err) = std::fs::write(path, formatted) {
-                    eprintln!("biggo: cannot write {}: {err}", shown(path));
+                let target = Target::new(path, path);
+                let written =
+                    write_file(&target, |mut file, _| file.write_all(formatted.as_bytes()));
+                if let Err(err) = written {
+                    eprintln!("biggo: {err}");
                     status = 1;
                 }
             }

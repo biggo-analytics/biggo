@@ -416,10 +416,14 @@ How a column of a text file gets its type:
 
 - `int`, `float`, `bool`, `date` or `datetime` if every value in the sample can be read as it;
   otherwise `string`. A column of whole numbers and fractions is `float`.
+- Where times have an offset from UTC, as in `2026-01-05T09:30:00+07:00`, the call names a `zone`:
+  the fixed offset if all of them have the same one, and `"UTC"` otherwise. Put in the place whose
+  clocks count for you.
 - A number that starts with a zero, such as a postal code `01000` or a telephone number, is a
   `string`: as a number it would lose the zero.
 - A column with an empty field in the sample is nullable (`int?`).
 - A name that is not a plain word is written in backticks: `` `Order ID`: int ``.
+- What is printed is always one type and one `let`, whatever the names in the file are.
 
 What cannot be worked out is said in comments above the type: a column without a name, a second
 column of the same name, a JSON field that holds a list, and a column of dates written another

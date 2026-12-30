@@ -6,61 +6,31 @@
 //! way that servers allow by default, so rows are read from an ordinary query and written
 //! with `INSERT`.
 
-use std::io::{self, BufRead, Read};
+use std::io;
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, StringBuilder};
-use arrow::csv::{ReaderBuilder, WriterBuilder};
-use arrow::datatypes::{DataType as ArrowType, Field as ArrowField, Schema as ArrowSchema};
-use biggo_plan::{DataType, Format, Plan, Scan};
+use arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
+use arrow::csv::WriterBuilder;
+use arrow::datatypes::DataType as ArrowType;
+use biggo_plan::read::{self, Unread};
+use biggo_plan::{DataType, Format, Plan, Scalar, Scan, Zone};
 use mysql::prelude::Queryable;
 use postgres::{Client, Config};
-use regex::Regex;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::scan::{BATCH_ROWS, Piece, Shape};
+use crate::csv::Table;
+use crate::fields::{Nulls, checked};
+use crate::scan::{Gathered, Piece, Pieces, Shape};
 use crate::{Error, Result, collect, expr, for_text_file, sql_name};
 
 /// How a null is written in the CSV that crosses the connection, so that it is not taken
 /// for an empty string: a text that no value is likely to be, between two characters that
 /// are not written by hand.
 const NULL: &str = "\u{1f}null\u{1f}";
-
-/// The rows that a `COPY` sends. The connection must not be asked for more of them once
-/// they have ended, which a reader of CSV does to make sure of the end.
-struct Sent<R> {
-    rows: R,
-    ended: bool,
-}
-
-impl<R: BufRead> Read for Sent<R> {
-    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
-        let ready = self.fill_buf()?;
-        let taken = ready.len().min(into.len());
-        into[..taken].copy_from_slice(&ready[..taken]);
-        self.consume(taken);
-        Ok(taken)
-    }
-}
-
-impl<R: BufRead> BufRead for Sent<R> {
-    fn fill_buf(&mut self) -> io::Result<&[u8]> {
-        if self.ended {
-            return Ok(&[]);
-        }
-        let ready = self.rows.fill_buf()?;
-        self.ended = ready.is_empty();
-        Ok(ready)
-    }
-
-    fn consume(&mut self, amount: usize) {
-        self.rows.consume(amount);
-    }
-}
 
 /// What went wrong with a server: what it said, without the words of the driver around it,
 /// or what the driver found, with the cause that it keeps underneath.
@@ -210,7 +180,16 @@ fn table_name(name: &str) -> String {
     parts.join(".")
 }
 
-pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
+/// The zone as PostgreSQL takes it in `SET TIME ZONE`.
+fn postgres_zone(zone: Zone) -> String {
+    match zone {
+        Zone::Place(place) => format!("'{}'", place.name()),
+        // In a string, PostgreSQL would take a plus sign for west of Greenwich.
+        Zone::Fixed(offset) => format!("INTERVAL '{offset}' HOUR TO MINUTE"),
+    }
+}
+
+pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let Some(query) = scan.query.clone() else {
         return Err(Error(
             "internal error: a database scan without a query".into(),
@@ -220,31 +199,30 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
     // The server can stop early only if no row is dropped here after it.
     let limit = scan.limit.filter(|_| scan.filters.is_empty());
     let shape = shape.clone();
-    let piece = move || {
+    let piece = move |batches: &mut Vec<RecordBatch>| {
         let shown = &shape.file;
         let fail = |err: postgres::Error| Error(format!("{shown}: {}", reason(&err)));
         let mut client = connect(&address, shown)?;
+        // The times in the query are then those of the zone too, as in `date_trunc`.
+        if let Some(zone) = shape.zone {
+            let set = format!("SET TIME ZONE {}", postgres_zone(zone));
+            client.batch_execute(&set).map_err(fail)?;
+        }
         // Preparing the query tells the names of its columns without running it.
         let query = query.trim().trim_end_matches(';');
         let prepared = client.prepare(query).map_err(fail)?;
-        let available: Vec<String> = prepared
-            .columns()
-            .iter()
-            .map(|column| column.name().to_string())
-            .collect();
-        for field in &shape.read.fields {
-            if !available.iter().any(|name| *name == *field.name) {
-                return Err(shape.missing_column(&field.name, &available));
-            }
-        }
+        let available = prepared.columns().iter().map(|column| column.name().into());
+        shape.places(&available.collect::<Vec<String>>())?;
         // The server sends only the columns that are read, and no more rows than wanted.
         // The query stands on lines of its own, so a comment at its end ends there.
-        let columns: Vec<String> = shape
-            .read
-            .fields
-            .iter()
-            .map(|f| sql_name(&f.name))
-            .collect();
+        let columns = shape.read.fields.iter().map(|field| sql_name(&field.name));
+        let mut columns: Vec<String> = columns.collect();
+        let places: Vec<usize> = (0..columns.len()).collect();
+        if columns.len() == 1 {
+            // An empty text in a row of its own would be a line with nothing on it, which is
+            // no row.
+            columns.push("1".to_string());
+        }
         let mut select = format!(
             "SELECT {} FROM (\n{query}\n) AS biggo_source",
             columns.join(", ")
@@ -253,32 +231,21 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
             select.push_str(&format!(" LIMIT {limit}"));
         }
         let copy = format!("COPY ({select}) TO STDOUT (FORMAT CSV, NULL '{NULL}')");
-        let rows = Sent {
-            rows: client.copy_out(&copy).map_err(fail)?,
-            ended: false,
+        let table = Table {
+            shape: &shape,
+            delimiter: b',',
+            width: columns.len(),
+            places: &places,
+            nulls: Nulls::Only(NULL),
         };
-
-        // Every column arrives as text, which `Shape::finish` reads as the declared type.
-        let texts = shape
-            .read
-            .fields
-            .iter()
-            .map(|field| ArrowField::new(&*field.name, ArrowType::Utf8, true));
-        let texts = Arc::new(ArrowSchema::new(texts.collect::<Vec<_>>()));
-        let null = Regex::new(&format!("^{}$", regex::escape(NULL))).expect("the pattern is valid");
-        let reader = ReaderBuilder::new(texts)
-            .with_header(false)
-            .with_null_regex(null)
-            .with_batch_size(BATCH_ROWS)
-            .build_buffered(rows)?;
-        let mut batches = Vec::new();
-        for batch in reader {
-            let batch = batch.map_err(|err| Error(format!("{shown}: {err}")))?;
-            batches.push(shape.finish(&batch)?);
-        }
-        Ok(batches)
+        let lost = |err: io::Error| match err.get_ref().and_then(|err| err.downcast_ref()) {
+            Some(err) => Error(format!("{shown}: {}", reason(err))),
+            None => Error(format!("{shown}: {err}")),
+        };
+        let rows = client.copy_out(&copy).map_err(fail)?;
+        table.receive(rows, lost, batches)
     };
-    Ok(vec![Box::new(piece)])
+    Ok(Box::new(std::iter::once(Box::new(piece) as Piece)))
 }
 
 /// Writes the rows of `plan` as a table of the database at `address`, in place of the table
@@ -329,6 +296,9 @@ fn write_postgres(plan: &Arc<Plan>, address: &str, table: &str) -> Result<()> {
     rows.finish().map_err(fail)?;
     change.commit().map_err(fail)
 }
+
+/// The number of the error with which a MySQL server says that it does not know a time zone.
+const UNKNOWN_ZONE: u16 = 1298;
 
 /// The rows of one `INSERT`: enough that a table is not written a row at a time, and few
 /// enough that a statement stays far below what a server takes at once.
@@ -442,19 +412,31 @@ fn mysql_connect(address: &str, shown: &str) -> Result<mysql::Conn> {
     }
 }
 
-pub(crate) fn mysql_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>> {
+pub(crate) fn mysql_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let Some(query) = scan.query.clone() else {
         return Err(Error(
             "internal error: a database scan without a query".into(),
         ));
     };
     let address = scan.path.to_string_lossy().into_owned();
-    let limit = scan.limit.filter(|_| scan.filters.is_empty());
     let shape = shape.clone();
-    let piece = move || {
+    let piece = move |batches: &mut Vec<RecordBatch>| {
         let shown = &shape.file;
         let fail = |err: mysql::Error| Error(format!("{shown}: {}", mysql_reason(&err)));
         let mut connection = mysql_connect(&address, shown)?;
+        // A server sends the moment that a `TIMESTAMP` holds as the clocks show it in the
+        // zone of the connection, without a word of which that is.
+        if let Some(zone) = shape.zone {
+            let set = format!("SET time_zone = '{zone}'");
+            connection.query_drop(set).map_err(|err| match &err {
+                // Many servers have not been given the names of the zones.
+                mysql::Error::MySqlError(said) if said.code == UNKNOWN_ZONE => Error(format!(
+                    "{shown} does not know the time zone \"{zone}\"; give its distance from \
+                     UTC, as in \"+07:00\", or load the tables of time zones into the server"
+                )),
+                _ => fail(err),
+            })?;
+        }
         // The query runs as it is written. Inside another query, these servers may give
         // its rows in another order than the one it asks for.
         let mut result = connection
@@ -465,64 +447,41 @@ pub(crate) fn mysql_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Vec<Piece>
             let names = columns.as_ref().iter();
             names.map(|column| column.name_str().into_owned()).collect()
         };
-        let mut places = Vec::with_capacity(shape.read.fields.len());
-        for field in &shape.read.fields {
-            let place = available.iter().position(|name| *name == *field.name);
-            places.push(place.ok_or_else(|| shape.missing_column(&field.name, &available))?);
-        }
-
-        let mut batches = Vec::new();
-        let mut texts: Vec<StringBuilder> = places.iter().map(|_| StringBuilder::new()).collect();
-        let mut flush = |texts: &mut Vec<StringBuilder>| -> Result<()> {
-            let columns = shape.read.fields.iter().zip(texts.iter_mut());
-            let columns = columns
-                .map(|(field, text)| (&*field.name, Arc::new(text.finish()) as ArrayRef, true));
-            let batch = RecordBatch::try_from_iter_with_nullable(columns)?;
-            batches.push(shape.finish(&batch)?);
-            Ok(())
-        };
-        let (mut rows, mut pending) = (0, 0);
-        let mut cut = false;
+        let places = shape.places(&available)?;
+        let mut gathered = Gathered::new(&shape);
         for row in result.by_ref() {
-            let row = row.map_err(fail)?;
-            for (text, &place) in texts.iter_mut().zip(&places) {
-                // Without a prepared statement, a server sends every value as text.
-                match row.as_ref(place) {
-                    None | Some(mysql::Value::NULL) => text.append_null(),
-                    Some(mysql::Value::Bytes(bytes)) => match std::str::from_utf8(bytes) {
-                        Ok(value) => text.append_value(value),
-                        Err(_) => {
-                            return Err(Error(format!(
-                                "column `{}` of {shown} holds bytes that are not text",
-                                available[place]
-                            )));
-                        }
-                    },
-                    Some(other) => text.append_value(other.as_sql(true).trim_matches('\'')),
+            let row = match row {
+                Ok(row) => row,
+                Err(err) => {
+                    gathered.flush(batches)?;
+                    return Err(fail(err));
                 }
-            }
-            rows += 1;
-            pending += 1;
-            if pending == BATCH_ROWS {
-                flush(&mut texts)?;
-                pending = 0;
-            }
-            if limit.is_some_and(|limit| rows >= limit) {
-                cut = true;
+            };
+            gathered.row(batches, |index, field| {
+                // Without a prepared statement, a server sends every value as text.
+                let bytes = match row.as_ref(places[index]) {
+                    Some(mysql::Value::Bytes(bytes)) => Some(&bytes[..]),
+                    _ => None,
+                };
+                let value = match bytes.map(std::str::from_utf8) {
+                    None => Ok(Scalar::Null),
+                    Some(Ok(text)) => read::value(text, field.ty.dtype, shape.zone),
+                    Some(Err(_)) => Err(Unread::Form),
+                };
+                let text = || String::from_utf8_lossy(bytes.unwrap_or_default()).into_owned();
+                checked(value, field, text)
+                    .map_err(|fault| Error(format!("{shown}: {}", fault.message(field, "column"))))
+            })?;
+            if !gathered.wants_more() {
+                // The rest of the rows are not wanted. Letting go of the result would read
+                // them all first; closing the connection tells the server to stop.
+                std::mem::forget(result);
                 break;
             }
         }
-        if pending > 0 {
-            flush(&mut texts)?;
-        }
-        if cut {
-            // The rest of the rows are not wanted. Letting go of the result would read
-            // them all first; closing the connection tells the server to stop.
-            std::mem::forget(result);
-        }
-        Ok(batches)
+        gathered.flush(batches)
     };
-    Ok(vec![Box::new(piece)])
+    Ok(Box::new(std::iter::once(Box::new(piece) as Piece)))
 }
 
 /// A value of a column as MySQL reads it in a statement.

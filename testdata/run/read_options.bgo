@@ -1,16 +1,15 @@
 // Files that are not laid out the plain way: a title above the header, no header at all,
 // texts that stand for null, a JSON array, and a table spread over many files.
 
-type Line = { id: int, region: string?, units: int?, price: float?, note: string }
+type Line = { id: int, region: string?, units: int?, price: float?, note: string? }
 
 // Three lines come before the header, and "NA" and "-" mean that a value is missing.
 let report = read_csv<Line>("data/report_title.csv", skip = 3, nulls = ["NA", "-"])
 print(report)
-// In `note`, which cannot be null, such a text is kept as it is written.
 print(report |> where(is_null(units)) |> select(id, note))
 print(report |> agg(units = sum(units), priced = count(price), regions = count(region)))
 
-// Without `nulls`, only an empty field is null, and "NA" is not a number.
+// Without `nulls`, only an empty field is null.
 type Loose = { id: int, region: string, note: string? }
 print(read_csv<Loose>("data/report_title.csv", skip = 3) |> select(id, region, note))
 

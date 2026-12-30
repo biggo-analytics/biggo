@@ -1,0 +1,28 @@
+// A datetime is what a clock shows. Moments that a file gives with their offset from UTC
+// are read by the clocks of the zone that the program names.
+
+type Payment = { id: int, at: datetime, amount: decimal }
+let bangkok = "Asia/Bangkok"
+let payments = read_csv<Payment>("data/payments.csv", zone = bangkok)
+fn months(t: table<Payment>) {
+  t |> group(month = month_name(at)) |> agg(paid = sum(amount))
+}
+print(payments, months(payments))
+print(months(read_csv<Payment>("data/payments.csv", zone = "UTC")))
+print(read_csv<{ id: int, at: date }>("data/payments.csv", zone = "-05:00"))
+print(read_json<{ id: int, at: datetime? }>("data/payments.json", zone = bangkok))
+explain(read_json<{ id: int, at: datetime? }>("data/payments.json", zone = bangkok) |> where(id > 1))
+
+// From UTC to the clocks of a place, and back.
+print(payments |> take(1) |> select(at, utc = to_utc(at, bangkok), tokyo = to_zone(to_utc(at, bangkok), "Asia/Tokyo")))
+let new_york = "America/New_York"
+print(to_zone(@2026-03-08T06:59:59, new_york), to_zone(@2026-03-08T07:00:00, new_york))
+// An hour that the clocks show twice is the first of the two; one that they pass over
+// is as far after the change.
+print(to_utc(@2026-11-01T01:30:00, new_york), to_utc(@2026-03-08T02:30:00, new_york))
+
+// Texts of a program follow the same rule.
+let text = "2026-01-05T23:30:00-05:00"
+print(to_datetime(text, bangkok), to_date(text, bangkok), to_datetime("2026-01-05", bangkok))
+print(try_to_datetime(text), try_to_datetime(text, "UTC"), try_to_date("soon", "UTC"))
+print(read_csv<Payment>("data/payments.csv"))

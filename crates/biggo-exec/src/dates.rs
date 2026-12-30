@@ -10,7 +10,7 @@ use arrow::array::{
 use biggo_plan::dates::{self, Era, Pattern};
 use biggo_plan::{DataType, ScalarFn};
 
-use crate::expr::Col;
+use crate::expr::{Col, zone};
 use crate::rows::{Ints, Moments, Numbers, Spans, Strs, result, shape};
 use crate::{Error, Result};
 
@@ -242,6 +242,16 @@ pub fn call(func: ScalarFn, args: &[Col], dtype: DataType, rows: usize) -> Resul
                     }
                 })?,
             }
+        }
+        ToZone | ToUtc => {
+            let (when, zone) = (Moments::new(first), zone(args.get(1))?);
+            moments(rows, |row| match (when.micros(row), zone) {
+                (Some(micros), Some(zone)) => held(match func {
+                    ToZone => zone.local(micros),
+                    _ => zone.utc(micros),
+                }),
+                _ => Ok(None),
+            })?
         }
         TimeBucket => {
             let (when, size) = (Moments::new(first), Spans::new(&args[1]));

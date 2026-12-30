@@ -70,17 +70,17 @@ print(read_csv<Sale>("data/sales.csv") |> count())
 - The file can have more columns than you declare. The extra ones are skipped.
 - A column that you declare but the file does not have is an error at run time, with the list of
   columns the file has.
-- A column declared as non-null (`qty: int`) when the file has missing values is an error that tells
-  you to declare it as `int?`.
+- A missing value in a column that is not declared nullable (`qty: int`) is an error that tells you
+  to declare it as `int?`.
 - A value that cannot be converted to the declared type is an error that gives the line and the
-  column.
+  column. No value is rounded, cut off or moved to make it fit.
 
 ```biggo error
 print(read_csv<{ product: string, qty: float, price: float }>("data/sales.csv"))
 ```
 
 ```text output
-error: column `price` of data/sales.csv has missing values, but is declared `float`; declare it `float?`
+error: data/sales.csv, line 5: column `price` has no value, but is declared `float`; declare it `float?`
  --> example.bgo:1:1
   |
 1 | print(read_csv<{ product: string, qty: float, price: float }>("data/sales.csv"))
@@ -107,7 +107,8 @@ every day.
 
 A value of each type looks the same in every file format. So a file that biggo writes can always be
 read back, and the same table written as CSV, JSON, Parquet or SQLite reads back with every value
-unchanged.
+unchanged. There is one exception: CSV cannot tell an empty text from a missing value, so `""` comes
+back from it as null.
 
 | type | CSV | JSON | SQLite | Parquet |
 | --- | --- | --- | --- | --- |
@@ -121,14 +122,89 @@ unchanged.
 | `duration` | number of seconds `5400.0` | number of seconds `5400.0` | `REAL` (seconds) | Arrow duration |
 | null | empty field | field absent or `null` | `NULL` | null |
 
-When reading, the reader accepts more forms than the ones it writes:
+Files that other programs wrote are read by the same rules in every format: a text is the same
+value in a CSV file, in quotes in a JSON file, in a cell of a sheet and in a text column of a
+database. Spaces around it do not matter, except in a `string`.
 
-- `datetime`: a space can replace `T`, fractional seconds can have up to 6 digits, and a date alone
-  means time 00:00. If a time zone follows (`Z`, `+07:00`), the value is converted to UTC and the
-  zone is dropped. **Seconds are required** (`18:30:00`, not `18:30`).
-- `decimal`: in JSON it can be a number or a string. More than 6 decimal places are rounded.
-- `bool` in CSV: `true` / `false` in any letter case (`1`/`0` are not accepted).
-- `duration`: any kind of number is read as a number of seconds.
+| type | What can be read | What is an error |
+| --- | --- | --- |
+| `int` | `42`, `-7`, `+5`, `007` | `2.5`, `1,200`, a number outside the range of an `int` |
+| `float` | also `2.5`, `.5`, `1e3`, `inf`, `nan` | `1,200.50`, a number too large for a `float` |
+| `decimal` | the same numbers as `float`, but not `inf` or `nan` | more than 6 digits after the point: `0.1234567` |
+| `bool` | `true` `t` `yes` `y` `on` `1`, and `false` `f` `no` `n` `off` `0`, in any letter case | any other word or number |
+| `date` | `2026-01-31`, `2026-1-31`, `20260131`, and a `datetime`, of which it is the day | `31/01/2026` |
+| `datetime` | `2026-01-31T18:30:00.25`, with a space for the `T`, without the fraction, or without the seconds; a date alone is 00:00 on that day | a time with an offset such as `+07:00`, unless [`zone`](#times-with-an-offset-from-utc) says how to read it |
+| `duration` | a number of seconds: `5400`, `0.25` | `01:30:00` |
+
+- Zeros after the sixth digit of a `decimal` may be there: `19.9900000` is 19.99. For numbers with
+  more digits than a `decimal` holds, declare the column `float`, or `string` to keep the text.
+- Of a fraction of a second the first 6 digits are read.
+- Where a file holds numbers and not texts, as JSON, Excel, Parquet and SQLite do, a whole number is
+  an `int` even if it is written `2.0`, and a `float` becomes the `decimal` of its first 15 digits,
+  which are all that a `float` is sure of.
+- What is written in another way can be read as `string` and converted by the program: see
+  [`parse_date`](06-builtins.md#dates-and-times) for `31/01/2026`, and
+  [`parse_number`](06-builtins.md#conversions) for `1,200.50`, `1.200,50`, `฿1,200` and `45%`.
+
+### Times with an offset from UTC
+
+A `datetime` is what a clock on the wall shows, and has no time zone. Many systems write moments with
+their offset from UTC, `2026-02-28T23:10:00+07:00`, or in UTC itself, `2026-02-28T16:10:00Z`. The
+clocks of two places show such a moment as different hours, and often as different days and months,
+so the program says with `zone` whose clocks it wants. The file
+[`data/payments.csv`](data/payments.csv) has payments of the night in which March began:
+
+```text
+id,at,amount
+1,2026-02-28T23:10:00+07:00,100
+2,2026-03-01T02:15:00+07:00,250
+3,2026-03-01T06:40:00+07:00,300
+4,2026-03-01T09:00:00+07:00,50
+```
+
+```biggo
+type Payment = { id: int, at: datetime, amount: decimal }
+read_csv<Payment>("data/payments.csv", zone = "Asia/Bangkok")
+  |> group(month = month_name(at))
+  |> agg(orders = count(), paid = sum(amount))
+  |> print()
+```
+
+```text output
++----------+--------+------+
+| month    | orders | paid |
++----------+--------+------+
+| February | 1      | 100  |
+| March    | 3      | 600  |
++----------+--------+------+
+```
+
+Without `zone`, such a time is an error. If it were read by the clocks of UTC, three of the four
+payments would count for February.
+
+```biggo error
+print(read_csv<{ id: int, at: datetime }>("data/payments.csv"))
+```
+
+```text output
+error: data/payments.csv, line 2: cannot read '2026-02-28T23:10:00+07:00' as a datetime for column `at`; it has an offset from UTC, so say by whose clocks to read it, as in `zone = "Asia/Bangkok"`
+ --> example.bgo:1:1
+  |
+1 | print(read_csv<{ id: int, at: datetime }>("data/payments.csv"))
+  | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+```
+
+- `zone` is a named argument of `read_csv`, `read_json`, `read_parquet`, `read_excel` and `read_sql`.
+- It is a place, as in `"Asia/Bangkok"` or `"Europe/London"`, whose clocks change with its summer
+  time; `"UTC"`; or a fixed distance from UTC, as in `"+07:00"`. The names are those of the
+  [tz database](https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), which is part of
+  `biggo`.
+- A time without an offset is read as it is written, with `zone` or without it.
+- The rule holds for every moment that has a time zone, in whichever form: a `timestamptz` column of
+  PostgreSQL, a `TIMESTAMP` of a Parquet file that is marked as UTC. A `date` read from one is the
+  day in `zone`.
+- [`to_zone` and `to_utc`](06-builtins.md#dates-and-times) move a `datetime` from one zone to
+  another, and `to_datetime(text, "Asia/Bangkok")` reads a text that has an offset.
 
 ## CSV
 
@@ -173,8 +249,9 @@ Requirements for a CSV file that can be read:
   doubled as `""`.
 - The encoding is UTF-8, unless you name another with `encoding` (see below). A BOM at the start
   of the file is skipped.
-- An empty field is null, except in a non-nullable `string` column, where it is the empty string
-  `""`. `nulls` names other texts that mean null.
+- An empty field is null, with quotes around it or without, in a column of any type. So a column of
+  texts in which some are missing is a `string?`, and `note ?? ""` gives the empty text for them.
+  In columns of other types a field of spaces is null too. `nulls` names other texts that mean null.
 - Every line must have the same number of fields as the header.
 
 **Speed:** the file is mapped into memory and cut into 2 MiB chunks at line boundaries (counting `"`
@@ -250,6 +327,8 @@ Files that come out of other systems are often not a plain table. Three more nam
 | `header` | `true` | Whether the first line (after those skipped) names the columns. With `header = false` it is a row, and the columns of the file are the columns of the row type, in the order they are declared |
 | `nulls` | `[]` | Texts that mean null, besides an empty field, such as `["NA", "-", "n/a"]` |
 
+A fourth, [`zone`](#times-with-an-offset-from-utc), says how to read times with an offset from UTC.
+
 The file [`data/report.csv`](data/report.csv) starts with three lines that are not part of the
 table, and marks missing values in two ways:
 
@@ -264,7 +343,7 @@ east,5,NA,
 ```
 
 ```biggo
-type Line = { branch: string, units: int?, price: float?, note: string }
+type Line = { branch: string, units: int?, price: float?, note: string? }
 let report = read_csv<Line>("data/report.csv", skip = 3, nulls = ["NA", "-"])
 print(report)
 print(report |> agg(units = sum(units), priced = count(price)))
@@ -279,8 +358,8 @@ print(read_csv<Plain>("data/plain.csv", header = false) |> where(units > 5))
 | branch | units | price | note |
 +--------+-------+-------+------+
 | north  | 10    | 2.5   | ok   |
-| south  | null  | null  | NA   |
-| east   | 5     | null  |      |
+| south  | null  | null  | null |
+| east   | 5     | null  | null |
 +--------+-------+-------+------+
 +-------+--------+
 | units | priced |
@@ -295,11 +374,10 @@ print(read_csv<Plain>("data/plain.csv", header = false) |> where(units > 5))
 +----+--------+-------+
 ```
 
-- `nulls` applies to every column that can hold null. In a column that cannot, the text is
-  an error for a number or a date (`cannot read 'NA' as an int`), and stays as it is written in
-  a `string` column: above, `note` is `string`, so it keeps `NA`. Declare the column `string?`
-  to get null.
-- The texts are compared exactly: `"NA"` does not match `na` or ` NA`.
+- `nulls` applies to every column. In one that is not declared nullable, such a text is an error,
+  as an empty field is.
+- The texts are compared exactly: `"NA"` does not match `na`. Spaces around a field matter only in a
+  `string` column.
 - Without a header, a file may have more columns than the row type; those after the declared
   ones are not read. It may not have fewer.
 - The lines that `skip` passes over are not looked at, so they may hold anything.
@@ -379,8 +457,11 @@ read_parquet<{ region: string, qty: int }>("out/sales.parquet")
 +--------+-----+
 ```
 
-- Columns are matched by name. The type in the file can differ from the declared type if it can be
-  converted (for example, the file has `INT32` and you declare `int`).
+- Columns are matched by name. The type in the file can differ from the declared type if the value
+  stays the same: an `INT32` is read as `int`, `float` or `decimal`, and a `DOUBLE` as `int` as long
+  as every number in the column is whole.
+- A `TIMESTAMP` that is marked as UTC (`isAdjustedToUTC`), which pandas, Polars and Spark write for
+  times with a time zone, needs [`zone`](#times-with-an-offset-from-utc).
 - Files are written with Snappy compression and split into row groups of 131,072 rows each, which
   are the units that can be read in parallel.
 - Files written by other tools (pandas, Polars, DuckDB, Spark) can be read, and vice versa.
@@ -429,9 +510,14 @@ print(read_json<{ id: int, day: date, cost: decimal? }>("out/ok.json"))
 +----+------------+------+
 ```
 
-- A field that the object does not have, or whose value is `null`, is read as null.
+- A field that the object does not have, or whose value is `null`, is read as null. A field that is
+  not declared nullable and that no object of the file has is an error, and so is a nullable one
+  when the file has a field of nearly the same name, or none of those that are declared.
+- An empty text `""` is a value of a `string`, and null in a column of another type.
 - Fields that are not declared are skipped. Blank lines are skipped.
 - Values must be scalar values: a field that is a nested object or array cannot be read as a column.
+  Nor are the objects found that stand in a list inside another object, as in
+  `{"page": 1, "data": [{...}, {...}]}`: write that list to a file of its own first.
 - `write_json` writes one object per line. Fields that are null are omitted.
 
 A file that is one array, [`data/people.json`](data/people.json):
@@ -521,9 +607,10 @@ The named arguments of `read_excel`:
 | --- | --- | --- |
 | `sheet` | the first sheet | The name of the sheet |
 | `range` | all of the sheet | The block of cells that holds the table, by its first and last cell: `"B3:F200"` |
-| `skip` | `0` | The number of rows to pass over before the header |
+| `skip` | `0` | The number of rows of the sheet to pass over before the header, empty ones included: the header is in row `skip` + 1. With `range`, they are the rows of the block |
 | `header` | `true` | Whether the first row names the columns; with `header = false` they are the columns of the row type, in order |
 | `nulls` | `[]` | Texts that mean null, besides an empty cell |
+| `zone` | | How to read texts of times [with an offset from UTC](#times-with-an-offset-from-utc) |
 | `file_name` | | The column that takes the path of the file, as for [many files at once](#many-files-at-once) |
 
 How cells become values:
@@ -541,19 +628,22 @@ How cells become values:
 - An empty cell is null, and so is a cell that shows an error such as `#N/A` or `#DIV/0!`.
 - A formula is read as its result, the one that Excel saved in the file.
 - The spaces around the name of a column in the header, which cannot be seen in a sheet, are not
-  part of the name.
+  part of the name. A line break inside a name is: ``type T = { `Price\n(THB)`: float }``.
 - Rows that are wholly empty are passed over, wherever they are.
 
 `write_excel(t, path)` writes a workbook with one sheet, named `Sheet1` unless `sheet` names it:
 the header in bold, numbers as numbers, dates and times as dates that Excel can sort and filter,
 and nulls as empty cells.
 
+- It replaces a workbook that has no other sheet. One that has others, or that cannot be read, is
+  left as it is, and the program stops: what somebody put on the other sheets would be lost. The
+  name of the file has to end in `.xlsx`.
 - A sheet holds 1,048,575 rows under its header. A larger table is an error; write it as CSV or
   Parquet.
 - Excel keeps every number as a float with 15 digits. A `decimal` is written as such a number,
   and an `int` beyond 9,007,199,254,740,992 as text, so that no digit of it changes.
-- A sheet is read whole into memory, on one core. For a table of millions of rows, a CSV or a
-  Parquet file is read many times faster.
+- A sheet is read on one core. For a table of millions of rows, a CSV or a Parquet file is read many
+  times faster.
 
 ## SQLite
 
@@ -603,8 +693,9 @@ read_sql<{ product: string, units: int }>("out/shop.db", "select * from product_
 - The database is opened read-only during `read_sql`.
 - Result columns are matched by name. Use `as` in the SQL to give them names that match the declared
   type.
-- Values are converted to the declared type: `TEXT` can be converted to `date`, `datetime`,
-  `decimal` or a number, and `INTEGER` to `bool` (0 is `false`) or `float`.
+- A column of SQLite can hold values of several kinds, so each is read by what it is: a text by the
+  [rules for texts](#how-values-look-in-files), and a number if the declared type holds it. The `REAL`
+  2.0 is an `int`, 2.5 is not, and 0 and 1 are a `bool`.
 - `write_sql` **replaces** the whole table of that name (other tables in the database are not
   touched). The write happens in a single transaction: if it fails partway, the old table is still
   there.
@@ -645,8 +736,10 @@ write_sql(daily, shop, "reports.daily_revenue")
   column named `orderid`.
 - Values are read as the declared type: `integer` and `bigint` as `int`, `numeric` as `decimal`
   or `float`, `text` and `varchar` as `string`, `boolean` as `bool`, `date` and `timestamp` as
-  `date` and `datetime`. A `timestamptz` is read as its moment in UTC, since a `datetime` has no
-  time zone. Any column can be read as `string`.
+  `date` and `datetime`. Any column can be read as `string`.
+- A `timestamptz` needs [`zone`](#times-with-an-offset-from-utc), as in
+  `read_sql<Order>(shop, query, zone = "Asia/Bangkok")`. The query runs in that zone too, so
+  `date_trunc('day', placed)` is a day of its clocks.
 - Only the columns the program uses are sent by the server, and `take(n)` right after `read_sql`
   stops it after `n` rows; the rows keep the order that the query asks for. A `where` in biggo is
   checked after the rows arrive: to filter a large table, filter in the query.
@@ -693,6 +786,10 @@ write_sql(orders |> where(not paid), shop, "unpaid_orders")
 
 - The query is MySQL's SQL. Values are read as the declared type, as for PostgreSQL: a
   `TINYINT(1)` or `BOOLEAN` column holds 1 and 0, which a `bool` reads.
+- The server converts a `TIMESTAMP` to the time zone of the connection, and does not say so. Name
+  that zone with `zone`, as in `read_sql<Order>(shop, query, zone = "Asia/Bangkok")`; without it, the
+  server uses the one that it is set to. A server that has not loaded the names of the zones knows
+  only distances from UTC, as in `"+07:00"`. A `DATETIME` has no zone, and is read as it is stored.
 - The query runs as it is written, and its rows come in the order it asks for. Every column it
   selects is sent, so select the ones you need; `take(n)` right after `read_sql` stops the
   server after `n` rows.
@@ -721,19 +818,24 @@ case), after a `?` at the end of the address:
 | --- | --- |
 | `cannot open x.csv: there is no such file` | Wrong path: paths are relative to the folder of the program file |
 | `x.csv has no column `c`; its columns are a, b` | The column name does not match the header (upper and lower case are treated as different) |
-| `column `c` of x.csv has missing values, but is declared `int`; declare it `int?`` | There are missing values in a column that is not declared nullable |
+| `x.csv, line 12: column `c` has no value, but is declared `int`; declare it `int?`` | A value is missing in a column that is not declared nullable. In a CSV file an empty text is one too |
 | `x.csv, line 12: cannot read 'abc' as an int for column `c`` | The value on that line is not of the declared type |
+| `x.csv, line 12: cannot read '2026-01-05T09:30:00+07:00' as a datetime for column `at`; it has an offset from UTC, so say by whose clocks to read it, as in `zone = "Asia/Bangkok"`` | See [Times with an offset from UTC](#times-with-an-offset-from-utc) |
+| `x.csv, line 12: cannot read '0.1234567' as a decimal for column `rate`; a decimal has 6 digits after the point, so read it as `float`, or as `string`` | The number has more digits than a `decimal` holds, and biggo does not round it on its own |
 | `x.csv is not UTF-8 text; if it is in another encoding, name it, as in `encoding = "tis-620"`` | The file is in another encoding, such as TIS-620 or Windows-1252 |
 | `x.csv has no column `id`; its columns are id;name; if the file separates its columns with another character, name it, as in `delimiter = ";"`` | The file uses another delimiter than `,`, so the whole header was read as one column |
 | `x.csv, line 12: the row has 3 fields, but the header has 5` | The number of fields differs from the header. This usually comes from a `,` or `"` in a value that is not wrapped in `"..."` |
-| `x.json: cannot read "abc" as an int for field `c`` | The field's value is not of the declared type |
-| `x.json: every line must be one JSON object, but one is 5` | A line (or, in an array, an item) is a number, a string or a list instead of an object |
+| `x.csv, line 12: the quote that opens a field here is never closed` | A field begins with `"`, and everything after it, line breaks included, belongs to it. A `"` at the start of a value has to be written `"""` |
+| `x.json, line 12: cannot read "abc" as an int for field `c`` | The field's value is not of the declared type. In an array the message counts items: `x.json, item 12` |
+| `x.json, line 12: every line must be one JSON object, but this one is 5` | A line (or, in an array, an item) is a number, a string or a list instead of an object |
+| `no object of x.json has a field `totl`; did you mean `total`?` | The name in the row type is not the one in the file |
 | `x.json starts a JSON array with `[`, but does not end with `]`` | The file is cut short, or has something after the array |
 | `no file matches logs/*.csv` | A pattern that matches nothing: check the folder, which is relative to the program |
 | `x.csv has 3 columns, but its row type has 5` | With `header = false`, the file has fewer columns than the row type declares |
 | `x.csv has nothing after the 9 lines that `skip` passes over` | `skip` is larger than the file |
 | `x.xlsx has no sheet "2026"; its sheets are Sales, Targets` | The name of the sheet is not exact: upper and lower case, and spaces, matter |
-| `column `units` of x.xlsx: cannot read 'north' as an int` | A cell of the column holds something else than the declared type, often because the table starts lower in the sheet: see `skip` and `range` |
+| `x.xlsx, sheet "Sales", cell B5: cannot read 'north' as an int for column `units`` | A cell of the column holds something else than the declared type, often because the table starts lower in the sheet: see `skip` and `range` |
+| `cannot write x.xlsx: the workbook that is there has other sheets, which would be lost: Notes` | `write_excel` makes a workbook with one sheet. Write to a file of its own |
 | `x.db: no such table: t` | A message straight from SQLite |
 | `cannot connect to postgres://app:***@db/shop: password authentication failed for user "app"` | What the PostgreSQL server said. `Connection refused` means no server answers at that host and port |
 | `postgres://app:***@db/shop: relation "orders" does not exist` | A message straight from PostgreSQL, here for a table that is not there or is in another schema |

@@ -1,0 +1,14 @@
+// Time zones that do not exist, and calls that name them wrongly.
+
+type Payment = { id: int, at: datetime }
+read_csv<Payment>("p.csv", zone = "Bangkok")
+read_json<Payment>("p.json", zone = "ICT")
+read_sql<Payment>("p.db", "select * from p", zone = 7)
+read_parquet<Payment>("p.parquet", timezone = "UTC")
+let at = @2026-01-05T09:30:00
+to_zone(at, "asia/tokyo")
+to_zone("2026-01-05", "UTC")
+to_utc(at)
+to_datetime("2026-01-05", "+25:00")
+to_datetime("2026-01-05", 7)
+to_int("5", "UTC")

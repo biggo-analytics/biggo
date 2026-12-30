@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use crate::ast::{
@@ -7,6 +8,7 @@ use crate::ast::{
 use crate::diag::Diagnostic;
 use crate::intern::{Interner, Symbol};
 use crate::lexer::{Lexed, lex};
+use crate::quote::unescape;
 use crate::scalar;
 use crate::span::Span;
 use crate::token::{Token, TokenKind};
@@ -177,10 +179,26 @@ impl<'a> Parser<'a> {
         &self.src[span.range()]
     }
 
-    /// Interns the name written by an identifier token, without the backticks of a quoted one.
+    /// Interns the name written by an identifier token: for one in backticks, what is
+    /// between them.
     fn name(&mut self, span: Span) -> Symbol {
         let text = self.text(span);
-        self.interner.intern(text.trim_matches('`'))
+        let quoted = text
+            .strip_prefix('`')
+            .and_then(|text| text.strip_suffix('`'));
+        let Some(body) = quoted else {
+            return self.interner.intern(text);
+        };
+        let name = self.unescape(body, span.start as usize + 1);
+        self.interner.intern(&name.unwrap_or(body.into()))
+    }
+
+    /// The text that `body`, which starts at `start`, stands for with its escapes.
+    fn unescape(&mut self, body: &'a str, start: usize) -> PResult<Cow<'a, str>> {
+        unescape(body).map_err(|(place, message)| {
+            let span = Span::new((start + place.start) as u32, (start + place.end) as u32);
+            self.error(span, message)
+        })
     }
 
     /// The end of the last consumed token.
@@ -860,36 +878,10 @@ impl<'a> Parser<'a> {
         let raw = self.src.as_bytes()[span.start as usize] == b'r';
         let body_start = span.start as usize + 1 + usize::from(raw);
         let body = &self.src[body_start..span.end as usize - 1];
-        if raw || !body.contains('\\') {
-            return Ok(body.into());
+        match raw {
+            true => Ok(body.into()),
+            false => self.unescape(body, body_start).map(Arc::from),
         }
-        let mut value = String::with_capacity(body.len());
-        let mut chars = body.char_indices();
-        while let Some((offset, c)) = chars.next() {
-            if c != '\\' {
-                value.push(c);
-                continue;
-            }
-            // The lexer only ends a string at an unescaped quote, so a character always follows.
-            let Some((_, escape)) = chars.next() else {
-                break;
-            };
-            value.push(match escape {
-                'n' => '\n',
-                't' => '\t',
-                'r' => '\r',
-                '0' => '\0',
-                '\\' => '\\',
-                '"' => '"',
-                _ => {
-                    let start = body_start + offset;
-                    let end = start + 1 + escape.len_utf8();
-                    let message = format!("unknown escape sequence `\\{escape}`");
-                    return Err(self.error(Span::new(start as u32, end as u32), message));
-                }
-            });
-        }
-        Ok(value.into())
     }
 
     fn decimal_value(&mut self, span: Span) -> PResult<i128> {

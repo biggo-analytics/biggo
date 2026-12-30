@@ -418,7 +418,7 @@ error: `describe` works on a table, found int
 82 | describe(1)
    |          ^
 
-error: `read_sql` takes the path of a SQLite database and a query
+error: `read_sql` takes the path of a SQLite database and a query, and can take `zone` by name
   --> check/values.bgo:83:1
    |
 83 | read_sql<Sale>("x.db")

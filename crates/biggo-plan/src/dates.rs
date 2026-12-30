@@ -9,6 +9,8 @@ use biggo_syntax::ast::Date;
 use chrono::format::{Fixed, Item, Numeric, Pad, Parsed, StrftimeItems};
 use chrono::{Datelike, Months, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
 
+use crate::Quoted;
+
 /// Microseconds in a day.
 pub const DAY: i64 = 86_400_000_000;
 const SECOND: i64 = 1_000_000;
@@ -249,7 +251,8 @@ impl Era {
             "common" => Ok(Era::Common),
             "buddhist" => Ok(Era::Buddhist),
             _ => Err(format!(
-                "the era is \"common\" or \"buddhist\", not {name:?}"
+                "the era is \"common\" or \"buddhist\", not {}",
+                Quoted(name)
             )),
         }
     }
@@ -326,6 +329,12 @@ impl Pattern {
     fn parsed(&self, text: &str) -> Option<Parsed> {
         let mut parsed = Parsed::new();
         chrono::format::parse(&mut parsed, text, self.items.iter()).ok()?;
+        // The library takes `25` for the year 25. `%Y` is a year of four digits.
+        let full = |item: &Item| matches!(item, Item::Numeric(Numeric::Year, _));
+        if self.items.iter().any(full) {
+            let year = format!("{:04}", parsed.year()?);
+            text.contains(&year).then_some(())?;
+        }
         Some(parsed)
     }
 
@@ -501,6 +510,11 @@ mod tests {
         assert_eq!(slashes.parse_date("5/1/2026"), Some(day("2026-01-05")));
         assert_eq!(slashes.parse_date("31/02/2026"), None);
         assert_eq!(slashes.parse_date("2026-01-05"), None);
+        // Which century `25` is in cannot be told.
+        assert_eq!(slashes.parse_date("31/12/25"), None);
+        assert_eq!(slashes.parse_date("31/12/0025"), Some(day("0025-12-31")));
+        let short = Pattern::new("%d/%m/%y", Era::Common).unwrap();
+        assert_eq!(short.parse_date("31/12/25"), Some(day("2025-12-31")));
         assert_eq!(
             slashes.parse_datetime("05/01/2026"),
             Some(at("2026-01-05T00:00"))

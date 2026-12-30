@@ -55,7 +55,7 @@ let a: table<A> = from_rows([
     { id: 1, n: 0, k: "p", word: "12", x: 0.25, ok: true },
     { id: 2, n: 3, k: "q", word: "n/a", x: null, ok: false },
     { id: 3, n: 0, k: null, word: "7", x: 1.5, ok: true },
-    { id: 4, n: 2, k: "p", word: "", x: -2.0, ok: true },
+    { id: 4, n: 2, k: "p", word: " ", x: -2.0, ok: true },
     { id: 5, n: 3, k: "r", word: "30", x: 0.0, ok: false },
     { id: 6, n: 1, k: null, word: "n/a", x: null, ok: false },
     { id: 7, n: 5, k: "q", word: "5", x: 8.75, ok: true },
@@ -71,13 +71,13 @@ let b: table<B> = from_rows([
 ])
 "#;
 
-/// The table `a` as a file.
+/// The table `a` as a file. No text of it is empty, as that would be a missing value.
 const FILE: &str = "\
 id,n,k,word,x,ok
 1,0,p,12,0.25,true
 2,3,q,n/a,,false
 3,0,,7,1.5,true
-4,2,p,,-2.0,true
+4,2,p, ,-2.0,true
 5,3,r,30,0.0,false
 6,1,,n/a,,false
 7,5,q,5,8.75,true
@@ -170,7 +170,7 @@ impl Pipeline<'_> {
             },
             2 => match self.of(Type::Str) {
                 Some(text) => {
-                    let value = *self.random.pick(&["p", "q", "n/a", "", "x", "12"]);
+                    let value = *self.random.pick(&["p", "q", "n/a", " ", "x", "12"]);
                     format!("{} {op} \"{value}\"", text.name)
                 }
                 None => "1 < 2".to_string(),

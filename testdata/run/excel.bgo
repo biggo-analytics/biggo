@@ -21,7 +21,7 @@ print(sales |> where(ok and units > 5) |> select(id, branch, day = `sold on`, to
 print(sales |> agg(units = sum(units), priced = count(price), last = max(at), longest = max(took)))
 
 // A column can be read as text whatever its cells hold.
-type Loose = { id: string, units: string?, note: string, `sold on`: string, ok: string }
+type Loose = { id: string, units: string?, note: string?, `sold on`: string, ok: string }
 print(read_excel<Loose>("data/book.xlsx", skip = 3) |> select(id, units, note, `sold on`, ok))
 
 // Another sheet, by name, and one without a header.
@@ -44,4 +44,8 @@ write_excel(summary, "out/summary.xlsx")
 type Summary = { branch: string, units: int?, best: float?, first: date, last: datetime, any_ok: bool }
 print(read_excel<Summary>("out/summary.xlsx"))
 write_excel(summary |> select(branch, units), "out/named.xlsx", sheet = "By branch")
+write_excel(summary |> select(branch, units), "out/named.xlsx", sheet = "By branch")
 print(read_excel<{ branch: string, units: int? }>("out/named.xlsx", sheet = "By branch", file_name = "branch") |> count())
+
+// It does not take the place of a workbook with other sheets.
+write_excel(summary, "data/book.xlsx", sheet = "Plain")

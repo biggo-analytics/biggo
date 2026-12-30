@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use biggo_syntax::ast::BinaryOp;
 
-use crate::schema::{ColType, Name, Scalar};
+use crate::schema::{ColType, Scalar};
+use crate::{Name, text};
 
 /// An expression over the columns of one table, evaluated a whole column at a time.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,19 +117,30 @@ impl Expr {
     /// program would have skipped.
     pub fn can_fail(&self) -> bool {
         let fails_here = match &self.kind {
-            // Exact arithmetic stops on overflow, and on division by zero.
-            ExprKind::Binary(op, left, _) => {
-                use crate::DataType::{Decimal, Int};
+            // Exact arithmetic, that of dates and times with it, stops on overflow, and on
+            // division by zero. An int divided by an int is a float, which does not.
+            ExprKind::Binary(op, left, right) => {
+                use crate::DataType::{Bool, Float, Int, Str};
                 use BinaryOp::*;
-                let exact = matches!(left.ty.dtype, Int | Decimal);
-                matches!(op, Rem)
-                    || (exact && matches!(op, Add | Sub | Mul))
-                    || (left.ty.dtype == Decimal && matches!(op, Div))
+                let mut sides = [left, right].into_iter().map(|side| side.ty.dtype);
+                match op {
+                    Rem => true,
+                    Add | Sub | Mul => sides.any(|side| !matches!(side, Float | Str | Bool)),
+                    Div => sides.any(|side| !matches!(side, Float | Str | Bool | Int)),
+                    _ => false,
+                }
             }
-            ExprKind::Neg(operand) => operand.ty.dtype == crate::DataType::Int,
+            ExprKind::Neg(operand) => operand.ty.dtype != crate::DataType::Float,
             // The conversions the type checker inserts always succeed; those a program asks
             // for may meet a value that does not convert.
             ExprKind::Cast(_) => false,
+            ExprKind::Call(ScalarFn::ParseNumber, args) => match args.get(1) {
+                None => false,
+                Some(mark) => match &mark.kind {
+                    ExprKind::Literal(Scalar::Str(mark)) => text::decimal_mark(mark).is_err(),
+                    _ => true,
+                },
+            },
             ExprKind::Call(func, _) => func.can_fail(),
             _ => false,
         };
@@ -281,6 +293,9 @@ functions! {
     ParseDateTime => "parse_datetime",
     TryParseDate => "try_parse_date",
     TryParseDateTime => "try_parse_datetime",
+    /// What the clocks of a zone show at a moment given in UTC, and the other way round.
+    ToZone => "to_zone",
+    ToUtc => "to_utc",
     /// The start of the interval of a given length that a moment falls in.
     TimeBucket => "time_bucket",
     MonthName => "month_name",

@@ -10,13 +10,13 @@ error: the range must be string, found int
 6 | read_excel<Row>("a.xlsx", range = 5)
   |                                   ^
 
-error: `read_excel` has no argument `delimiter`; it takes `sheet`, `range`, `header`, `skip`, `nulls` and `file_name`
+error: `read_excel` has no argument `delimiter`; it takes `sheet`, `range`, `header`, `skip`, `nulls`, `zone` and `file_name`
  --> check/excel.bgo:7:27
   |
 7 | read_excel<Row>("a.xlsx", delimiter = ";")
   |                           ^^^^^^^^^
 
-error: `read_excel` takes the file path, and can take `sheet`, `range`, `header`, `skip`, `nulls` and `file_name` by name
+error: `read_excel` takes the file path, and can take `sheet`, `range`, `header`, `skip`, `nulls`, `zone` and `file_name` by name
  --> check/excel.bgo:8:1
   |
 8 | read_excel<Row>("a.xlsx", "Sheet1")
@@ -46,7 +46,7 @@ error: `read_excel` needs the row type of the data, as in `read_excel<{id: int}>
 12 | read_excel("a.xlsx")
    | ^^^^^^^^^^^^^^^^^^^^
 
-error: `read_excel` takes the file path, and can take `sheet`, `range`, `header`, `skip`, `nulls` and `file_name` by name
+error: `read_excel` takes the file path, and can take `sheet`, `range`, `header`, `skip`, `nulls`, `zone` and `file_name` by name
   --> check/excel.bgo:13:1
    |
 13 | read_excel<Row>()

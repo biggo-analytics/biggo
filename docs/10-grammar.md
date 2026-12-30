@@ -8,19 +8,22 @@ For a usage-oriented explanation, see [The language](02-language.md).
 
 ```text
 NAME      = (letter | "_") { letter | digit | "_" }      not a keyword
-          | "`" { any char other than "`" or a newline } "`"
+          | "`" { char | escape } "`"                    on a single line
 INT       = digit { digit | "_" }
 FLOAT     = INT "." INT [ exponent ] | INT exponent
 exponent  = ("e" | "E") [ "+" | "-" ] digit { digit }
 DECIMAL   = INT [ "." INT ] "d"
 STRING    = '"' { char | escape } '"'                    on a single line
           | 'r"' { any char other than '"' or a newline } '"'
-escape    = "\n" | "\t" | "\r" | "\0" | "\\" | '\"'
+escape    = "\n" | "\t" | "\r" | "\0" | "\\" | '\"' | "\`" | "\u{" hex{1,6} "}"
 DATE      = "@" YYYY "-" MM "-" DD
 DATETIME  = DATE "T" HH ":" MM [ ":" SS [ "." digit{1,6} ] ]
 comment   = "//" to end of line
 ```
 
+- A `char` is any character but a newline, a backslash and the mark that ends the token. `hex` is a
+  digit of a number in base 16, in upper or lower case, and `\u{e3f}` is the character with that
+  number in Unicode
 - `letter` is a Unicode character that can start a name (XID_Start). In `NAME`, the `letter | digit`
   that follows stands for any character that can continue one (XID_Continue), so names can be
   written in any script, such as Thai. Everywhere else, `digit` is one of `0` to `9`

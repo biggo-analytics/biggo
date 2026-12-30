@@ -3,12 +3,16 @@
 
 mod aggregate;
 mod convert;
+mod csv;
 mod database;
 mod dates;
+mod draft;
 mod excel;
 mod expr;
+mod fields;
 pub mod infer;
 mod join;
+mod json;
 mod math;
 mod ops;
 mod report;
@@ -18,13 +22,14 @@ mod text;
 mod window;
 
 pub use database::write_server;
+pub use draft::{Target, remove_unfinished, write_file};
 pub use excel::write_excel;
 pub use report::{to_html, to_markdown, write_html, write_markdown};
 
 use std::fmt;
 use std::fs::File;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{AsArray, Float64Array, RecordBatch, RecordBatchOptions};
@@ -37,13 +42,15 @@ use arrow::util::display::FormatOptions;
 use arrow::util::pretty::pretty_format_batches_with_options;
 use biggo_plan::{
     AggCall, AggFn, ColType, CsvOptions, DataType, Expr, ExprKind, Field, Memory, Plan, Scalar,
-    ScalarFn, Schema, describe_schema, histogram_schema, shown_path,
+    ScalarFn, Schema, describe_schema, histogram_schema,
 };
 use encoding_rs::{EncoderResult, Encoding};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::Compression;
 use parquet::errors::ParquetError;
 use parquet::file::properties::WriterProperties;
+
+use crate::draft::Draft;
 
 /// An error that stops a query.
 #[derive(Clone, Debug, PartialEq)]
@@ -186,9 +193,18 @@ pub fn materialize(plan: &Arc<Plan>) -> Result<Plan> {
     Ok(memory(plan.schema(), collect(plan)?))
 }
 
-pub fn count(plan: &Arc<Plan>) -> Result<usize> {
-    let batches = execute(&optimize(plan))?;
-    batches.map(|batch| Ok(batch?.num_rows())).sum()
+/// The plan that counts the rows of `plan`. As it asks for no column of them, a file is read
+/// only as far as the steps before the count need it.
+pub fn count_plan(plan: &Arc<Plan>) -> Arc<Plan> {
+    let count = agg(AggFn::Count, None, ColType::required(DataType::Int));
+    aggregate_plan(plan, vec![("count".into(), count)])
+}
+
+pub fn count(plan: &Arc<Plan>) -> Result<i64> {
+    match to_rows(&count_plan(plan))?.pop().as_deref() {
+        Some([Scalar::Int(rows)]) => Ok(*rows),
+        _ => Err(Error("internal error: no row count".into())),
+    }
 }
 
 /// Runs `plan` and returns its rows as lists of values, in column order.
@@ -273,71 +289,6 @@ pub fn format_table(plan: &Arc<Plan>, max_rows: usize) -> Result<String> {
     Ok(text)
 }
 
-/// A file that is written under another name, and takes its own only once it is whole. A
-/// query that fails then leaves the file that was there as it was, and a query can replace a
-/// file that it is still reading.
-struct Draft {
-    written: PathBuf,
-    wanted: PathBuf,
-    kept: bool,
-}
-
-impl Draft {
-    /// Opens a file to write what `path` is to hold.
-    fn create(path: &Path) -> Result<(File, Draft)> {
-        let refuse =
-            |err: std::io::Error| Error(format!("cannot write {}: {err}", shown_path(path)));
-        let existing = std::fs::metadata(path).ok();
-        // Only a regular file is replaced. Anything else, such as a terminal or a pipe, is
-        // written to as it is.
-        if existing
-            .as_ref()
-            .is_some_and(|existing| !existing.is_file())
-        {
-            let draft = Draft {
-                written: path.to_path_buf(),
-                wanted: path.to_path_buf(),
-                kept: true,
-            };
-            return Ok((File::create(path).map_err(refuse)?, draft));
-        }
-        // What a link points to is replaced, not the link.
-        let wanted = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let name = wanted.file_name().unwrap_or_default().to_string_lossy();
-        let written = wanted.with_file_name(format!(".{name}.{}.partial", std::process::id()));
-        let file = File::create(&written).map_err(refuse)?;
-        if let Some(existing) = existing {
-            // Failing to keep the permissions of the old file is no reason not to write.
-            let _ = std::fs::set_permissions(&written, existing.permissions());
-        }
-        let draft = Draft {
-            written,
-            wanted,
-            kept: false,
-        };
-        Ok((file, draft))
-    }
-
-    /// Gives the file its own name, in place of the file that had it.
-    fn keep(mut self) -> Result<()> {
-        if !self.kept {
-            std::fs::rename(&self.written, &self.wanted).map_err(|err| {
-                Error(format!("cannot write {}: {err}", shown_path(&self.wanted)))
-            })?;
-            self.kept = true;
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Draft {
-    fn drop(&mut self) {
-        if !self.kept {
-            let _ = std::fs::remove_file(&self.written);
-        }
-    }
-}
-
 /// Gives the columns of a batch the form they have in a text file, which is the form the
 /// readers take back: a decimal as its digits, a duration as a number of seconds.
 fn for_text_file(batch: &RecordBatch) -> Result<RecordBatch> {
@@ -369,13 +320,13 @@ fn for_text_file(batch: &RecordBatch) -> Result<RecordBatch> {
     )?)
 }
 
-pub fn write_csv(plan: &Arc<Plan>, path: &Path, options: CsvOptions) -> Result<()> {
-    let (file, draft) = Draft::create(path)?;
-    csv_into(plan, path, file, options)?;
+pub fn write_csv(plan: &Arc<Plan>, target: &Target, options: CsvOptions) -> Result<()> {
+    let (file, draft) = Draft::create(target)?;
+    csv_into(plan, target, file, options)?;
     draft.keep()
 }
 
-fn csv_into(plan: &Arc<Plan>, path: &Path, file: File, options: CsvOptions) -> Result<()> {
+fn csv_into(plan: &Arc<Plan>, target: &Target, file: File, options: CsvOptions) -> Result<()> {
     let batches = execute(&optimize(plan))?;
     let builder = arrow::csv::WriterBuilder::new()
         .with_header(true)
@@ -398,8 +349,7 @@ fn csv_into(plan: &Arc<Plan>, path: &Path, file: File, options: CsvOptions) -> R
                 let name = encoding.name().to_ascii_lowercase();
                 Error(format!("{c:?} cannot be written as {name}"))
             })?;
-            let written = file.write_all(&bytes);
-            written.map_err(|err| Error(format!("cannot write {}: {err}", shown_path(path))))?;
+            file.write_all(&bytes).map_err(|err| target.refuse(err))?;
             text.clear();
         }
         Ok(())
@@ -461,8 +411,8 @@ fn encode(text: &str, encoding: &'static Encoding) -> std::result::Result<Vec<u8
 }
 
 /// Writes one JSON object per row, a row per line.
-pub fn write_json(plan: &Arc<Plan>, path: &Path) -> Result<()> {
-    let (file, draft) = Draft::create(path)?;
+pub fn write_json(plan: &Arc<Plan>, target: &Target) -> Result<()> {
+    let (file, draft) = Draft::create(target)?;
     let mut writer = arrow::json::LineDelimitedWriter::new(file);
     for batch in execute(&optimize(plan))? {
         writer.write_batches(&[&for_text_file(&batch?)?])?;
@@ -472,14 +422,14 @@ pub fn write_json(plan: &Arc<Plan>, path: &Path) -> Result<()> {
     draft.keep()
 }
 
-pub fn write_parquet(plan: &Arc<Plan>, path: &Path) -> Result<()> {
+pub fn write_parquet(plan: &Arc<Plan>, target: &Target) -> Result<()> {
     let schema = convert::arrow_schema(&plan.schema());
     let properties = WriterProperties::builder()
         .set_compression(Compression::SNAPPY)
         // Row groups are the units a reader can work on in parallel.
         .set_max_row_group_row_count(Some(128 << 10))
         .build();
-    let (file, draft) = Draft::create(path)?;
+    let (file, draft) = Draft::create(target)?;
     let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(properties))?;
     for batch in execute(&optimize(plan))? {
         // The file declares which columns may hold nulls; batches are looser about it.
@@ -500,9 +450,9 @@ fn sql_name(name: &str) -> String {
 /// Writes the rows of `plan` as a table of a SQLite database, in place of the table of that
 /// name if the database has one; the database is created if it does not exist. Dates,
 /// datetimes, and decimals are stored as text, and durations as seconds.
-pub fn write_sqlite(plan: &Arc<Plan>, path: &Path, table: &str) -> Result<()> {
+pub fn write_sqlite(plan: &Arc<Plan>, target: &Target, table: &str) -> Result<()> {
     use rusqlite::types::Value;
-    let fail = |err: rusqlite::Error| Error(format!("{}: {err}", shown_path(path)));
+    let fail = |err: rusqlite::Error| target.refuse(err);
     let schema = plan.schema();
     let columns = schema.fields.iter().map(|field| {
         let kind = match field.ty.dtype {
@@ -516,7 +466,7 @@ pub fn write_sqlite(plan: &Arc<Plan>, path: &Path, table: &str) -> Result<()> {
     let columns: Vec<String> = columns.collect();
     // The query may read the very table it replaces, so it runs to its end first.
     let batches = collect(plan)?;
-    let mut connection = rusqlite::Connection::open(path).map_err(fail)?;
+    let mut connection = rusqlite::Connection::open(&target.path).map_err(fail)?;
     let transaction = connection.transaction().map_err(fail)?;
     let drop = format!("DROP TABLE IF EXISTS {}", sql_name(table));
     transaction.execute(&drop, []).map_err(fail)?;
@@ -566,19 +516,23 @@ fn agg(func: AggFn, arg: Option<Expr>, ty: ColType) -> AggCall {
     }
 }
 
-/// Runs `aggs` over all of `plan` as one group and returns the single row of results.
-fn aggregate_all(plan: &Arc<Plan>, aggs: Vec<(Arc<str>, AggCall)>) -> Result<Vec<Scalar>> {
+/// `aggs` over all of `plan` as one group.
+fn aggregate_plan(plan: &Arc<Plan>, aggs: Vec<(Arc<str>, AggCall)>) -> Arc<Plan> {
     let fields = aggs
         .iter()
         .map(|(name, call)| Field::new(name.clone(), call.ty));
     let schema = Arc::new(Schema::new(fields.collect()));
-    let aggregate = Arc::new(Plan::Aggregate {
+    Arc::new(Plan::Aggregate {
         input: plan.clone(),
         keys: Vec::new(),
         aggs,
         schema,
-    });
-    let mut rows = to_rows(&aggregate)?;
+    })
+}
+
+/// Runs `aggs` over all of `plan` as one group and returns the single row of results.
+fn aggregate_all(plan: &Arc<Plan>, aggs: Vec<(Arc<str>, AggCall)>) -> Result<Vec<Scalar>> {
+    let mut rows = to_rows(&aggregate_plan(plan, aggs))?;
     rows.pop()
         .ok_or_else(|| Error("internal error: an aggregate without a row".into()))
 }

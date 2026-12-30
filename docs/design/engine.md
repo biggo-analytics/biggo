@@ -925,11 +925,11 @@ the source, and the declared type.
 | --- | --- | --- | --- | --- |
 | `int` | Int8 to Int64, UInt8 to UInt32; UInt64 with a range check | `int2`, `int4`, `int8` | `TINYINT` to `BIGINT`; unsigned `BIGINT` with a range check | INTEGER; numeric text |
 | `float` | Float32, Float64 | `float4`, `float8`, `numeric` | `FLOAT`, `DOUBLE` | REAL, INTEGER; numeric text |
-| `decimal` | Decimal with scale up to 6 | `numeric`, each value checked for 6 decimals | `DECIMAL`, same check | INTEGER, REAL, text |
+| `decimal` | Decimal of any scale, each value checked for 6 decimals | `numeric`, same check | `DECIMAL`, same check | INTEGER, REAL, text |
 | `bool` | Boolean | `bool` | `TINYINT(1)`, `BIT(1)` | 0 and 1; `true`, `false` |
 | `string` | Utf8, LargeUtf8, Utf8View, and dictionaries of them | `text`, `varchar`, `char`, `uuid`, `json`, `jsonb`, enums | `CHAR`, `VARCHAR`, `TEXT`, `ENUM`, `JSON` | TEXT; numbers as text |
 | `date` | Date32, Date64 | `date` | `DATE` | ISO text |
-| `datetime` | Timestamp of any unit; a zone is converted to UTC and dropped | `timestamp`, `timestamptz` (to UTC) | `DATETIME`, `TIMESTAMP` | ISO text |
+| `datetime` | Timestamp of any unit; one in UTC is read by the clocks of `zone`, and is an error without it | `timestamp`; `timestamptz` as for Parquet | `DATETIME`; `TIMESTAMP` in the zone of the connection, which `zone` sets | ISO text; one with an offset as for Parquet |
 | `duration` | Duration of any unit | `interval` without months | `TIME` | A number of seconds |
 
 Parquet pruning (2.7) uses a condition only when the pair is exact and keeps order: integers,

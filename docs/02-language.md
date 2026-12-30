@@ -74,7 +74,7 @@ true false null
 | `int` | `42`, `1_000_000` | 64-bit integer. `_` can separate digits |
 | `float` | `3.14`, `2.5e3` | 64-bit floating point (IEEE 754) |
 | `decimal` | `19.99d`, `5d` | Exact decimal with 6 decimal places. Ends with `d` |
-| `string` | `"text"`, `r"\d+"` | UTF-8. Supported escapes: `\n` `\t` `\r` `\0` `\\` `\"`. In a raw string, written with `r` in front, a backslash is only a backslash, and the string ends at the first `"` |
+| `string` | `"text"`, `r"\d+"` | UTF-8. Supported escapes: `\n` `\t` `\r` `\0` `\\` `\"` `` \` ``, and `\u{e3f}` for the character with that number in Unicode, here `฿`. In a raw string, written with `r` in front, a backslash is only a backslash, and the string ends at the first `"` |
 | `bool` | `true`, `false` | |
 | `date` | `@2026-01-31` | A calendar date. It must be a date that exists |
 | `datetime` | `@2026-01-31T18:30:00` | Seconds are optional. Up to 6 digits of fractional seconds. No time zone |
@@ -741,7 +741,10 @@ print(`unit price` * 4)
 10.0
 ```
 
-Keywords: `let` `fn` `type` `import` `if` `else` `match` `and` `or` `not` `true` `false` `null`
+In backticks, a line break, a backtick and a backslash are written `\n`, `` \` `` and `\\`, as in a
+string: a column with the header `Price`, a line break and `(THB)` is `` `Price\n(THB)` ``.
+
+Keywords: `let` `fn` `type` `import` `if` `else` `match` `and` `or` `not` `in` `true` `false` `null`
 
 The name of a built-in function (such as `print`, `sum`, `map`, `where`) cannot be used to name a
 function, but it can be used as the name of a variable or a column, because a built-in function is

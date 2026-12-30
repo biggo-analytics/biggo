@@ -1,21 +1,27 @@
 //! Works out the columns of a file from what is in it, so that the row type a program needs
 //! can be written for the person instead of by them.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::Path;
 
 use arrow::datatypes::DataType as ArrowType;
-use biggo_plan::dates::make_date;
-use biggo_plan::{ColType, DataType, Field, Format};
+use biggo_plan::read::{self, Unread};
+use biggo_plan::{ColType, DataType, Field, Format, Zone, scalar};
+use calamine::DataRef;
 use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
-use memmap2::Mmap;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 
-use crate::scan::{Place, array_items, header_names, line_end, outer_commas, row_end};
+use crate::csv::{Place, after_blank_lines, header_names, line_end, line_of, row_end};
+use crate::fields::shortened;
+use crate::json::{OuterCommas, after_mark, array_items};
+use crate::scan::Text;
 use crate::{Error, Result, excel};
 
 /// The rows that the types of a text file are worked out from.
 pub const SAMPLE_ROWS: usize = 10_000;
+
+type Object = serde_json::Map<String, serde_json::Value>;
 
 /// The bytes of a JSON array that are looked through for its first items.
 const SAMPLE_BYTES: usize = 16 << 20;
@@ -46,6 +52,10 @@ pub struct Guess {
     pub encoding: Option<&'static Encoding>,
     /// For a workbook: its other sheets, for a note on what else there is to read.
     pub sheets: Vec<String>,
+    /// For a database: the query that reads the table.
+    pub query: Option<String>,
+    /// The zone to read times by that come with their offset from UTC, if there are any.
+    pub zone: Option<String>,
     /// The rows that were looked at, if that may not be all of them.
     pub sampled: Option<usize>,
     /// What the reader of the result should know: columns left out, and columns whose
@@ -97,33 +107,6 @@ fn digits(text: &str, count: usize) -> Option<i64> {
     plain.then(|| text.parse().ok()).flatten()
 }
 
-fn is_date(text: &str) -> bool {
-    let mut parts = text.splitn(3, '-');
-    let (Some(year), Some(month), Some(day)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    match (digits(year, 4), digits(month, 2), digits(day, 2)) {
-        (Some(year), Some(month), Some(day)) => make_date(year, month, day).is_some(),
-        _ => false,
-    }
-}
-
-/// A date, then `T` or a space, then a time with seconds and maybe a fraction of them.
-fn is_datetime(text: &str) -> bool {
-    let Some((date, time)) = text.split_once(['T', ' ']) else {
-        return false;
-    };
-    let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
-    let mut parts = time.splitn(3, ':');
-    let (Some(hour), Some(minute), Some(second)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let in_range = |part: &str, below: i64| digits(part, 2).is_some_and(|value| value < below);
-    let fraction = (1..=6).contains(&fraction.len()) && digits(fraction, fraction.len()).is_some();
-    is_date(date) && in_range(hour, 24) && in_range(minute, 60) && in_range(second, 60) && fraction
-}
-
 /// What a text of a file can be read as. A number that starts with a zero, as a postal code
 /// or a telephone number does, stays text: as a number it would lose the zero.
 fn kind_of(text: &str) -> Kind {
@@ -147,13 +130,30 @@ fn kind_of(text: &str) -> Kind {
     if (number && !padded) || matches!(text, "NaN" | "inf" | "-inf") {
         return Kind::Float;
     }
-    if is_date(text) {
-        return Kind::Date;
+    match read::datetime(text, None) {
+        Ok(_) if text.contains(':') => Kind::DateTime,
+        Ok(_) => Kind::Date,
+        // A time with an offset is a datetime once a zone is named.
+        Err(Unread::Offset) => Kind::DateTime,
+        Err(_) => Kind::Str,
     }
-    if is_datetime(text) {
-        return Kind::DateTime;
+}
+
+/// The zone that the offset at the end of a time names: `UTC` or as in `+07:00`. `None` if
+/// the time has no offset.
+fn offset_of(text: &str) -> Option<String> {
+    if read::datetime(text, None) != Err(Unread::Offset) {
+        return None;
     }
-    Kind::Str
+    let text = text.split('[').next().unwrap_or(text).trim_end();
+    // The sign of an offset stands after the time, whose parts have colons between them.
+    let clock = text.find(':')?;
+    let sign = text[clock..].rfind(['+', '-']);
+    let zone = sign.and_then(|sign| Zone::named(&text[clock + sign..]).ok());
+    Some(match zone.map(|zone| zone.to_string()) {
+        Some(zone) if zone != "+00:00" => zone,
+        _ => "UTC".to_string(),
+    })
 }
 
 /// What is known of one column while its values are looked at.
@@ -167,6 +167,8 @@ struct Column {
     /// Whether every value so far is a date written with slashes, dots or dashes between a
     /// day, a month and a year of four digits; and the largest of each part.
     day_first: Option<[i64; 3]>,
+    /// The zones of the offsets that times come with.
+    zones: BTreeSet<String>,
 }
 
 impl Column {
@@ -177,6 +179,7 @@ impl Column {
             missing: false,
             example: None,
             day_first: Some([0; 3]),
+            zones: BTreeSet::new(),
         }
     }
 
@@ -185,6 +188,9 @@ impl Column {
         self.kind = self.kind.with(kind);
         if self.kind == Kind::Str && self.example.is_none() {
             self.example = Some(text.to_string());
+        }
+        if kind == Kind::DateTime {
+            self.zones.extend(offset_of(text));
         }
         self.day_first = self.day_first.and_then(|largest| {
             let parts: Vec<&str> = text.split(['/', '.', '-']).collect();
@@ -261,13 +267,35 @@ fn declare(columns: &[Column], notes: &mut Vec<String>) -> Vec<Field> {
     fields
 }
 
-fn map(path: &Path, shown: &str) -> Result<Mmap> {
-    let file = crate::open(path, shown)?;
-    if file.metadata().map(|meta| meta.len() == 0).unwrap_or(false) {
-        return Err(Error(format!("{shown} is empty")));
+/// The zone to read the times of a file by, with a note on what it decides. When all of them
+/// have one offset, that is the clock they were written by.
+fn zone_of(columns: &[Column], notes: &mut Vec<String>) -> Option<String> {
+    let timed = |column: &&Column| column.kind == Kind::DateTime && !column.zones.is_empty();
+    let timed: Vec<&Column> = columns.iter().filter(timed).collect();
+    let zones: BTreeSet<&String> = timed.iter().flat_map(|column| &column.zones).collect();
+    let zone = match (zones.len(), zones.first()) {
+        (0, _) | (_, None) => return None,
+        (1, Some(only)) => only.to_string(),
+        _ => "UTC".to_string(),
+    };
+    let names: Vec<String> = timed
+        .iter()
+        .map(|column| format!("`{}`", column.name))
+        .collect();
+    notes.push(format!(
+        "{} {} times with their offset from UTC: `zone` says by whose clocks they are read",
+        names.join(", "),
+        if names.len() == 1 { "holds" } else { "hold" }
+    ));
+    Some(zone)
+}
+
+fn open(path: &Path, shown: &str) -> Result<Text> {
+    let text = Text::of(crate::open(path, shown)?, shown)?;
+    match text.is_empty() {
+        true => Err(Error(format!("{shown} is empty"))),
+        false => Ok(text),
     }
-    // SAFETY: as when a query reads the file, the mapping is only read.
-    unsafe { Mmap::map(&file) }.map_err(|err| Error(format!("cannot read {shown}: {err}")))
 }
 
 /// The delimiter that cuts the first rows of a file into the same number of fields, and
@@ -292,9 +320,9 @@ fn find_delimiter(rows: &[&[u8]]) -> u8 {
 }
 
 fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
-    let mapped = map(path, shown)?;
+    let text = open(path, shown)?;
     // A file that starts with the mark of UTF-16 says so itself.
-    let marked = match mapped.get(..2) {
+    let marked = match text.get(..2) {
         Some([0xff, 0xfe]) => Some(UTF_16LE),
         Some([0xfe, 0xff]) => Some(UTF_16BE),
         _ => None,
@@ -303,7 +331,7 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
     let decoded;
     let data: &[u8] = match encoding {
         Some(encoding) => {
-            let (text, _, malformed) = encoding.decode(&mapped);
+            let (text, _, malformed) = encoding.decode(&text);
             if malformed {
                 let name = encoding.name().to_ascii_lowercase();
                 return Err(Error(format!("{shown} is not {name} text")));
@@ -311,7 +339,7 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
             decoded = text.into_owned();
             decoded.as_bytes()
         }
-        None => &mapped,
+        None => &text,
     };
 
     let mut start = 0;
@@ -319,7 +347,7 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         start = line_end(data, start);
     }
     let limit = SAMPLE_ROWS + usize::from(!known.no_header);
-    let table = start;
+    let table = after_blank_lines(data, start);
     let rows_with = |delimiter: u8| {
         let (mut start, mut rows): (usize, Vec<Range<usize>>) = (table, Vec::new());
         while start < data.len() && rows.len() < limit {
@@ -371,18 +399,17 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
             continue;
         }
         if values.len() != columns.len() {
-            let line = data[..row.start].iter().filter(|&&byte| byte == b'\n');
             return Err(Error(format!(
                 "{shown}, line {}: the row has {} fields, but the first row has {}; \
                  if the delimiter is not {:?}, name it with `--delimiter`",
-                line.count() + 1,
+                line_of(data, row.start),
                 values.len(),
                 columns.len(),
                 char::from(delimiter)
             )));
         }
         for (column, value) in columns.iter_mut().zip(&values) {
-            match value.is_empty() {
+            match value.trim().is_empty() {
                 true => column.missing(),
                 false => column.see(value, kind_of(value)),
             }
@@ -393,56 +420,79 @@ fn infer_csv(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
     Ok(Guess {
         format: Format::Csv,
         fields,
+        zone: zone_of(&columns, &mut notes),
         delimiter,
         encoding: marked.filter(|_| known.encoding.is_none()),
         sheets: Vec::new(),
+        query: None,
         sampled: (!whole).then_some(SAMPLE_ROWS),
         notes,
     })
 }
 
-fn infer_json(path: &Path, shown: &str) -> Result<Guess> {
-    let data = map(path, shown)?;
-    let (items, whole): (Vec<&[u8]>, bool) = match array_items(&data, shown)? {
-        Some(items) => {
-            let looked = items.start..items.end.min(items.start + SAMPLE_BYTES);
-            let text = &data[looked.clone()];
-            let mut cuts = vec![0];
-            outer_commas(text, |comma| cuts.push(comma + 1));
-            // What follows the last comma is a whole item only if the array was looked
-            // through to its end.
-            let whole = looked.end == items.end;
-            if whole {
-                cuts.push(text.len() + 1);
+/// The first objects of a JSON file, and whether they are all of it.
+fn sample_objects(text: &[u8], shown: &str) -> Result<(Vec<Object>, bool)> {
+    let bad = |place: String, item: &[u8]| {
+        let start = String::from_utf8_lossy(&item[..item.len().min(400)]);
+        let start = start.trim_start().lines().next().unwrap_or("").to_string();
+        Error(format!(
+            "{shown}, {place}: every row must be one JSON object, but this one is {}",
+            shortened(start.trim_end())
+        ))
+    };
+    let mut objects = Vec::new();
+    let Some(items) = array_items(text, shown)? else {
+        // Objects one after the other, as a rule with a line for each.
+        let text = &text[after_mark(text)..];
+        let mut reader = serde_json::Deserializer::from_slice(text).into_iter::<Object>();
+        loop {
+            let start = reader.byte_offset();
+            match reader.next() {
+                None => return Ok((objects, true)),
+                Some(_) if objects.len() == SAMPLE_ROWS => return Ok((objects, false)),
+                Some(Ok(object)) => objects.push(object),
+                Some(Err(_)) => {
+                    let blank = text[start..]
+                        .iter()
+                        .take_while(|byte| byte.is_ascii_whitespace());
+                    let start = start + blank.count();
+                    return Err(bad(
+                        format!("line {}", line_of(text, start)),
+                        &text[start..],
+                    ));
+                }
             }
-            let items = cuts.windows(2).map(|pair| &text[pair[0]..pair[1] - 1]);
-            let items: Vec<&[u8]> = items.take(SAMPLE_ROWS + 1).collect();
-            let whole = whole && items.len() <= SAMPLE_ROWS;
-            (items, whole)
-        }
-        None => {
-            let lines = data.split(|&byte| byte == b'\n');
-            let lines: Vec<&[u8]> = lines.take(SAMPLE_ROWS + 1).collect();
-            let whole = lines.len() <= SAMPLE_ROWS;
-            (lines, whole)
         }
     };
+    let looked = &text[items.start..items.end.min(items.start + SAMPLE_BYTES)];
+    // What follows the last comma is a whole item only if the array was looked through to its
+    // end.
+    let whole = items.end - items.start == looked.len();
+    let last = whole.then_some(looked.len());
+    let mut start = 0;
+    for end in OuterCommas::of(looked).chain(last) {
+        let item = &looked[start..end];
+        start = end + 1;
+        if item.iter().all(u8::is_ascii_whitespace) && end == looked.len() {
+            break;
+        }
+        if objects.len() == SAMPLE_ROWS {
+            return Ok((objects, false));
+        }
+        let object = serde_json::from_slice(item);
+        let place = || format!("item {}", objects.len() + 1);
+        objects.push(object.map_err(|_| bad(place(), item))?);
+    }
+    Ok((objects, whole))
+}
+
+fn infer_json(path: &Path, shown: &str) -> Result<Guess> {
+    let text = open(path, shown)?;
+    let (objects, whole) = sample_objects(&text, shown)?;
     let mut columns: Vec<Column> = Vec::new();
     let mut nested: Vec<String> = Vec::new();
-    let mut rows = 0;
-    for item in items.iter().take(SAMPLE_ROWS) {
-        if item.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        let object: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(item)
-            .map_err(|_| {
-                let start: String = String::from_utf8_lossy(item).chars().take(60).collect();
-                Error(format!(
-                    "{shown}: every row must be one JSON object, but one is {}",
-                    start.trim()
-                ))
-            })?;
-        for (name, value) in &object {
+    for (rows, object) in objects.iter().enumerate() {
+        for (name, value) in object {
             let at = match columns.iter().position(|column| column.name == *name) {
                 Some(at) => at,
                 None => {
@@ -479,7 +529,6 @@ fn infer_json(path: &Path, shown: &str) -> Result<Guess> {
                 column.missing();
             }
         }
-        rows += 1;
     }
     let mut notes = Vec::new();
     columns.retain(|column| !nested.contains(&column.name));
@@ -492,9 +541,11 @@ fn infer_json(path: &Path, shown: &str) -> Result<Guess> {
     Ok(Guess {
         format: Format::Json,
         fields,
+        zone: zone_of(&columns, &mut notes),
         delimiter: b',',
         encoding: None,
         sheets: Vec::new(),
+        query: None,
         sampled: (!whole).then_some(SAMPLE_ROWS),
         notes,
     })
@@ -506,35 +557,64 @@ fn infer_parquet(path: &Path, shown: &str) -> Result<Guess> {
         .map_err(|err| Error(format!("{shown} is not a Parquet file: {err}")))?;
     let mut notes = Vec::new();
     let mut fields = Vec::new();
+    let mut zones = BTreeSet::new();
     for field in metadata.schema().fields() {
         use ArrowType::*;
+        let name = field.name();
         let dtype = match field.data_type() {
             Int8 | Int16 | Int32 | Int64 | UInt8 | UInt16 | UInt32 | UInt64 => DataType::Int,
             Float16 | Float32 | Float64 => DataType::Float,
             Boolean => DataType::Bool,
             Utf8 | LargeUtf8 | Utf8View => DataType::Str,
             Date32 | Date64 => DataType::Date,
-            Timestamp(..) => DataType::DateTime,
+            Timestamp(_, zone) => {
+                // Moments in UTC, with the zone of the clocks that they were read from.
+                if let Some(zone) = zone {
+                    let known = Zone::named(zone).map(|zone| zone.to_string());
+                    zones.insert(known.unwrap_or_else(|_| "UTC".to_string()));
+                    notes.push(format!(
+                        "`{name}` holds moments: `zone` says by whose clocks they are read"
+                    ));
+                }
+                DataType::DateTime
+            }
             Duration(_) => DataType::Duration,
-            Decimal128(..) | Decimal256(..) => DataType::Decimal,
+            Decimal32(_, scale)
+            | Decimal64(_, scale)
+            | Decimal128(_, scale)
+            | Decimal256(_, scale)
+                if *scale > scalar::DECIMAL_SCALE as i8 =>
+            {
+                notes.push(format!(
+                    "`{name}` has {scale} digits after the point, more than a decimal holds, \
+                     and is read as a float"
+                ));
+                DataType::Float
+            }
+            Decimal32(..) | Decimal64(..) | Decimal128(..) | Decimal256(..) => DataType::Decimal,
             other => {
                 notes.push(format!(
-                    "`{}` is of the Parquet type {other}, which a column cannot hold, \
-                     and is left out",
-                    field.name()
+                    "`{name}` is of the Parquet type {other}, which a column cannot hold, \
+                     and is left out"
                 ));
                 continue;
             }
         };
         let ty = ColType::new(dtype, field.is_nullable());
-        fields.push(Field::new(field.name().as_str(), ty));
+        fields.push(Field::new(name.as_str(), ty));
     }
+    let zone = match zones.len() {
+        2.. => Some("UTC".to_string()),
+        _ => zones.into_iter().next(),
+    };
     Ok(Guess {
         format: Format::Parquet,
         fields,
+        zone,
         delimiter: b',',
         encoding: None,
         sheets: Vec::new(),
+        query: None,
         sampled: None,
         notes,
     })
@@ -590,9 +670,9 @@ fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
     if !tables.contains(table) {
         return Err(Error(format!("{shown} has no table `{table}`; {listed}")));
     }
-    let quoted = table.replace('"', "\"\"");
+    let quoted = format!("\"{}\"", table.replace('"', "\"\""));
     let mut columns: Vec<(String, Option<DataType>, bool)> = {
-        let query = format!("pragma table_info(\"{quoted}\")");
+        let query = format!("pragma table_info({quoted})");
         let mut statement = connection.prepare(&query).map_err(fail)?;
         let rows = statement
             .query_map([], |row| {
@@ -604,102 +684,137 @@ fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         rows.collect::<rusqlite::Result<_>>().map_err(fail)?
     };
     // A column declared with no type, or one that is not known, goes by what it holds.
-    let query = format!("select * from \"{quoted}\" limit {SAMPLE_ROWS}");
-    let mut statement = connection.prepare(&query).map_err(fail)?;
-    let mut held: Vec<Kind> = vec![Kind::Unknown; columns.len()];
+    let sample = format!("select * from {quoted} limit {SAMPLE_ROWS}");
+    let mut statement = connection.prepare(&sample).map_err(fail)?;
+    let named = columns.iter().map(|(name, ..)| Column::new(name.clone()));
+    let mut held: Vec<Column> = named.collect();
     let mut rows = statement.query([]).map_err(fail)?;
     while let Some(row) = rows.next().map_err(fail)? {
-        for (index, kind) in held.iter_mut().enumerate() {
+        for (index, column) in held.iter_mut().enumerate() {
             use rusqlite::types::ValueRef;
             let found = match row.get_ref(index).map_err(fail)? {
                 ValueRef::Null => Kind::Unknown,
                 ValueRef::Integer(_) => Kind::Int,
                 ValueRef::Real(_) => Kind::Float,
-                ValueRef::Text(text) => match std::str::from_utf8(text).map(kind_of) {
-                    Ok(kind @ (Kind::Date | Kind::DateTime)) => kind,
-                    _ => Kind::Str,
-                },
+                ValueRef::Text(text) => {
+                    let text = String::from_utf8_lossy(text);
+                    let kind = match kind_of(&text) {
+                        kind @ (Kind::Date | Kind::DateTime) => kind,
+                        _ => Kind::Str,
+                    };
+                    column.see(&text, kind);
+                    continue;
+                }
                 ValueRef::Blob(_) => Kind::Str,
             };
-            *kind = kind.with(found);
+            column.kind = column.kind.with(found);
         }
     }
     let fields = columns
         .drain(..)
-        .zip(held)
+        .zip(&held)
         .map(|((name, declared, nullable), held)| {
-            let dtype = match (declared, held) {
+            let dtype = match (declared, held.kind) {
                 // A database has no type for dates: they are kept as text.
-                (Some(DataType::Str), Kind::Date | Kind::DateTime) => held.dtype(),
+                (Some(DataType::Str), Kind::Date | Kind::DateTime) => held.kind.dtype(),
                 (Some(declared), _) => declared,
                 (None, held) => held.dtype(),
             };
             Field::new(&*name, ColType::new(dtype, nullable))
         });
+    let fields: Vec<Field> = fields.collect();
+    let timed = |column: &Column| {
+        let field = fields.iter().find(|field| *field.name == *column.name);
+        field.is_some_and(|field| matches!(field.ty.dtype, DataType::DateTime | DataType::Date))
+    };
+    held.retain(timed);
+    let mut notes = Vec::new();
+    // The name of the table needs its quotes when it is a word of SQL, or no word at all.
+    let plain = table
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        && connection
+            .prepare(&format!("select * from {table}"))
+            .is_ok();
+    let query = format!("select * from {}", if plain { table } else { &quoted });
     Ok(Guess {
         format: Format::Sqlite,
-        fields: fields.collect(),
+        zone: zone_of(&held, &mut notes),
+        fields,
         delimiter: b',',
         encoding: None,
         sheets: Vec::new(),
+        query: Some(query),
         sampled: None,
-        notes: Vec::new(),
+        notes,
     })
 }
 
 fn infer_excel(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
-    use calamine::{Data, Reader, open_workbook_auto};
-    let sheets = open_workbook_auto(path)
-        .map_err(|err| Error(format!("cannot open {shown}: {err}")))?
-        .sheet_names();
-    let (sheet, cells) = excel::open(path, shown, known.table.as_deref(), None)?;
-    let mut rows = excel::rows(&cells, known.skip);
-    let Some(first) = rows.next() else {
-        return Err(Error(format!(
-            "sheet {sheet:?} of {shown} has no rows to read"
-        )));
+    let mut sheet = excel::Sheet::open(path, shown, known.table.as_deref(), None)?;
+    let (nothing, sheets) = (sheet.nothing(), sheet.others());
+    let first = sheet.first_row(known.skip);
+    let spanned = match known.no_header {
+        true => sheet.columns(first)?,
+        false => None,
     };
-    let mut columns: Vec<Column> = match known.no_header {
-        true => (1..=first.len())
-            .map(|number| Column::new(format!("column_{number}")))
+    let mut rows = sheet.rows()?;
+    let mut cells = Vec::new();
+    let mut next = rows.next(&mut cells)?;
+    while next.is_some_and(|row| row < first) {
+        next = rows.next(&mut cells)?;
+    }
+    if next.is_none() {
+        return Err(nothing);
+    }
+    // Each column with its number in the sheet.
+    let mut columns: Vec<(u32, Column)> = match spanned {
+        Some((left, right)) => (left..=right)
+            .zip(1..)
+            .map(|(place, number)| (place, Column::new(format!("column_{number}"))))
             .collect(),
-        false => excel::header(first).into_iter().map(Column::new).collect(),
-    };
-    let body = (known.no_header.then_some(first)).into_iter().chain(rows);
-    let mut seen = 0;
-    for row in body.take(SAMPLE_ROWS + 1) {
-        seen += 1;
-        if seen > SAMPLE_ROWS {
-            break;
+        None => {
+            let names = excel::header(&cells);
+            next = rows.next(&mut cells)?;
+            let named = names.into_iter();
+            named
+                .map(|(place, name)| (place, Column::new(name)))
+                .collect()
         }
-        for (column, cell) in columns.iter_mut().zip(row) {
-            let Some(text) = excel::text(cell) else {
+    };
+    let mut seen = 0;
+    while next.is_some() && seen < SAMPLE_ROWS {
+        seen += 1;
+        for (place, column) in &mut columns {
+            let cell = excel::cell_in(&cells, *place);
+            let Some(text) = excel::text(cell).filter(|text| !text.trim().is_empty()) else {
                 column.missing();
                 continue;
             };
             // A cell knows what it holds, so text that looks like a number stays text.
             let kind = match cell {
-                Data::String(_) => match kind_of(&text) {
+                DataRef::String(_) | DataRef::SharedString(_) => match kind_of(&text) {
                     kind @ (Kind::Date | Kind::DateTime) => kind,
                     _ => Kind::Str,
                 },
                 _ => kind_of(&text),
             };
-            match text.is_empty() {
-                true => column.missing(),
-                false => column.see(&text, kind),
-            }
+            column.see(&text, kind);
         }
+        next = rows.next(&mut cells)?;
     }
+    let columns: Vec<Column> = columns.into_iter().map(|(_, column)| column).collect();
     let mut notes = Vec::new();
     let fields = declare(&columns, &mut notes);
     Ok(Guess {
         format: Format::Excel,
         fields,
+        zone: zone_of(&columns, &mut notes),
         delimiter: b',',
         encoding: None,
-        sheets: sheets.into_iter().filter(|other| *other != sheet).collect(),
-        sampled: (seen > SAMPLE_ROWS).then_some(SAMPLE_ROWS),
+        sheets,
+        query: None,
+        sampled: next.is_some().then_some(SAMPLE_ROWS),
         notes,
     })
 }

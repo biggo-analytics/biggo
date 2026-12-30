@@ -127,11 +127,6 @@ impl Document {
 /// The name that stands at the cursor in the text that is analyzed for a completion.
 const WANTED: &str = "wanted_here";
 
-const KEYWORDS: [&str; 14] = [
-    "let", "fn", "type", "import", "if", "else", "match", "and", "or", "not", "in", "true",
-    "false", "null",
-];
-
 /// The types that the language has built in.
 const TYPES: [&str; 11] = [
     "int", "float", "bool", "string", "date", "datetime", "duration", "decimal", "list", "map",
@@ -208,7 +203,8 @@ fn whole_at(text: &str, cursor: u32, in_type: bool) -> Option<(String, u32)> {
     let lexed = biggo_syntax::lex(text);
     let tokens = &lexed.tokens;
     // A name that is being written may spell a keyword so far.
-    let word = |token: &Token| token.kind == Ident || KEYWORDS.contains(&&text[token.span.range()]);
+    let keyword = |kind| TokenKind::KEYWORDS.iter().any(|(_, known)| *known == kind);
+    let word = |token: &Token| token.kind == Ident || keyword(token.kind);
     let touches = |token: &Token| token.span.start <= cursor && cursor <= token.span.end;
     let written = tokens
         .iter()
@@ -330,7 +326,11 @@ fn items(found: &Names) -> Vec<Value> {
         items.extend(builtins.map(fixed(FUNCTION)));
     }
     if found.place == Place::Expr {
-        items.extend(KEYWORDS.into_iter().map(fixed(KEYWORD)));
+        items.extend(
+            TokenKind::KEYWORDS
+                .into_iter()
+                .map(|(word, _)| fixed(KEYWORD)(word)),
+        );
     }
     if matches!(found.place, Place::Expr | Place::Type) {
         items.extend(TYPES.into_iter().map(fixed(STRUCT)));

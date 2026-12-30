@@ -171,11 +171,10 @@ Exists: date and datetime literals, `year` `month` `day` `hour` `minute` `second
 `start_of_quarter` `start_of_year` `end_of_month`, `add_days` `add_months` `add_years`,
 `days_between` `months_between` `years_between`, `make_date` `make_datetime`, `format_date`
 `parse_date` `parse_datetime` and their `try_` forms (with Buddhist-era years), `time_bucket`,
-`to_unix` `from_unix`, `fiscal_year`, `buddhist_year`.
+`to_unix` `from_unix`, `fiscal_year`, `buddhist_year`, `to_zone` `to_utc`.
 
 | Feature | Result | What it does | Priority |
 | --- | --- | --- | --- |
-| time zones: `to_zone(t, "Asia/Bangkok")`, zones kept when reading | | Today a zone in a file is converted to UTC and dropped | Later |
 | `add_business_days(d, n)`, `business_days_between(a, b)`, with a table of holidays | | Working-day arithmetic | Later |
 
 - [x] `today` and `now`, the parts of a date (`weekday`, `week`, `quarter`, `day_of_year`, names),
@@ -183,6 +182,8 @@ Exists: date and datetime literals, `year` `month` `day` `hour` `minute` `second
 - [x] Calendar arithmetic: `add_days`, `add_months`, `add_years`, and the `_between` functions
 - [x] `make_date`, `make_datetime`, `format_date`, `parse_date`, `parse_datetime` and the `try_`
       forms, with `era = "buddhist"` for Thai dates; `fiscal_year`, `to_unix`, `from_unix`
+- [x] Time zones: `zone` when reading, without which a time with an offset from UTC is an error,
+      and `to_zone` and `to_utc`
 
 ### 3. Strings and formatting
 

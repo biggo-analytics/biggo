@@ -1,12 +1,13 @@
 //! Tables as text for people: Markdown for a document or a message, HTML for a page.
 
-use std::path::Path;
+use std::io::Write;
 use std::sync::Arc;
 
 use arrow::array::{Array, AsArray};
-use biggo_plan::{DataType, Plan, Schema, shown_path};
+use biggo_plan::{DataType, Plan, Schema};
 
-use crate::{Draft, Error, Result, execute, expr, optimize};
+use crate::draft::{Target, write_file};
+use crate::{Result, execute, expr, optimize};
 
 /// The rows of a table, each cell as text; a null is `None`. A float shows as it prints.
 fn cells(plan: &Arc<Plan>) -> Result<Vec<Vec<Option<String>>>> {
@@ -126,29 +127,25 @@ th { border-bottom: 2px solid #8c959f; }
 tbody tr:hover { background: #f6f8fa; }
 ";
 
-fn write(path: &Path, text: &str) -> Result<()> {
-    use std::io::Write;
-    let (mut file, draft) = Draft::create(path)?;
-    file.write_all(text.as_bytes())
-        .map_err(|err| Error(format!("cannot write {}: {err}", shown_path(path))))?;
-    drop(file);
-    draft.keep()
-}
-
-pub fn write_markdown(plan: &Arc<Plan>, path: &Path) -> Result<()> {
-    write(path, &to_markdown(plan)?)
+pub fn write_markdown(plan: &Arc<Plan>, target: &Target) -> Result<()> {
+    let text = to_markdown(plan)?;
+    write_file(target, |mut file, _| file.write_all(text.as_bytes()))
 }
 
 /// Writes a table as a page that a browser opens, titled with the name of the file.
-pub fn write_html(plan: &Arc<Plan>, path: &Path) -> Result<()> {
-    let title = path.file_stem().unwrap_or_default().to_string_lossy();
+pub fn write_html(plan: &Arc<Plan>, target: &Target) -> Result<()> {
+    let title = target
+        .path
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy();
     let page = format!(
         "<!doctype html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n\
          <style>\n{STYLE}</style>\n</head>\n<body>\n{}</body>\n</html>\n",
         html_text(&title),
         to_html(plan)?
     );
-    write(path, &page)
+    write_file(target, |mut file, _| file.write_all(page.as_bytes()))
 }
 
 #[cfg(test)]

@@ -797,6 +797,7 @@ impl<W: Write> Vm<W> {
                     // Failing to create the directory shows up as failing to create the file.
                     let _ = std::fs::create_dir_all(parent);
                 }
+                let target = biggo_exec::Target::new(path, &*text(1));
                 let written = match builtin {
                     Builtin::WriteCsv => {
                         // The checker has looked at options that are written out; one
@@ -812,15 +813,15 @@ impl<W: Write> Vm<W> {
                                 return self.fail(frame, message);
                             }
                         };
-                        biggo_exec::write_csv(&plan, &path, options)
+                        biggo_exec::write_csv(&plan, &target, options)
                     }
-                    Builtin::WriteParquet => biggo_exec::write_parquet(&plan, &path),
-                    Builtin::WriteJson => biggo_exec::write_json(&plan, &path),
-                    Builtin::WriteExcel => biggo_exec::write_excel(&plan, &path, &text(2)),
-                    Builtin::WriteMarkdown => biggo_exec::write_markdown(&plan, &path),
-                    Builtin::WriteHtml => biggo_exec::write_html(&plan, &path),
+                    Builtin::WriteParquet => biggo_exec::write_parquet(&plan, &target),
+                    Builtin::WriteJson => biggo_exec::write_json(&plan, &target),
+                    Builtin::WriteExcel => biggo_exec::write_excel(&plan, &target, &text(2)),
+                    Builtin::WriteMarkdown => biggo_exec::write_markdown(&plan, &target),
+                    Builtin::WriteHtml => biggo_exec::write_html(&plan, &target),
                     _ if server => biggo_exec::write_server(&plan, &text(1), &text(2)),
-                    _ => biggo_exec::write_sqlite(&plan, &path, &text(2)),
+                    _ => biggo_exec::write_sqlite(&plan, &target, &text(2)),
                 };
                 match written {
                     Ok(()) => Ok(Value::Unit),
@@ -856,12 +857,12 @@ impl<W: Write> Vm<W> {
             Builtin::Count => {
                 let plan = table(0);
                 if self.explain {
-                    let text = explanation(&plan);
+                    let text = explanation(&biggo_exec::count_plan(&plan));
                     self.write(frame, &text)?;
                     return Ok(Value::Int(0));
                 }
                 match biggo_exec::count(&plan) {
-                    Ok(rows) => Ok(Value::Int(rows as i64)),
+                    Ok(rows) => Ok(Value::Int(rows)),
                     Err(err) => self.fail(frame, err.0),
                 }
             }

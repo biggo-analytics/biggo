@@ -146,26 +146,9 @@ impl Lexer<'_> {
     }
 
     fn word(&mut self) -> TokenKind {
-        use TokenKind::*;
         let start = self.pos;
         self.skip_ident();
-        match &self.src[start..self.pos] {
-            "let" => Let,
-            "type" => Type,
-            "fn" => Fn,
-            "if" => If,
-            "else" => Else,
-            "and" => And,
-            "or" => Or,
-            "not" => Not,
-            "in" => In,
-            "true" => True,
-            "false" => False,
-            "null" => Null,
-            "match" => Match,
-            "import" => Import,
-            _ => Ident,
-        }
+        TokenKind::of_word(&self.src[start..self.pos])
     }
 
     fn skip_ident(&mut self) {
@@ -255,12 +238,14 @@ impl Lexer<'_> {
         }
     }
 
-    /// A name in backticks, which may contain spaces or be a keyword: `` `order type` ``.
+    /// A name in backticks, which may contain spaces or be a keyword: `` `order type` ``. It
+    /// takes the same escapes as a string.
     fn quoted_name(&mut self) -> TokenKind {
         let start = self.pos;
         self.pos += 1;
         while !matches!(self.byte(0), None | Some(b'\n' | b'`')) {
-            self.pos += 1;
+            let escape = self.byte(0) == Some(b'\\') && !matches!(self.byte(1), None | Some(b'\n'));
+            self.pos += 1 + usize::from(escape);
         }
         if self.byte(0) != Some(b'`') {
             self.error(start, "unterminated quoted name");
@@ -317,6 +302,8 @@ mod tests {
         assert_eq!(kinds("`order type` + `if`"), [Ident, Plus, Ident, Eof]);
         assert_eq!(errors("`abc"), ["unterminated quoted name"]);
         assert_eq!(errors("``"), ["a quoted name cannot be empty"]);
+        assert_eq!(kinds(r"`a\`b` + `c\\`"), [Ident, Plus, Ident, Eof]);
+        assert_eq!(errors("`abc\\"), ["unterminated quoted name"]);
         let lexed = lex("a // one\n// two\nb");
         let comments: Vec<_> = lexed.comments.iter().map(|span| span.range()).collect();
         assert_eq!(comments, [2..8, 9..15]);

@@ -62,6 +62,32 @@ pub enum TokenKind {
     Error,
 }
 
+impl TokenKind {
+    /// The words of the language. A name that is spelled like one is written in backticks.
+    pub const KEYWORDS: [(&'static str, TokenKind); 14] = [
+        ("let", TokenKind::Let),
+        ("fn", TokenKind::Fn),
+        ("type", TokenKind::Type),
+        ("import", TokenKind::Import),
+        ("if", TokenKind::If),
+        ("else", TokenKind::Else),
+        ("match", TokenKind::Match),
+        ("and", TokenKind::And),
+        ("or", TokenKind::Or),
+        ("not", TokenKind::Not),
+        ("in", TokenKind::In),
+        ("true", TokenKind::True),
+        ("false", TokenKind::False),
+        ("null", TokenKind::Null),
+    ];
+
+    /// What a word is: one of the language, or a name.
+    pub fn of_word(word: &str) -> TokenKind {
+        let known = Self::KEYWORDS.iter().find(|(known, _)| *known == word);
+        known.map_or(TokenKind::Ident, |(_, kind)| *kind)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Token {
     pub kind: TokenKind,

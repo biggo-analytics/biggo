@@ -4,7 +4,9 @@
 use std::path::Path;
 
 use biggo_exec::infer::{Guess, Known, infer};
-use biggo_plan::{CsvOptions, Format, Name, shown_path};
+use biggo_plan::{CsvOptions, Format, Name, Quoted, shown_path, visible};
+use biggo_syntax::Interner;
+use biggo_syntax::ast::StmtKind;
 
 const USAGE: &str = "\
 usage: biggo infer <file> [<table>] [--delimiter <d>] [--encoding <e>] [--skip <n>] [--no-header]
@@ -56,7 +58,12 @@ fn request<'a>(args: &[&'a str]) -> Result<(&'a str, Known), String> {
 /// The words of a file name: `2026 sales-north.csv` has `2026`, `sales` and `north`.
 fn words(path: &str) -> Vec<String> {
     let stem = Path::new(path).file_stem().and_then(|stem| stem.to_str());
-    let words = stem.unwrap_or("").split(|c: char| !c.is_alphanumeric());
+    // The marks above and below the letters of a script such as Thai are part of its words.
+    let part = |c: char| {
+        let name = format!("x{c}");
+        c != '_' && Name(&name).to_string() == name
+    };
+    let words = stem.unwrap_or("").split(|c: char| !part(c));
     words
         .filter(|word| !word.is_empty())
         .map(str::to_lowercase)
@@ -102,13 +109,13 @@ fn render(file: &str, known: &Known, guess: &Guess) -> String {
         ));
     }
     for note in &guess.notes {
-        text.push_str(&format!("// {note}\n"));
+        text.push_str(&format!("// {}\n", visible(note)));
     }
     if !guess.sheets.is_empty() {
         let sheets: Vec<String> = guess
             .sheets
             .iter()
-            .map(|sheet| format!("{sheet:?}"))
+            .map(|sheet| Quoted(sheet).to_string())
             .collect();
         text.push_str(&format!(
             "// The other sheets of the workbook: {}\n",
@@ -121,39 +128,39 @@ fn render(file: &str, known: &Known, guess: &Guess) -> String {
     }
     text.push_str("}\n\n");
 
-    let mut call = format!("{file:?}");
-    match guess.format {
-        Format::Csv => {
-            if guess.delimiter != b',' {
-                call.push_str(&format!(
-                    ", delimiter = {:?}",
-                    char::from(guess.delimiter).to_string()
-                ));
-            }
-            if let Some(encoding) = known.encoding.or(guess.encoding) {
-                let name = encoding.name().to_ascii_lowercase();
-                call.push_str(&format!(", encoding = {name:?}"));
-            }
-            if known.no_header {
-                call.push_str(", header = false");
-            }
-            if known.skip > 0 {
-                call.push_str(&format!(", skip = {}", known.skip));
-            }
+    let mut call = Quoted(file).to_string();
+    if let Some(query) = &guess.query {
+        call.push_str(&format!(", {}", Quoted(query)));
+    }
+    let mut option = |name: &str, value: &dyn std::fmt::Display| {
+        call.push_str(&format!(", {name} = {value}"));
+    };
+    if guess.format == Format::Excel
+        && let Some(sheet) = &known.table
+    {
+        option("sheet", &Quoted(sheet));
+    }
+    if guess.format == Format::Csv {
+        if guess.delimiter != b',' {
+            option(
+                "delimiter",
+                &Quoted(&char::from(guess.delimiter).to_string()),
+            );
         }
-        Format::Sqlite => call.push_str(&format!(", {:?}", format!("select * from {source}"))),
-        Format::Excel => {
-            if let Some(sheet) = &known.table {
-                call.push_str(&format!(", sheet = {sheet:?}"));
-            }
-            if known.no_header {
-                call.push_str(", header = false");
-            }
-            if known.skip > 0 {
-                call.push_str(&format!(", skip = {}", known.skip));
-            }
+        if let Some(encoding) = known.encoding.or(guess.encoding) {
+            option("encoding", &Quoted(&encoding.name().to_ascii_lowercase()));
         }
-        Format::Json | Format::Parquet | Format::Postgres | Format::Mysql => {}
+    }
+    if matches!(guess.format, Format::Csv | Format::Excel) {
+        if known.no_header {
+            option("header", &false);
+        }
+        if known.skip > 0 {
+            option("skip", &known.skip);
+        }
+    }
+    if let Some(zone) = &guess.zone {
+        option("zone", &Quoted(zone));
     }
     let read = match guess.format {
         Format::Excel => "read_excel",
@@ -164,6 +171,19 @@ fn render(file: &str, known: &Known, guess: &Guess) -> String {
     };
     text.push_str(&format!("let {table} = {read}<{ty}>({call})\n"));
     text
+}
+
+/// Whether a text is a program of one type and one variable. The names in it come from a file
+/// that anyone may have written, and must not become any other part of a program.
+fn is_one_table(program: &str) -> bool {
+    let parsed = biggo_syntax::parse(program, &mut Interner::new());
+    let statements = parsed.ast.stmts.iter().map(|stmt| &stmt.kind);
+    let statements: Vec<_> = statements.collect();
+    parsed.diagnostics.is_empty()
+        && matches!(
+            statements[..],
+            [StmtKind::Type { .. }, StmtKind::Let { .. }]
+        )
 }
 
 pub fn command(args: &[&str]) -> u8 {
@@ -178,7 +198,12 @@ pub fn command(args: &[&str]) -> u8 {
     let shown = shown_path(file);
     match infer(Path::new(file), &shown, &known) {
         Ok(guess) => {
-            print!("{}", render(&shown, &known, &guess));
+            let program = render(&shown, &known, &guess);
+            if !is_one_table(&program) {
+                eprintln!("biggo infer: the names in {shown} cannot be written in a program");
+                return 1;
+            }
+            print!("{program}");
             0
         }
         Err(err) => {
