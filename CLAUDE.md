@@ -37,10 +37,12 @@ cargo test -p biggo-cli --test cli fmt_rewrites          # one test by name
 - The type checker, the optimizer, and the engine's aggregation, windows and expressions have almost no
   unit tests. Whole programs test them: in `testdata/`, `docs/`, `biggo-eval/src/tests.rs`,
   `biggo-cli/tests/cli.rs`, and random ones in `biggo-eval/tests/pipelines.rs`.
-- Three tests of `biggo-eval` compare what must agree. After a change to the optimizer or the engine run
-  `BIGGO_PIPELINES=20000 cargo test -p biggo-eval --test pipelines`, after one to a reader
-  `BIGGO_DAMAGED=20000 cargo test -p biggo-eval --test damaged`, and `--test sources` holds all file
-  formats to one reading of a value.
+- Four tests of `biggo-eval` compare what must agree. After a change to the optimizer or the engine
+  run `BIGGO_PIPELINES=20000 cargo test -p biggo-eval --test pipelines`, after one to a reader
+  `BIGGO_DAMAGED=20000 cargo test -p biggo-eval --test damaged`, and after one to what a name stands
+  for `BIGGO_MISTAKES=600 cargo test -p biggo-eval --test mistakes`: it puts mistakes into programs,
+  and an editor must not be told anything wrong about the other names. `--test sources` holds all
+  file formats to one reading of a value.
 - `cargo test -p biggo-cli --test tpch` answers the 22 queries of `bench/tpch`, which join many tables.
   Their recorded answers are those of DuckDB: after a change to a query or an answer, run
   `bench/tpch/check.py`.

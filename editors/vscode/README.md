@@ -7,6 +7,11 @@ Editor support for biggo programs (`.bgo` files):
 - on hover, in a file with errors too: how a name is declared, with its type — for a table, its
   columns — and the comment above it, what the reference says about a built-in function, and the
   type of any other expression
+- beside a pipeline, the columns that come out of each step (inlay hints)
+- **Go to Definition**, **Find All References** and **Rename Symbol** for variables, functions,
+  parameters, types and named imports, across the files that import one another. A new name that
+  would change what a program means is refused
+- the arguments of a function while its call is being written, and the outline of the file
 - completion as you type, also on a line that is not finished: the columns of the table at
   that point in a pipeline (those that `derive`, `agg` and `join` gave it among them), the
   fields of a record after `.`, the variables, functions and types in scope, the built-in
@@ -53,9 +58,9 @@ biggo files use two-space indentation, which the extension sets for the language
 ## Other editors
 
 Any editor that speaks the Language Server Protocol can use `biggo lsp`; it talks over
-standard input and output. The server sends diagnostics and answers hover, completion
-and formatting requests, and wants the whole text of a file on every change (full document
-sync).
+standard input and output. The server wants the whole text of a file on every change (full
+document sync). It sends diagnostics and answers requests for hover, completion, signature help,
+definition, references, highlights, rename, document symbols, inlay hints and formatting.
 
 Neovim 0.11 or later:
 

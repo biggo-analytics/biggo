@@ -1,0 +1,15 @@
+// A mistake is reported once, and not again where the value it hides is used.
+let sales = from_rows([{ qty: 1, day: "2026-01-05" }])
+
+print(sales |> derive(total = nope * 2, twice = total * 2, next = twice + total))
+// The column that there was before is not meant after this.
+print(sales |> derive(day = to_dat(day), next = day + days(1)))
+// One that is computed again is known again.
+print(sales |> derive(a = nope, a = 1, b = a + "x"))
+
+// The name in a pattern, or that of a variable, comes before the column.
+print(sales |> derive(n = match nope { qty if qty > 1 => qty, _ => 0 }))
+print(sales |> derive(n = {
+  let qty = nope
+  qty + 1
+}))

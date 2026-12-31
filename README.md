@@ -229,7 +229,7 @@ ok
 | `biggo build file.bgo -o app` | Builds a standalone executable |
 | `biggo infer data.csv` | Prints the row type of a data file, or of all files that a pattern matches, and the call that reads it |
 | `biggo help substring` | What a function, a keyword or an operator does; `biggo help --list` names them all |
-| `biggo lsp` | Language server for editors (errors as you type, hover, completion, formatting) |
+| `biggo lsp` | Language server for editors: errors as you type, completion, hover, go to definition, rename, the columns after each step of a pipeline, formatting |
 
 The VS Code extension is in [`editors/vscode`](editors/vscode).
 
@@ -316,8 +316,8 @@ python3 bench/run.py           # benchmarks (build with --release and generate t
   the query. Of the database servers, PostgreSQL, MySQL and MariaDB can be read and written.
 - There are no `for` or `while` loops (use `map`, `filter`, `fold`, `each`, or recursion), and a
   variable cannot be assigned a new value.
-- The language server has no go-to-definition or rename yet. The VS Code extension has been
-  packaged and its grammar tested, but it has not been run inside VS Code.
+- The VS Code extension has been packaged and its grammar tested, but it has not been run inside
+  VS Code.
 - The tests run on macOS, Linux and Windows on every change. On Windows nothing more than the
   tests has been tried.
 

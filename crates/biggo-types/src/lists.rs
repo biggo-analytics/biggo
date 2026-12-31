@@ -15,7 +15,7 @@ const SHARED: [&str; 17] = [
 ];
 
 /// The names that only lists and maps have.
-const OWN: [&str; 7] = [
+pub(crate) const OWN: [&str; 7] = [
     "sort_by", "slice", "flatten", "find", "remove", "merge", "entries",
 ];
 

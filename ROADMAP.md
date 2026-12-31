@@ -378,7 +378,6 @@ VS Code extension with a grammar.
 | --- | --- | --- |
 | a Homebrew formula | `brew install` of the prebuilt executable of a release | Must |
 | the VS Code extension, verified | Tried in VS Code, fixed, and published to the Marketplace and Open VSX | Must |
-| language server: more | Go to definition, rename, the arguments of the function being typed, the outline of a file, and the type of the table between the stages of a pipeline | Should |
 | Neovim and Helix | The settings in [docs/07-tools.md](docs/07-tools.md) tried and made to work | Should |
 | documentation: a cookbook | "How do I ..." recipes, and tables that put SQL and pandas beside the biggo for the same thing | Should |
 | a contributing guide, issue templates | How to take part | Should |
@@ -402,6 +401,9 @@ VS Code extension with a grammar.
       fields of a record, the names in scope, the built-in functions and the keywords, also on
       a line that is still being typed; on hover the declaration of a name, the entry of a built-in
       function or a type, in a file with errors too
+- [x] Language server: go to definition, references, rename in all files that use the name, the
+      arguments of the function being typed, the outline of a file, and the columns after each step
+      of a pipeline
 - [x] An error in a query points at the expression that failed, with the values of the row and the
       function that gives null instead
 - [x] [CHANGELOG.md](CHANGELOG.md): what is new in each version, and what older programs may need

@@ -1,0 +1,35 @@
+error: there is no column or variable `nope`; the table has qty, day
+ --> check/reported_once.bgo:4:31
+  |
+4 | print(sales |> derive(total = nope * 2, twice = total * 2, next = twice + total))
+  |                               ^^^^
+
+error: undefined function `to_dat`; did you mean `to_date`?
+ --> check/reported_once.bgo:6:29
+  |
+6 | print(sales |> derive(day = to_dat(day), next = day + days(1)))
+  |                             ^^^^^^
+
+error: there is no column or variable `nope`; the table has qty, day
+ --> check/reported_once.bgo:8:27
+  |
+8 | print(sales |> derive(a = nope, a = 1, b = a + "x"))
+  |                           ^^^^
+
+error: cannot apply `+` to int and string; `f"{a} {b}"` puts values of any type into one string, and `to_int(s)` and `to_float(s)` make a number of a string
+ --> check/reported_once.bgo:8:44
+  |
+8 | print(sales |> derive(a = nope, a = 1, b = a + "x"))
+  |                                            ^^^^^^^
+
+error: there is no column or variable `nope`; the table has qty, day
+  --> check/reported_once.bgo:11:33
+   |
+11 | print(sales |> derive(n = match nope { qty if qty > 1 => qty, _ => 0 }))
+   |                                 ^^^^
+
+error: there is no column or variable `nope`; the table has qty, day
+  --> check/reported_once.bgo:13:13
+   |
+13 |   let qty = nope
+   |             ^^^^

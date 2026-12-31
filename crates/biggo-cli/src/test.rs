@@ -7,12 +7,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 
-use biggo_eval::{Outcome, Session};
+use biggo_eval::{Outcome, Session, files};
 use biggo_syntax::Interner;
 use biggo_syntax::ast::StmtKind;
 use biggo_syntax::shown_path;
-
-use crate::files;
 
 const SUFFIX: &str = "_test.bgo";
 

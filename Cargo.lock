@@ -419,6 +419,7 @@ dependencies = [
  "biggo-plan",
  "biggo-syntax",
  "biggo-types",
+ "regex",
  "serde_json",
 ]
 

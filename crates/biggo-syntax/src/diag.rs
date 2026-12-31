@@ -43,7 +43,12 @@ pub struct SourceFile<'a> {
 
 impl<'a> SourceFile<'a> {
     pub fn new(name: &'a str, text: &'a str) -> Self {
-        let line_starts = std::iter::once(0)
+        // The first line begins after the byte order mark that some editors put there.
+        let mark = match text.starts_with('\u{feff}') {
+            true => '\u{feff}'.len_utf8(),
+            false => 0,
+        };
+        let line_starts = std::iter::once(mark)
             .chain(text.match_indices('\n').map(|(i, _)| i + 1))
             .collect();
         Self {
@@ -56,17 +61,22 @@ impl<'a> SourceFile<'a> {
     /// The line and the column of a place in the text, both counted from 1, and columns in
     /// characters.
     pub fn position(&self, offset: u32) -> (usize, usize) {
-        let offset = (offset as usize).min(self.text.len());
+        let offset = self.within(offset);
         let line = self.line_starts.partition_point(|&start| start <= offset);
         let before = &self.text[self.line_starts[line - 1]..offset];
         (line, before.chars().count() + 1)
+    }
+
+    /// A place in one of the lines.
+    fn within(&self, offset: u32) -> usize {
+        (offset as usize).clamp(self.line_starts[0], self.text.len())
     }
 
     /// Formats `diag` with its source line and a caret underline. A span that covers several
     /// lines is underlined on its first line only. What a message quotes from a file or a
     /// server cannot control the terminal: only its line breaks are kept.
     pub fn render(&self, diag: &Diagnostic) -> String {
-        let start = (diag.span.start as usize).min(self.text.len());
+        let start = self.within(diag.span.start);
         let line = self.line_starts.partition_point(|&s| s <= start) - 1;
         let line_start = self.line_starts[line];
         let line_text = self.text[line_start..].lines().next().unwrap_or("");
@@ -138,6 +148,21 @@ mod tests {
         let (line, carets) = render("f(\u{1b}[2J, x)", "x");
         assert_eq!(line, "f(\\u{1b}[2J, x)");
         assert_eq!(carets, "             ^");
+        // The byte order mark is no part of the line, but one is that stands in it.
+        let (line, carets) = render("\u{feff}let a = b", "b");
+        assert_eq!((&*line, &*carets), ("let a = b", "        ^"));
+        let (line, _) = render("let \u{feff}a = b", "b");
+        assert_eq!(line, "let \\u{feff}a = b");
+        let marked = SourceFile::new("x", "\u{feff}ab");
+        assert_eq!(
+            [0, 3, 4, 9].map(|at| marked.position(at)),
+            [(1, 1), (1, 1), (1, 2), (1, 3)]
+        );
+        assert!(
+            marked
+                .render(&Diagnostic::new(Span::new(0, 0), "boom"))
+                .contains(" --> x:1:1\n")
+        );
         let bad = Diagnostic::new(Span::new(0, 1), "cannot read '\u{1b}[31m'\nas asked");
         let shown = SourceFile::new("x", "f").render(&bad);
         assert!(shown.starts_with("error: cannot read '\\u{1b}[31m'\nas asked\n"));

@@ -941,8 +941,7 @@ fn datetimes_and_durations() {
 }
 
 fn provide(repl: &mut Repl, path: &str, source: &str) {
-    repl.0
-        .provide(std::path::Path::new(path), source.to_string());
+    repl.0.provide(std::path::Path::new(path), source);
 }
 
 #[test]

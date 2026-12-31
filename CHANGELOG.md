@@ -23,6 +23,10 @@ What is new in each version, and what a program that was written for the one bef
 - [The comment above a declaration](docs/02-language.md#comment) says what it is for: an editor
   shows it with the declaration wherever the name is used, and `:help name` prints both at the
   prompt. For a built-in function an editor shows what the reference says.
+- [In an editor](docs/07-tools.md#language-server-and-editors): go to the declaration of a name, find
+  its uses, and give it another name in all files at once, which is refused where the program would
+  mean something else; the arguments of the function being written; the outline of a file; and beside
+  a pipeline the columns that each step gives.
 - [Numbers and dates in the form a file has them](docs/05-data-sources.md#numbers-and-dates-in-another-form):
   `read_csv<Invoice>("invoices.csv", decimal = ",", date_format = "%d/%m/%Y")` reads `1.234,50 €` and
   `31/12/2026` straight into `decimal` and `date` columns. `datetime_format` does the same for times,

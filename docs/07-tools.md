@@ -680,14 +680,51 @@ input/output. Any editor that supports LSP can use it. Features:
 | --- | --- |
 | diagnostics | syntax and type errors as you type, from the same checker as `biggo check` |
 | hover | what stands under the cursor, in a file with errors too: how a name is declared, with its type and the [comment](02-language.md#comment) above the declaration; what the [reference](06-builtins.md) says about a built-in function; the type of any other expression. The type of a table is the list of its columns at that point in the pipeline |
+| types in a pipeline | at the end of each line where a step of a pipeline ends that gives other columns, [what they are](#the-columns-after-each-step) |
 | completion | the names that can be written at the cursor: the columns of the table at that point in the pipeline, the fields of a record, the variables, functions and types in scope, the built-in functions, and the keywords. The comment above a declaration, or the entry of the reference, comes with the name |
+| arguments | while a call is being written, what the function takes, and which of it stands at the cursor. For a built-in function that is the form that the reference gives |
+| definition | goes from a name to where it is declared, in this file or an imported one, and from the path of an `import` to the file |
+| references | every place where a variable, a function, a parameter, a type or a named file is used, in all files that can use it. With the cursor on a name, its other places in the file are marked |
+| rename | gives what stands at the cursor [another name](#another-name) in all of these places |
+| outline | the functions, types with their fields, variables and named imports of the file |
 | formatting | formats the whole file with the same formatter as `biggo fmt` |
 
 A file that you `import` is read first from the content that is open in the editor (even if it is
-not saved yet). If it is not open, it is read from disk.
+not saved yet). If it is not open, it is read from disk, and read again once it has changed there.
 Errors in an imported file are shown on the `import` line of the file you are editing.
 
-Not available yet: go to definition, rename.
+### The columns after each step
+
+An editor that shows inlay hints says beside a pipeline what comes out of it. A step that keeps all
+columns shows only those that are new, or have another type; one that changes nothing about them,
+such as `where` or `sort`, shows nothing. What is too long for the line is shown when the pointer
+rests on the hint. With the hints in `«»`, a program looks like this:
+
+```text
+sales
+  |> where(units > 10)
+  |> derive(amount = units * price)  «{..., amount: float}»
+  |> group(region)
+  |> agg(total = sum(amount), orders = count())  «{region: string, total: float, orders: int}»
+  |> sort(desc(total))
+```
+
+### Another name
+
+The server looks for the uses of a name in the open files, in all `.bgo` files of the folders that
+the editor shows, except in hidden folders, `target` and `node_modules`, and in every file that one
+of these imports, wherever it is. It then checks each of these programs with the new name, and
+changes nothing when
+
+- the new name is taken: a program would not pass any more, or some name would stand for something else
+- a program has a mistake that hides whether a word in it is the name. Mend the mistake first
+- the name is that of a column. It comes from the data, or from the call that adds the column; there
+  is [`rename`](04-tables.md#selecting-and-creating-columns) for the columns of a table
+- a function [for tables of any type](02-language.md#functions-for-values-of-any-type) uses the name
+  where a table that it is given can have a column of the same name
+
+In a pattern such as `{ qty }`, which names a value after its field, the field keeps its name:
+`{ qty: units }`. A name that is no plain word is written in backquotes.
 
 ### Completion
 

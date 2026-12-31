@@ -404,7 +404,7 @@ pub(crate) struct Cx<'a> {
     /// turned into a part of it, the outer ones first: see `guards`.
     pub(crate) guards: Vec<Expr>,
     /// Whether something uses the value of the last statement of the module.
-    value_used: bool,
+    pub(crate) value_used: bool,
     /// The place whose names an editor asks for, as a byte offset.
     asked: Option<u32>,
     /// What can be written at that place, once the checker has come to it.
@@ -766,6 +766,15 @@ pub(crate) fn is_builtin_type(name: &str) -> bool {
     )
 }
 
+/// Whether a variable of type `ty` cannot have the name of a column where both are in reach. A
+/// table or a function can: it is only meant where the name stands for one.
+pub(crate) fn excludes_column(ty: &Type) -> bool {
+    !matches!(
+        ty,
+        Type::Fn(_) | Type::Table(_) | Type::Grouped(_) | Type::Unit | Type::Never
+    )
+}
+
 /// What a parameter is called in a message. Those of a function type have no names.
 fn parameter_label(index: usize, name: &str) -> String {
     match name.is_empty() {
@@ -912,35 +921,6 @@ impl<'a> Cx<'a> {
         let values = self.checker.scope.values.iter().rev();
         let modules = values.filter(|entry| matches!(entry.is, Top::Module(_)));
         modules.map(|entry| Named::new(self.text(entry.name), NameKind::Module, &Type::Error))
-    }
-
-    /// Looks into the argument of `call` that holds the place asked for, when the check of
-    /// the call did not come to it: a call with too few arguments is given up as a whole. An
-    /// argument of an operation on a table is taken as an expression over its columns.
-    fn look_into(&mut self, call: &Call) {
-        let holds = |arg: &&ArgSrc| self.asked_at(self.ast.span(arg.value));
-        let found = call.args.iter().find(holds);
-        let Some(arg) = found.filter(|_| self.names.is_none()) else {
-            return;
-        };
-        let table = call.args[0].value;
-        let schema = match &self.types[table.index()] {
-            Some(Type::Table(schema)) => Some(schema.clone()),
-            Some(Type::Grouped(grouped)) => Some(grouped.input.clone()),
-            _ => None,
-        };
-        let scope = schema
-            .filter(|_| arg.value != table)
-            .map(|schema| ColumnScope {
-                schema,
-                mode: Mode::Row,
-            });
-        let scoped = scope.is_some();
-        self.columns.extend(scope);
-        self.expr(arg.value);
-        if scoped {
-            self.columns.pop();
-        }
     }
 
     /// The types declared with `type`, the latest declaration first.
@@ -1824,7 +1804,11 @@ impl<'a> Cx<'a> {
     /// without types has none to be found, as it is not known what it would be given.
     pub(crate) fn by_itself(&mut self, id: ExprId) {
         match self.ast.expr(id) {
-            ast::Expr::Lambda { params, .. } if params.iter().any(|param| param.ty.is_none()) => {}
+            ast::Expr::Lambda { params, .. } if params.iter().any(|param| param.ty.is_none()) => {
+                if self.left_out(id) {
+                    self.names_in(id);
+                }
+            }
             _ => drop(self.expr(id)),
         }
     }
@@ -1879,7 +1863,7 @@ impl<'a> Cx<'a> {
             // In `geo.area`, what is written can also be the name of the file.
             self.note_reach(self.ast.span(base), Place::Expr);
             if let Some(names) = self.module_named(*module) {
-                self.note_name(self.ast.span(base), *module);
+                self.note_module(self.ast.span(base), *module);
                 self.offer_member(&names, name);
                 return self.member(span, *module, &names, name);
             }
@@ -2004,11 +1988,12 @@ impl<'a> Cx<'a> {
     }
 
     fn map(&mut self, span: Span, entries: &[(ExprId, ExprId)]) -> Expr {
+        let entries = entries.iter();
+        let entries = entries.map(|(key, value)| (self.expr(*key), self.expr(*value)));
+        let entries: Vec<(Expr, Expr)> = entries.collect();
         let mut checked = Vec::with_capacity(entries.len());
         let (mut key_ty, mut value_ty): (Option<Type>, Option<Type>) = (None, None);
         for (key, value) in entries {
-            let key = self.expr(*key);
-            let value = self.expr(*value);
             if key.ty.is_error() || value.ty.is_error() {
                 return Expr::error(span);
             }
@@ -2108,14 +2093,11 @@ impl<'a> Cx<'a> {
             {
                 return Expr::new(ExprKind::Column(column.name), ty.clone(), span);
             }
-            // A table or a function can only be meant where the name stands for one.
-            let value = |ty: &Type| {
-                !matches!(
-                    ty,
-                    Type::Fn(_) | Type::Table(_) | Type::Grouped(_) | Type::Unit | Type::Never
-                )
-            };
-            if variable.is_some_and(|(_, ty)| value(&ty)) {
+            // What is wrong with the variable has been said, and with it, what it would be.
+            if variable.as_ref().is_some_and(|(_, ty)| ty.is_error()) {
+                return Expr::error(span);
+            }
+            if variable.is_some_and(|(_, ty)| excludes_column(&ty)) {
                 let message = format!(
                     "`{}` is both a column of this table and a variable; rename the variable",
                     column.name
@@ -2124,6 +2106,10 @@ impl<'a> Cx<'a> {
             }
             let ty = Type::from_col(column.ty);
             return Expr::new(ExprKind::Column(column.name), ty, span);
+        }
+        // What is wrong with this column has been said.
+        if self.is_lost(name) {
+            return Expr::error(span);
         }
         if let Some((kind, ty)) = self.resolve(name, Some(span)) {
             return Expr::new(kind, ty, span);
@@ -2598,12 +2584,13 @@ impl<'a> Cx<'a> {
                 };
                 match resolved {
                     Some((kind, ty @ (Type::Fn(_) | Type::Error))) => {
-                        self.note_name(callee_span, *name);
+                        self.note_function(callee_span, *name);
                         (kind, ty, text)
                     }
                     other => {
                         let builtin = self.builtin_call(&call);
-                        self.look_into(&call);
+                        let failed = |result: &Expr| matches!(result.kind, ExprKind::Error);
+                        self.look_into(&call, builtin.as_ref().is_none_or(failed));
                         if let Some(result) = builtin {
                             self.note_new_columns(&call, &result.ty);
                             return result;
@@ -2806,9 +2793,15 @@ impl<'a> Cx<'a> {
         )
     }
 
+    /// Whether `name` is a column here whose type a mistake hides.
+    pub(crate) fn is_lost(&self, name: Symbol) -> bool {
+        let scope = self.columns.last();
+        scope.is_some_and(|scope| scope.lost.contains(&name))
+    }
+
     /// The column that `name` refers to inside the table operation being checked, if any.
     pub(crate) fn column(&self, name: Symbol) -> Option<Field> {
-        let scope = self.columns.last()?;
+        let scope = self.columns.last().filter(|_| !self.is_lost(name))?;
         let mut field = scope.schema.field(self.interner.resolve(name)).cloned()?;
         if let Mode::Agg { totals: true, .. } = scope.mode {
             field.ty.nullable = true;

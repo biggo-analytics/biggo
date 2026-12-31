@@ -1,0 +1,15 @@
+(let sales (call from_rows (list (record (qty: 1) (day: "2026-01-05")))))
+(call print
+  (|> sales
+    (call derive
+      (total: (* nope 2))
+      (twice: (* total 2))
+      (next: (+ twice total)))))
+(call print
+  (|> sales
+    (call derive (day: (call to_dat day)) (next: (+ day (call days 1))))))
+(call print (|> sales (call derive (a: nope) (a: 1) (b: (+ a "x")))))
+(call print
+  (|> sales
+    (call derive (n: (match nope (arm qty (if (> qty 1)) qty) (arm _ 0))))))
+(call print (|> sales (call derive (n: (block (let qty nope) (+ qty 1))))))

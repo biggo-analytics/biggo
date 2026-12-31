@@ -1,6 +1,7 @@
 //! Name resolution, type checking, and table schema inference. A module that passes is
 //! lowered to HIR, the form the bytecode compiler works from.
 
+mod broken;
 mod builtins;
 mod check;
 mod cover;

@@ -45,6 +45,20 @@ pub struct Grouped {
     pub keys: Vec<Field>,
 }
 
+impl Grouped {
+    /// The columns that can be named after `group`: a group column can be a computed one, which
+    /// the input does not have.
+    pub(crate) fn columns(&self) -> Schema {
+        let mut columns = (*self.input).clone();
+        for key in &self.keys {
+            if columns.field(&key.name).is_none() {
+                columns.fields.push(key.clone());
+            }
+        }
+        columns
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnType {
     pub params: Vec<Param>,

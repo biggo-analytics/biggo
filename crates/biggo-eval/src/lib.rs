@@ -3,6 +3,7 @@
 
 mod bytecode;
 mod compile;
+pub mod files;
 mod last_use;
 mod lists;
 mod scalars;
@@ -13,7 +14,7 @@ mod vm;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -23,6 +24,8 @@ use biggo_syntax::ast::{Stmt, StmtKind};
 use biggo_syntax::{Diagnostic, Interner, Parsed, SourceFile, Span, shown_path};
 use biggo_types::hir::{Builtin, Expr, ExprKind, Program};
 use biggo_types::{Checked, Checker, Index, Input, Mark, Modules, Names, Namespace, Type, Use};
+
+use files::Stamp;
 
 pub use value::{Closure, Decimal, Key, Map, Record, Repr, Value};
 pub use vm::{Module, Queries, RuntimeError, Vm};
@@ -44,6 +47,18 @@ impl StaticErrors {
         let file = SourceFile::new(&self.name, &self.source);
         let rendered: Vec<String> = self.diagnostics.iter().map(|d| file.render(d)).collect();
         rendered.join("\n")
+    }
+
+    /// What an editor shows in the source that the session was given. Errors in an imported
+    /// file show where it imports that.
+    pub fn shown(self) -> Vec<Diagnostic> {
+        let Some(import) = self.import else {
+            return self.diagnostics;
+        };
+        let first = self.diagnostics.first();
+        let first = first.map_or("", |diagnostic| &diagnostic.message);
+        let message = format!("`{}` has errors: {first}", self.name);
+        vec![Diagnostic::new(import, message)]
     }
 }
 
@@ -128,11 +143,16 @@ pub struct Session<W> {
     files: Files,
     /// The files whose own imports are being loaded, outermost first.
     importing: Vec<PathBuf>,
-    /// The files that any source asked for, those too that could not be imported.
-    asked_for: HashSet<PathBuf>,
+    /// The files that any source asked for.
+    asked_for: AskedFor,
     /// Sources that stand in for files, by path.
-    provided: HashMap<PathBuf, String>,
+    provided: HashMap<PathBuf, Arc<str>>,
 }
+
+/// The files that the sources of a session import, those too that could not be imported, each
+/// with what the system said of it before it was read. A source that stands in for a file has
+/// no stamp.
+pub type AskedFor = HashMap<PathBuf, Option<Stamp>>;
 
 /// One source text on its way through the session.
 #[derive(Clone, Copy)]
@@ -203,7 +223,7 @@ impl<W: Write> Session<W> {
             vm: Vm::new(out),
             files: Files::default(),
             importing: Vec::new(),
-            asked_for: HashSet::new(),
+            asked_for: HashMap::new(),
             provided: HashMap::new(),
         }
     }
@@ -212,9 +232,20 @@ impl<W: Write> Session<W> {
         &mut self.vm
     }
 
-    /// Makes `source` the content of the file at `path` for imports, whatever is on disk.
-    pub fn provide(&mut self, path: &Path, source: String) {
-        self.provided.insert(normalize(path), source);
+    /// Makes `source` the content of the file at `path` for imports, whatever is on disk. If
+    /// `path` is the one that `files::real_path` gives, that is so however an import names the
+    /// file.
+    pub fn provide(&mut self, path: &Path, source: impl Into<Arc<str>>) {
+        self.provided.insert(normalize(path), source.into());
+    }
+
+    fn provided(&self, path: &Path) -> Option<Arc<str>> {
+        if self.provided.is_empty() {
+            return None;
+        }
+        let provided = self.provided.get(path);
+        let provided = provided.or_else(|| self.provided.get(&files::real_path(path)));
+        provided.cloned()
     }
 
     /// The files the session has imported, in no particular order.
@@ -224,7 +255,7 @@ impl<W: Write> Session<W> {
 
     /// The files that the sources so far depend on: if one of them changes, or comes into being,
     /// a source may be right that was wrong, or the other way round.
-    pub fn into_asked_for(self) -> HashSet<PathBuf> {
+    pub fn into_asked_for(self) -> AskedFor {
         self.asked_for
     }
 
@@ -271,7 +302,7 @@ impl<W: Write> Session<W> {
     /// its statements with syntax errors are left out, and so is a file that cannot be
     /// imported.
     pub fn names_at(&mut self, source: &str, offset: u32) -> Option<Names> {
-        let (input, modules) = self.parse_leniently(source);
+        let (input, modules, _) = self.parse_leniently(source);
         self.checker
             .names_at(&input, &mut self.interner, modules, offset)
     }
@@ -279,8 +310,9 @@ impl<W: Write> Session<W> {
     /// What there is to know about the expressions and the names of `source`, as
     /// `Checker::index` gives it. `source` need not pass, as for `names_at`.
     pub fn index(&mut self, source: &str) -> Index {
-        let (input, modules) = self.parse_leniently(source);
-        self.checker.index(&input, &mut self.interner, modules)
+        let (input, modules, errors) = self.parse_leniently(source);
+        self.checker
+            .index(&input, &mut self.interner, modules, errors)
     }
 
     /// What `path` stands for in the session, as in `total` or `shop.total`: something that
@@ -290,9 +322,9 @@ impl<W: Write> Session<W> {
     }
 
     /// The statements of `source` that have no syntax errors, with the definitions of the files
-    /// that it imports in reach, except those of a file that has errors. The files that have a
-    /// name in `source` are returned.
-    fn parse_leniently(&mut self, source: &str) -> (Arc<Input>, Modules) {
+    /// that it imports in reach, except those of a file that has errors. Also returned are the
+    /// files that have a name in `source`, and what is wrong so far.
+    fn parse_leniently(&mut self, source: &str) -> (Arc<Input>, Modules, Vec<Diagnostic>) {
         let dir = self.vm.base_dir().to_path_buf();
         let from = Source {
             name: "",
@@ -300,13 +332,14 @@ impl<W: Write> Session<W> {
             dir: &dir,
             import: None,
         };
-        let parsed = biggo_syntax::parse(source, &mut self.interner);
+        let mut parsed = biggo_syntax::parse(source, &mut self.interner);
+        let mut errors = std::mem::take(&mut parsed.diagnostics);
         let (mut joined, mut modules) = (Vec::new(), Vec::new());
         for stmt in &parsed.ast.stmts {
-            self.import(from, stmt, &mut joined, &mut modules, &mut Vec::new())
-                .ok();
+            let imported = self.import(from, stmt, &mut joined, &mut modules, &mut Vec::new());
+            errors.extend(imported.err().into_iter().flat_map(StaticErrors::shown));
         }
-        (input("", source, parsed), modules)
+        (input("", source, parsed), modules, errors)
     }
 
     /// Checks `source` and the files it imports, then runs them, the imported files first.
@@ -470,10 +503,12 @@ impl<W: Write> Session<W> {
         ready: &mut Vec<Ready>,
     ) -> Result<PathBuf, StaticErrors> {
         let path = normalize(&from.dir.join(target));
-        self.asked_for.insert(path.clone());
         if self.files.loaded.contains_key(&path) {
             return Ok(path);
         }
+        let provided = self.provided(&path);
+        let stamp = || provided.is_none().then(|| Stamp::of(&path));
+        self.asked_for.entry(path.clone()).or_insert_with(stamp);
         let fail = |message: String| Err(from.errors(vec![Diagnostic::new(span, message)]));
         if self.importing.contains(&path) {
             return fail(format!(
@@ -481,10 +516,10 @@ impl<W: Write> Session<W> {
                  files cannot import each other in a circle"
             ));
         }
-        let text = match self.provided.get(&path) {
-            Some(text) => text.clone(),
-            None => match read_import(&path) {
-                Ok(text) => text,
+        let text = match provided {
+            Some(text) => text,
+            None => match files::read(&path) {
+                Ok(text) => text.into(),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     return fail(format!("there is no file `{}`", shown_path(&path)));
                 }
@@ -522,24 +557,6 @@ impl<W: Write> Session<W> {
         };
         self.files.loaded.insert(path.clone(), Rc::new(file));
         Ok(path)
-    }
-}
-
-/// The largest file that can be imported: far larger than any that somebody writes. An editor
-/// reads the imports of each file that is opened in it, whatever it names.
-const MAX_IMPORT: u64 = 16 << 20;
-
-fn read_import(path: &Path) -> io::Result<String> {
-    // To open something else, such as a pipe, can take forever.
-    if !std::fs::metadata(path)?.is_file() {
-        return Err(io::Error::other("it is not a file"));
-    }
-    let mut text = String::new();
-    let file = std::fs::File::open(path)?;
-    file.take(MAX_IMPORT + 1).read_to_string(&mut text)?;
-    match text.len() as u64 > MAX_IMPORT {
-        true => Err(io::Error::other("it is larger than 16 MB")),
-        false => Ok(text),
     }
 }
 

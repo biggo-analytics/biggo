@@ -2,7 +2,6 @@
 mod out;
 
 mod build;
-mod files;
 mod help;
 mod infer;
 mod options;
@@ -14,7 +13,7 @@ use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use biggo_eval::{Failure, Outcome, Queries, Session, StaticErrors};
+use biggo_eval::{Failure, Outcome, Queries, Session, StaticErrors, files};
 use biggo_exec::{Target, write_file};
 use biggo_syntax::{Diagnostic, Interner, SourceFile, shown_path, visible};
 use serde_json::json;
@@ -244,7 +243,7 @@ fn instead(command: &str) -> String {
 
 fn serve_editor() -> io::Result<()> {
     let input = BufReader::new(io::stdin());
-    biggo_lsp::serve(input, io::stdout().lock(), help::markdown)
+    biggo_lsp::serve(input, io::stdout().lock(), help::entries)
 }
 
 /// The name that stands for standard input where a file is expected.
@@ -474,7 +473,7 @@ fn run_source(
         .vm()
         .set_args(args.iter().map(|arg| arg.to_string()));
     for (path, source) in bundled {
-        session.provide(&base_dir.join(path), source.to_string());
+        session.provide(&base_dir.join(path), *source);
     }
     let result = session.run(name, source, Outcome::Unused);
     let flushed = session.vm().output().flush();

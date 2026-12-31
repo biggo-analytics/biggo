@@ -9,8 +9,8 @@ use biggo_plan::{
     Origin, Parts, Reach, ReadOptions, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall,
     WindowFn, Zone, dates, source, text,
 };
-use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp, Date, ExprId, Ident};
+use biggo_syntax::{Span, Symbol};
 
 use crate::check::{ArgSrc, Call, Cx, FnHint, NameKind, Named, Place, coerce};
 use crate::guards::When;
@@ -23,6 +23,22 @@ use crate::uses::Meaning;
 pub(crate) struct ColumnScope {
     pub schema: Arc<Schema>,
     pub mode: Mode,
+    /// Columns that `schema` lacks, for a mistake that has been reported hides their types.
+    pub lost: Vec<Symbol>,
+    /// Where the expression is, if it is looked at for the names in it alone, and the table may
+    /// have other columns than those of `schema`: see `broken`.
+    pub guessed: Option<Span>,
+}
+
+impl ColumnScope {
+    pub fn new(schema: &Arc<Schema>, mode: Mode) -> Self {
+        Self {
+            schema: schema.clone(),
+            mode,
+            lost: Vec::new(),
+            guessed: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -724,10 +740,24 @@ impl Cx<'_> {
     }
 
     fn checked_in(&mut self, schema: &Arc<Schema>, mode: Mode, value: ExprId) -> Option<Expr> {
-        self.columns.push(ColumnScope {
-            schema: schema.clone(),
-            mode,
-        });
+        self.checked_over(ColumnScope::new(schema, mode), value)
+    }
+
+    /// Checks an argument of an aggregate or a window function, which is about each row of the
+    /// table at hand.
+    fn checked_in_rows(&mut self, value: ExprId) -> Option<Expr> {
+        let scope = self.columns.last().expect("called in a column scope");
+        let rows = ColumnScope {
+            schema: scope.schema.clone(),
+            mode: Mode::Row,
+            lost: scope.lost.clone(),
+            guessed: scope.guessed,
+        };
+        self.checked_over(rows, value)
+    }
+
+    fn checked_over(&mut self, columns: ColumnScope, value: ExprId) -> Option<Expr> {
+        self.columns.push(columns);
         let expr = self.expr(value);
         self.columns.pop();
         (!expr.ty.is_error()).then_some(expr)
@@ -2307,6 +2337,7 @@ impl Cx<'_> {
         let mut input_schema = schema.clone();
         let mut pending: Vec<(Arc<str>, plan::Expr)> = Vec::new();
         let mut params = Vec::new();
+        let mut lost = Vec::new();
         let mut failed = false;
         for arg in &call.args[1..] {
             let Some(name) = arg.name else {
@@ -2315,12 +2346,20 @@ impl Cx<'_> {
                 failed = true;
                 continue;
             };
-            let name = self.text(name.name);
+            let columns = ColumnScope {
+                lost: lost.clone(),
+                ..ColumnScope::new(&schema, Mode::Row)
+            };
             let mut own_params = Vec::new();
-            let Some(mut expr) = self.column_expr(&schema, arg.value, &mut own_params) else {
+            let checked = self.checked_over(columns, arg.value);
+            let lowered = checked.and_then(|expr| self.plan_expr(expr, &mut own_params));
+            let Some(mut expr) = lowered else {
+                lost.push(name.name);
                 failed = true;
                 continue;
             };
+            lost.retain(|lost| *lost != name.name);
+            let name = self.text(name.name);
             if expr.reads_any(|column| pending.iter().any(|(defined, _)| &**defined == column)) {
                 let columns = Self::with_derived(&input_schema, std::mem::take(&mut pending));
                 input = self.project(call.span, input, columns, std::mem::take(&mut params));
@@ -2626,15 +2665,11 @@ impl Cx<'_> {
                 return self.error(input.span, message);
             }
         };
-        // Outside an aggregate call an expression may name the group columns, including the
-        // computed ones that the input table does not have.
-        let mut scope = (*input_schema).clone();
-        for key in &keys {
-            if scope.field(&key.name).is_none() {
-                scope.fields.push(key.clone());
-            }
-        }
-        let scope = Arc::new(scope);
+        // Outside an aggregate call an expression may name the group columns.
+        let scope = match &input.ty {
+            Type::Grouped(grouped) => Arc::new(grouped.columns()),
+            _ => input_schema.clone(),
+        };
         let Some((totals, columns)) = self.asks_for_totals(call, &keys) else {
             return Expr::error(call.span);
         };
@@ -2820,7 +2855,7 @@ impl Cx<'_> {
         let mut args = Vec::with_capacity(call.args.len());
         let mut types = Vec::with_capacity(call.args.len());
         for (index, arg) in call.args.iter().enumerate() {
-            let Some(arg) = self.checked_in(&schema, Mode::Row, arg.value) else {
+            let Some(arg) = self.checked_in_rows(arg.value) else {
                 return Expr::error(call.span);
             };
             // What is the same for every row is a value of the program, not a column.
@@ -2923,7 +2958,7 @@ impl Cx<'_> {
         }
         let mut args = Vec::with_capacity(wanted);
         for arg in call.args {
-            match self.checked_in(&schema, Mode::Row, arg.value) {
+            match self.checked_in_rows(arg.value) {
                 Some(arg) if self.check_aggregated(&arg, &schema, name) => args.push(arg),
                 _ => return Expr::error(span),
             }
@@ -3087,7 +3122,7 @@ impl Cx<'_> {
         let reach = match over {
             None => reach,
             Some(over) => {
-                let Some(time) = self.checked_in(&schema, Mode::Row, over.value) else {
+                let Some(time) = self.checked_in_rows(over.value) else {
                     return Expr::error(call.span);
                 };
                 if let Some(column) = time.find_column_use() {
@@ -3105,7 +3140,7 @@ impl Cx<'_> {
             }
         };
         let arg = match value {
-            Some(value) => match self.checked_in(&schema, Mode::Row, value.value) {
+            Some(value) => match self.checked_in_rows(value.value) {
                 Some(arg) if self.check_aggregated(&arg, &schema, name) => Some(arg),
                 _ => return Expr::error(call.span),
             },
