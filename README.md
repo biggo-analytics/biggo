@@ -329,7 +329,7 @@ every function and feature that is planned, with its priority.
 | Goal | Built | Still to come |
 | --- | --- | --- |
 | 0.2: the standard library | Math, safe conversion, dates, aggregates with totals, window functions, joins with the nearest row, checks of a table, sampling, lists, labels for codes and ranges, number formatting, strings with values in them; CI and prebuilt executables | |
-| 0.3: data in and out | `biggo infer`, Excel, many files by a pattern, PostgreSQL and MySQL, time zones, numbers and dates in the form a file has them, packed files, appending, standard input and output, Markdown and HTML output | `where` as a part of the SQL, fields inside JSON objects |
+| 0.3: data in and out | `biggo infer`, Excel, many files by a pattern, PostgreSQL and MySQL, time zones, numbers and dates in the form a file has them, objects and lists inside JSON, packed files, appending, standard input and output, Markdown and HTML output | `where` as a part of the SQL |
 | 0.4: a language with more reuse | Functions of the program on columns, over any table that has the columns they name, and for values of any type; defaults for parameters; a name for an imported file; a `match` with ranges, records and conditions; comments that an editor shows | |
 | 0.5: a faster engine, and data larger than memory | Readers of its own for CSV and JSON, faster keys for `group` and `join`, results made a batch at a time | Queries that run as pipelines, a parallel `join`, a memory limit, spilling to disk |
 | 1.0: stable | | A frozen language, fuzzing, random queries compared with DuckDB |

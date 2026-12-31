@@ -284,16 +284,15 @@ its first argument.
 ### 8. Getting data in and out
 
 Exists: `read_csv` and `write_csv` (with `delimiter`, `encoding`, `header`, `skip`, `nulls`),
-`read_excel` `write_excel`, `read_parquet` `write_parquet`, `read_json` `write_json` (JSON Lines and
-arrays), `read_sql` `write_sql` (SQLite, PostgreSQL and MySQL), patterns that match many files, packed
-files, `"-"` for standard input and output, `append`, `decimal`, `date_format` and `era` for numbers and
-dates in another form, `zone` for times with an offset from UTC, `on_error`, `exists`, `list_files`,
-`read_text` `write_text`, `args()`, `env()`, `biggo infer`.
+`read_excel` `write_excel`, `read_parquet` `write_parquet`, `read_json` (with `rows` for a list
+inside the objects) `write_json`, `read_sql` `write_sql` (SQLite, PostgreSQL and MySQL), patterns
+that match many files, packed files, `"-"` for standard input and output, `append`, `decimal`,
+`date_format` and `era` for numbers and dates in another form, `zone` for times with an offset from
+UTC, `on_error`, `exists`, `list_files`, `read_text` `write_text`, `args()`, `env()`, `biggo infer`.
 
 | Feature | What it does | Priority |
 | --- | --- | --- |
 | pushdown of `where` | biggo's `where` becomes part of the SQL, so the database does that work. The columns and `take` already are for PostgreSQL, and `take` for MySQL. A `take` also ends the reading of a SQLite database, but its filter runs after the rows are read out | Should |
-| nested JSON | A field inside an object, named by its path in the row type | Should |
 | SQL Server | Through `read_sql` | Later |
 | partitioned Parquet | Reading and writing a directory split by the values of a column | Later |
 | `https://` and S3 | Reading only the byte ranges of a Parquet file that the query uses | Later |
@@ -305,6 +304,9 @@ dates in another form, `zone` for times with an offset from UTC, `on_error`, `ex
       missing value, and the function that reads a column of dates or numbers written another way
 - [x] `read_csv` with `header = false`, `skip = n` and `nulls = [...]`
 - [x] JSON files that are one array, in addition to JSON Lines
+- [x] What stands inside the objects of a JSON file: `customer.name` as the name of a column, the
+  objects of a list as rows (`rows = "items"`), and `explode(tags, json = true)` for a column that
+  holds lists. `biggo infer` writes the paths
 - [x] Many files in one call, by a pattern such as `"logs/2026-*.csv"`, with the path of each
       row's file in a column (`file_name = "..."`)
 - [x] Numbers and dates in the form a file has them, read straight into their types: `decimal = ","`,
@@ -318,7 +320,7 @@ dates in another form, `zone` for times with an offset from UTC, `on_error`, `ex
 - [x] PostgreSQL and MySQL (and MariaDB) through `read_sql` and `write_sql` with an address,
       encrypted connections, and a `take` that stops the server early
 - [x] `read_excel` with `sheet`, `range`, `skip`, `header` and `nulls`, for `.xlsx`, `.xls` and
-      `.ods`, and `write_excel`
+      `.ods`, and `write_excel`, which leaves the other sheets of a workbook as they are
 - [x] Programs can read their command-line arguments with `args()`
 - [x] CSV files with another delimiter (tab, `;`, `|`) and in encodings other than UTF-8 (such as
       TIS-620 / Windows-874), for both reading and writing
