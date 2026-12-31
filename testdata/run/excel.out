@@ -68,8 +68,21 @@ optimized plan:
 | south  |  null | 7.25 | 2026-01-06 | 2026-01-06T17:45:30 | false  |
 +--------+-------+------+------------+---------------------+--------+
 4
-error: cannot write data/book.xlsx: the workbook that is there has other sheets, which would be lost: Sales, สาขา, Block; write to another file, or delete this one first
-  --> run/excel.bgo:53:1
++--------+------+
+| branch | best |
++--------+------+
+| south  | 7.25 |
++--------+------+
++--------+-------+
+| branch | units |
++--------+-------+
+| 007    |    12 |
+| east   |     5 |
+| north  |    10 |
+| south  |  null |
++--------+-------+
+error: cannot write data/book.xlsx: the workbook that is there has other sheets: Sales, Plain, สาขา, Block; to write beside them, name the sheet, as in sheet = "Sheet1"
+  --> run/excel.bgo:60:1
    |
-53 | write_excel(summary, "data/book.xlsx", sheet = "Plain")
-   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+60 | write_excel(summary, "data/book.xlsx")
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -945,7 +945,8 @@ let report = sales
 print(report)
 
 write_excel(report, "out/report.xlsx", sheet = "Report")
-print(count(read_excel<{ branch: string, reached: bool }>("out/report.xlsx")))
+write_excel(targets, "out/report.xlsx", sheet = "Targets")   // beside the first
+print(count(read_excel<Target>("out/report.xlsx", sheet = "Targets")))
 ```
 
 ```text output
@@ -998,22 +999,34 @@ How cells become values:
   part of the name. A line break inside a name is: ``type T = { `Price\n(THB)`: float }``.
 - Rows that are wholly empty are passed over, wherever they are.
 
-`write_excel(t, path)` writes a workbook with one sheet, named `Sheet1` unless `sheet` names it:
-the header in bold, which stays in sight when you scroll down, numbers as numbers, dates and times as
-dates that Excel can sort and filter, and nulls as empty cells. Each column is as wide as its values
-need, up to 60 letters.
+`write_excel(t, path, sheet = "Report")` writes a sheet of a workbook: the header in bold, which
+stays in sight when you scroll down, numbers as numbers, dates and times as dates that Excel can
+sort and filter, and nulls as empty cells. Each column is as wide as its values need, up to 60
+letters. The name of the file has to end in `.xlsx`.
 
-- It replaces a workbook that has no other sheet. One that has others, or that cannot be read, is
-  left as it is, and the program stops: what somebody put on the other sheets would be lost. The
-  name of the file has to end in `.xlsx`.
+- If the workbook is there already, its other sheets stay as they are, with their formulas, charts
+  and colours. A sheet of the same name is replaced, with all that is on it: its own formulas,
+  colours, charts and notes go. Formulas of other sheets that read from it are computed again when
+  somebody opens the workbook.
+- Without `sheet`, the sheet is named `Sheet1`, and the workbook has no other: one that has others
+  is not replaced, and the program stops.
+- A sheet that has a table (*Format as Table*), a pivot table or a query of Excel on it is not
+  replaced, since other sheets can depend on it. Let the program write a sheet that has nothing but
+  rows, and put the pivot table on another sheet. Its rows are read again when somebody opens the
+  workbook.
+- A workbook that cannot be read, such as one with a password, is left as it is, and the program
+  stops.
+- Two programs cannot write sheets of the same workbook at the same time: the one that ends last
+  says so and leaves the workbook as the other wrote it.
 - A sheet holds 1,048,575 rows under its header. A larger table is an error; write it as CSV or
   Parquet.
 - Excel keeps every number as a float with 15 digits. A `decimal` is written as such a number,
   and an `int` beyond 9,007,199,254,740,992 as text, so that no digit of it changes.
 - A sheet is read on one core. For a table of millions of rows, a CSV or a Parquet file is read many
   times faster.
-- While a workbook is written, its rows wait in a temporary file, in the folder that the system has
-  for such files, so that a long table does not have to fit in memory.
+- While a sheet is written, its rows wait in a temporary file, in the folder that the system has for
+  such files, so that a long table does not have to fit in memory. The texts of a workbook, which
+  its sheets share, do.
 
 ## SQLite
 
@@ -1222,6 +1235,8 @@ Connect to it with `ssl-mode=REQUIRED`, or name the file with the certificate of
 | `x.json, line 12: cannot read "abc" as an int for field `c`` | The field's value is not of the declared type. In an array the message counts items: `x.json, item 12` |
 | `x.json, line 12: every line must be one JSON object, but this one is 5` | A line (or, in an array, an item) is a number, a string or a list instead of an object |
 | `no object of x.json has a field `totl`; did you mean `total`?` | The name in the row type is not the one in the file |
+| `no object of x.json has a field `id`; its field `data` holds a list of 2 objects: to read those, add `rows = "data"`` | The rows are [in a list](#objects-and-lists-inside-them) of the object that the file is |
+| `no item of `items` in x.json has a field `id`; the object around them has one: name the column `$.id`` | With `rows`, a name without `$` is that of a field of the items |
 | `x.json starts a JSON array with `[`, but does not end with `]`` | The file is cut short, or has something after the array |
 | `x.csv.gz is not whole: it ends in the middle of what is packed in it` | The packed file is cut short, as after a download that broke off |
 | `cannot add to x.csv: its columns are a, b, and those of the table are a, c` | Rows can only be [added](#adding-to-a-file) to a file with the same columns |
@@ -1230,13 +1245,12 @@ Connect to it with `ssl-mode=REQUIRED`, or name the file with the certificate of
 | `x.csv has nothing after the 9 lines that `skip` passes over` | `skip` is larger than the file |
 | `x.xlsx has no sheet "2026"; its sheets are Sales, Targets` | The name of the sheet is not exact: upper and lower case, and spaces, matter |
 | `x.xlsx, sheet "Sales", cell B5: cannot read 'north' as an int for column `units`` | A cell of the column holds something else than the declared type, often because the table starts lower in the sheet: see `skip` and `range` |
-| `cannot write x.xlsx: the workbook that is there has other sheets, which would be lost: Notes` | `write_excel` makes a workbook with one sheet. Write to a file of its own |
+| `cannot write x.xlsx: the workbook that is there has other sheets: Notes; to write beside them, name the sheet, as in sheet = "Sheet1"` | Without `sheet`, `write_excel` makes a workbook that has no other sheet |
+| `cannot write x.xlsx: the workbook that is there cannot be changed: its sheet "Data" has a table, a pivot table or a query of Excel, ...` | Write the rows to a sheet that has nothing else on it: see [Excel](#excel) |
 | `x.db: no such table: t` | A message straight from SQLite |
 | `cannot connect to postgres://app:***@db/shop: password authentication failed for user "app"` | What the PostgreSQL server said. `Connection refused` means no server answers at that host and port |
 | `cannot connect to postgres://app:***@db/shop: ... invalid peer certificate ...` | The certificate of the server is not from an authority that this machine trusts, or is made out for another host: see [PostgreSQL](#postgresql) |
 | `postgres://app:***@db/shop: relation "orders" does not exist` | A message straight from PostgreSQL, here for a table that is not there or is in another schema |
-| `no object of x.json has a field `id`; its field `data` holds a list of 2 objects: to read those, add `rows = "data"`` | The rows are [in a list](#objects-and-lists-inside-them) of the object that the file is |
-| `no item of `items` in x.json has a field `id`; the object around them has one: name the column `$.id`` | With `rows`, a name without `$` is that of a field of the items |
 
 Errors from data point to the program line that *runs* the query (such as `print`), not the line
 where `read_csv` is written, because the file is read when the query runs.

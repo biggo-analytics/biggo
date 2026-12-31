@@ -345,9 +345,8 @@ fn all_options(takes: &[FileOption], given: Given, span: Span) -> Vec<Expr> {
         let kind = match option.name {
             "delimiter" => ExprKind::Str(",".into()),
             "encoding" => ExprKind::Str("utf-8".into()),
-            "sheet" => ExprKind::Str("Sheet1".into()),
             "append" => ExprKind::Bool(false),
-            "rows" | "decimals" => ExprKind::Null,
+            "sheet" | "rows" | "decimals" => ExprKind::Null,
             name => unreachable!("`{name}` is an option of functions that read"),
         };
         Expr::new(kind, (option.ty)(), span)
@@ -1510,8 +1509,8 @@ impl Cx<'_> {
                     let form = dates::Pattern::new(form, dates::Era::Common);
                     form.and_then(|form| form.reads(option.name == "datetime_format"))
                 }
-                (ExprKind::Str(path), "rows") => JsonPath::to_rows(path).map(drop),
                 (ExprKind::Str(what), "on_error") => ReadOptions::lenient(what).map(drop),
+                (ExprKind::Str(path), "rows") => JsonPath::to_rows(path).map(drop),
                 (_, name @ ("skip" | "rows"))
                     if written_int(&value).is_some_and(|count| count < 0) =>
                 {
@@ -1838,12 +1837,12 @@ impl Cx<'_> {
             json = *value;
         }
         let (column, separator) = match positional {
+            [_, column] => (column, None),
             [_, _, separator] if json => {
                 let message = "with `json = true` the column holds JSON lists, whose items need no \
                                other text between them";
                 return self.error(self.ast.span(separator.value), message);
             }
-            [_, column] => (column, None),
             [_, column, separator] => (column, Some(separator)),
             _ => {
                 let message = "`explode` takes a column and, optionally, the text that separates \
@@ -1868,12 +1867,12 @@ impl Cx<'_> {
                 None => return Expr::error(call.span),
             },
             None => ",".into(),
+        };
         let parts = match json {
             true => Parts::Json,
             false => Parts::Between(separator),
         };
         let schema = parts.schema(&schema, &field.name);
-        };
         let op = TableOp::Explode {
             column: field.name,
             parts,

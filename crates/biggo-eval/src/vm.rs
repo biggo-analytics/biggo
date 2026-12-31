@@ -1047,7 +1047,13 @@ impl<W: Write> Vm<W> {
                         true => biggo_exec::add_json(&plan, &target),
                         false => biggo_exec::write_json(&plan, &target),
                     },
-                    Builtin::WriteExcel => biggo_exec::write_excel(&plan, &target, &text(2)),
+                    Builtin::WriteExcel => {
+                        let sheet = match &args[2] {
+                            Value::Null => None,
+                            _ => Some(text(2)),
+                        };
+                        biggo_exec::write_excel(&plan, &target, sheet.as_deref())
+                    }
                     Builtin::WriteMarkdown => {
                         let digits = self.decimals(frame, &args[2])?;
                         biggo_exec::write_markdown(&plan, &target, digits)

@@ -796,7 +796,7 @@ Details: [Working with tables](04-tables.md)
 | `write_csv(t, path)`, `write_csv(t, path, delimiter = d, encoding = e)` | Writes a table as CSV, packed if `path` ends in `.gz` or `.zst` |
 | `write_parquet(t, path)` | Writes a table as Parquet |
 | `write_json(t, path)` | Writes a table as JSON Lines, packed if `path` ends in `.gz` or `.zst` |
-| `write_excel(t, path)`, `write_excel(t, path, sheet = s)` | Writes a table as an Excel workbook with one sheet |
+| `write_excel(t, path)`, `write_excel(t, path, sheet = s)` | Writes a table as an Excel workbook with one sheet, or as the sheet `s` of a workbook, whose other sheets stay |
 | `write_sql(t, path, name)` | Writes a table to a SQLite database, or to a PostgreSQL or MySQL server, as the table named `name` |
 | `write_csv(t, path, append = true)`, and so `write_json` and `write_sql` | Adds the rows to a file, or to a table of a database, all of them or none |
 | `exists(path)` | Whether there is a file or a folder: a `bool` |

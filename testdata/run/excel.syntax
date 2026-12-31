@@ -67,4 +67,20 @@
       (sheet: "By branch")
       (file_name: "branch"))
     (call count)))
-(call write_excel summary "data/book.xlsx" (sheet: "Plain"))
+(call write_excel
+  (|> summary (call select branch best))
+  "out/sheets.xlsx"
+  (sheet: "Best"))
+(call write_excel
+  (|> summary (call select branch units))
+  "out/sheets.xlsx"
+  (sheet: "Units of ก & \"b\""))
+(call write_excel
+  (|> summary (call select branch best) (call where (> best 3)))
+  "out/sheets.xlsx"
+  (sheet: "BEST"))
+(call print (call read_excel <{branch: string, best: float}> "out/sheets.xlsx"))
+(call print
+  (call read_excel <{branch: string, units: int?}> "out/sheets.xlsx"
+    (sheet: "Units of ก & \"b\"")))
+(call write_excel summary "data/book.xlsx")
