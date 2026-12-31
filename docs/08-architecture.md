@@ -407,9 +407,11 @@ branches are evaluated and then one is selected, which is faster.
 | mistakes | `biggo-eval/tests/mistakes.rs` | with a mistake put into it at random, a program tells an editor of its other names what it told before, or that this is not certain |
 | damaged files | `biggo-eval/tests/damaged.rs` | files of every format with a part of them changed, cut out or doubled give rows or an error, never a crash; a sheet is written into a damaged workbook, or the file stays as it was |
 | formatter | `biggo-fmt/tests` | formatting does not change the meaning, and formatting again gives the same result, for every example file |
-| docs | `biggo-cli/tests/docs.rs` | every program in the docs runs, and the output shown matches the real output |
+| docs | `biggo-cli/tests/docs.rs` | every program in the docs runs, those in a table column headed `biggo` too, and the output shown matches the real output |
 | consistency | `biggo-types/tests/in_sync.rs` | every built-in function is in the editor grammar and in the reference |
 | CLI | `biggo-cli/tests/cli.rs` | real commands through real processes: run, repl, fmt, test, build, lsp |
+| language server | `biggo-lsp/tests/session` | what an editor asks for, over messages as an editor sends them |
+| editors | `editors/vscode/test`, `editors/try.py` | the extension in VS Code, and the settings of [Tools](07-tools.md#other-editors) in Neovim and Helix |
 
 ```sh
 cargo test                      # everything
@@ -433,7 +435,14 @@ Linux, macOS and Windows, with the newest stable Rust, whose lints may be newer 
   `BIGGO_TEST_POSTGRES` and `BIGGO_TEST_MYSQL` hold the address of one;
 - looks for known holes in the libraries that `Cargo.lock` names (`cargo deny check advisories`), once a
   week too. `deny.toml` holds the notices that are let through, and why;
-- checks the formatting, runs clippy, and sees that the editor grammar has every built-in function.
+- checks the formatting, runs clippy, and sees that the editor grammar has every built-in function;
+- opens VS Code, Neovim and Helix, and asks each for errors, definitions, hints and new names.
+
+**A release** (`.github/workflows/release.yml`) is made by pushing a tag such as `v0.3.0`. It has to be the
+`version` in `Cargo.toml`, and `CHANGELOG.md` needs a section for it, which becomes the text of the
+release. The executables of five systems and the extension for VS Code are built and published with their
+checksums. Then `.github/formula.py` writes the Homebrew formula, which goes to `main`, and
+`.github/workflows/homebrew.yml` installs from it.
 
 ## Where the engine is going
 

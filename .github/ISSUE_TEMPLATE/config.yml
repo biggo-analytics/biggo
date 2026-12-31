@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: How do I ...?
+    url: https://github.com/biggo-analytics/biggo/blob/main/docs/11-cookbook.md
+    about: Recipes, and SQL and pandas beside the biggo for the same thing

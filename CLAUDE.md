@@ -48,6 +48,8 @@ cargo test -p biggo-cli --test cli fmt_rewrites          # one test by name
   `bench/tpch/check.py`.
 - The `*_server_is_read_and_written` tests pass without testing anything unless `BIGGO_TEST_POSTGRES`
   and `BIGGO_TEST_MYSQL` hold a server's address.
+- The CI opens the extension in VS Code, and the settings of docs/07 in Neovim and Helix. With `biggo` on
+  the `PATH`, `npm ci && npm test` in `editors/vscode` and `editors/try.py` do so here.
 - After a change to `Cargo.lock`, `cargo deny check advisories` looks for known holes in the libraries, as
   CI does. `deny.toml` names the notices that are let through, and why.
 - `biggo explain` shows each plan before and after the optimizer, and `biggo explain --timings` the rows
@@ -167,7 +169,8 @@ out). `pipelines.rs` does that with random programs.
   `.out`. A mistake that the checker reports belongs in `check/`.
 - A fenced block that begins with `biggo` in README.md or `docs/*.md` is a test. The words that can
   follow (`prelude`, `continue`, `error`, `check`, `explain`, `fragment`) are described at the top of
-  `biggo-cli/tests/docs.rs`. Output is compared only with a `text output` block right after it.
+  `biggo-cli/tests/docs.rs`. Output is compared only with a `text output` block right after it. Code in a
+  table, in a column with the heading `biggo`, is run too, as at the prompt of the REPL.
 - The table rows of `docs/06-builtins.md` are compiled into the executable: `biggo help` prints them. The
   usage in `main.rs` stands in docs/07 too, and a test compares the two.
 - In `biggo-cli`, `print!` and `println!` are macros of its own (`out.rs`), which end the program quietly

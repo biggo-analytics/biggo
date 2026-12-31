@@ -50,7 +50,7 @@ below, a line that starts with `[x]` is done, and a row of a table is still to d
 | Data sources | CSV (any delimiter and encoding, titles, no header, texts for null, numbers and dates in another form), Excel, Parquet, JSON (lines or one array), SQLite, PostgreSQL, MySQL, many files by a pattern, files packed with gzip or Zstandard, standard input; `biggo infer` writes the row type of a file |
 | Output | `print`, Markdown and HTML, and a `write_` function for CSV, Excel, Parquet, JSON Lines, SQLite, PostgreSQL and MySQL; rows added to a file or a table; standard output |
 | Engine | Column-at-a-time execution on Apache Arrow, a rule-based optimizer, every stage in parallel, the same result and the same errors for any number of threads |
-| Tools | `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` (errors, hover, completion, formatting), and a VS Code extension |
+| Tools | `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` (errors, hover, completion, definitions, renaming, the columns after each step, formatting), an extension for VS Code, and settings for Neovim and Helix |
 | Testing | About 370 automated tests. One runs the 160 example programs in the documentation and compares their output with what the documentation shows; 120 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, and read damaged files; two read and write a real PostgreSQL and a real MySQL server in CI |
 
 The main limitations today, which the rest of the plan comes from:
@@ -64,10 +64,8 @@ The main limitations today, which the rest of the plan comes from:
 - A `where` in biggo is not made part of the SQL that a database runs, and SQL Server cannot
   be read.
 - The tests run on macOS, Linux and Windows on every change, but on Windows nothing more than
-  the tests has been tried. There are prebuilt executables for these three systems, and no
-  Homebrew formula yet.
-- The VS Code extension has been packaged and its grammar tested, but it has never been run
-  inside VS Code.
+  the tests has been tried.
+- The VS Code extension is not in the Marketplace, and has to be installed from a file.
 
 ## Principles
 
@@ -118,7 +116,7 @@ type rule, gives the same answer on a column as on a single value, handles null,
 | 5 | Table operations | [6](#6-table-operations) | `count_by`, sampling, set operations, checks on data quality | done |
 | 6 | Strings and formatting | [3](#3-strings-and-formatting) | Numbers formatted for people, and the string functions that SQL and spreadsheets have | done |
 | 7 | Lists, maps and records | [7](#7-lists-maps-and-records) | Ordinary code catches up with what tables can do | done |
-| 8 | CI, prebuilt binaries, the extension tried in VS Code | [11](#11-tooling) | Completes 0.2. It can be done at any point, since nothing else depends on it | done, except that the extension has not been tried in VS Code |
+| 8 | CI, prebuilt binaries, the extension tried in VS Code | [11](#11-tooling) | Completes 0.2. It can be done at any point, since nothing else depends on it | done, except that the extension is not in the Marketplace |
 | 9 | `biggo infer`, the remaining CSV and JSON layouts, many files, `env` | [8](#8-getting-data-in-and-out) | Removes the first obstacle of a new user: writing every column type by hand | done |
 | 10 | Excel | [8](#8-getting-data-in-and-out) | Where most analysts' data is | done |
 | 11 | Output: more rows, Markdown, HTML | [9](#9-output-and-reports) | Results that go into a document or a message | done |
@@ -376,18 +374,20 @@ VS Code extension with a grammar.
 
 | Feature | What it does | Priority |
 | --- | --- | --- |
-| a Homebrew formula | `brew install` of the prebuilt executable of a release | Must |
-| the VS Code extension, verified | Tried in VS Code, fixed, and published to the Marketplace and Open VSX | Must |
-| Neovim and Helix | The settings in [docs/07-tools.md](docs/07-tools.md) tried and made to work | Should |
-| documentation: a cookbook | "How do I ..." recipes, and tables that put SQL and pandas beside the biggo for the same thing | Should |
-| a contributing guide, issue templates | How to take part | Should |
+| the VS Code extension in the Marketplace and in Open VSX | Installed and kept up to date from within an editor. Both ask for an account of whoever publishes it | Must |
 | a web playground | The language compiled to WebAssembly, to try it without installing | Later |
 
 - [x] CI on GitHub Actions: the tests on Linux, macOS and Windows, the format check, clippy, a
       PostgreSQL and a MySQL server that are read and written, and a look for known holes in the
       libraries
 - [x] Prebuilt executables: a tag builds biggo for macOS, Linux and Windows and publishes them
-      with their checksums as a release, which `install.sh` installs
+      with their checksums as a release, which `install.sh` and a Homebrew formula install
+- [x] The VS Code extension, tried in VS Code, and the settings for Neovim and Helix in
+      [docs/07-tools.md](docs/07-tools.md#other-editors), tried in those: the CI does so on every
+      change
+- [x] A [cookbook](docs/11-cookbook.md): "How do I ..." recipes, and tables that put SQL and pandas
+      beside the biggo for the same thing
+- [x] A [contributing guide](CONTRIBUTING.md), and forms for issues
 - [x] REPL: line editing, history that lasts between sessions, `:type`, `:help` and `:reset`, and
       Ctrl-C, which stops an entry and not the session
 - [x] `biggo help <name>`, for the words and signs of the language too, and `biggo help --list`

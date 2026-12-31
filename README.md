@@ -58,7 +58,8 @@ read_csv<Sale>("docs/data/sales.csv")
   gzip or Zstandard, and standard input and output.
   `biggo infer` writes the row type of a file for you.
 - **All the tools in one executable.** A runner, a REPL, a formatter, a test runner, a language
-  server, and a builder of standalone executables. A VS Code extension is in this repository.
+  server for [VS Code, Neovim, Helix](docs/07-tools.md#language-server-and-editors) and others, and a
+  builder of standalone executables.
 
 ## Getting started
 
@@ -238,7 +239,7 @@ ok
 | `biggo help substring` | What a function, a keyword or an operator does; `biggo help --list` names them all |
 | `biggo lsp` | Language server for editors: errors as you type, completion, hover, go to definition, rename, the columns after each step of a pipeline, formatting |
 
-The VS Code extension is in [`editors/vscode`](editors/vscode).
+The [VS Code extension](docs/07-tools.md#vs-code) is a file of each release.
 
 ## Performance
 
@@ -279,6 +280,7 @@ spots are in [Performance](docs/09-performance.md).
 | [Architecture](docs/08-architecture.md) | How the compiler and the engine work, and how to add a feature |
 | [Performance](docs/09-performance.md) | Benchmarks, method, limitations |
 | [Grammar](docs/10-grammar.md) | The formal grammar |
+| [Cookbook](docs/11-cookbook.md) | "How do I ...?": recipes, and SQL and pandas beside the biggo for the same thing |
 | [Roadmap](ROADMAP.md) | What comes next |
 | [Changes](CHANGELOG.md) | What is new, and what programs written for an older version may need |
 
@@ -323,8 +325,7 @@ python3 bench/run.py           # benchmarks (build with --release and generate t
   the query. Of the database servers, PostgreSQL, MySQL and MariaDB can be read and written.
 - There are no `for` or `while` loops (use `map`, `filter`, `fold`, `each`, or recursion), and a
   variable cannot be assigned a new value.
-- The VS Code extension has been packaged and its grammar tested, but it has not been run inside
-  VS Code.
+- The VS Code extension is not in the Marketplace, and has to be installed from a file.
 - The tests run on macOS, Linux and Windows on every change. On Windows nothing more than the
   tests has been tried.
 
@@ -341,8 +342,8 @@ every function and feature that is planned, with its priority.
 | 0.5: a faster engine, and data larger than memory | Readers of its own for CSV and JSON, faster keys for `group` and `join`, results made a batch at a time | Queries that run as pipelines, a parallel `join`, a memory limit, spilling to disk |
 | 1.0: stable | | A frozen language, fuzzing, random queries compared with DuckDB |
 
-Found a bug, or want to propose a feature? Open an issue at
-<https://github.com/biggo-analytics/biggo/issues>.
+Found a bug, want to propose a feature, or to change something?
+[CONTRIBUTING.md](CONTRIBUTING.md) says how.
 
 ## License
 

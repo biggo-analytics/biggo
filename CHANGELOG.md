@@ -80,6 +80,13 @@ What is new in each version, and what a program that was written for the one bef
 - [`assert_unique` and `assert_no_nulls`](docs/04-tables.md#checking-a-table) say in the program what it
   relies on, and [`scalar(t)`](docs/04-tables.md#tables-and-lists-of-records) gives the value of a table
   that has only one.
+- [Homebrew](README.md#getting-started) installs biggo, on macOS and Linux:
+  `brew install biggo-analytics/biggo/biggo`, once this repository is added as a tap.
+- [The extension for VS Code](docs/07-tools.md#vs-code) is a file of the release, tried in VS Code. The
+  settings for [Neovim and Helix](docs/07-tools.md#other-editors) are tried in those, and show the
+  columns after each step of a pipeline.
+- [A cookbook](docs/11-cookbook.md): recipes for "How do I ...?", and tables that put SQL and pandas
+  beside the biggo for the same thing.
 - [`biggo explain --timings`](docs/07-tools.md#where-the-time-goes) runs a program and shows, for each of
   its queries, the rows and the time of every step.
 - [`biggo test`](docs/07-tools.md#biggo-test) says how long each test took. `--filter discount` runs only
