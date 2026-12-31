@@ -1617,13 +1617,14 @@ nulls = [\"NA\", \"-\"])
     );
     assert_eq!(code, Some(0));
 
-    // JSON, as lines and as one array; a field that holds a list cannot be a column.
+    // JSON, as lines and as one array; a list is read as its text.
     let (stdout, _, code) = biggo(&["infer", &format!("{data}/items.json")], "");
     let expected = "\
-// `tags` holds lists or objects, which a column cannot, and is left out
+// `tags` holds lists, read as their JSON text: explode(tags, json = true) makes a row of each item
 type Items = {
   id: int,
   name: string,
+  tags: string?,
   score: float?,
   joined: date?,
 }
@@ -1646,6 +1647,101 @@ let items = read_json<Items>(\"testdata/run/data/items.json\")
     assert_eq!(code, Some(2));
 }
 
+/// The fields of objects inside others are columns of their own, named by the way to them, and
+/// the rows can be in a list.
+#[test]
+fn infer_looks_into_the_objects_of_a_json_file() {
+    let data = "testdata/run/data";
+    let inferred = |args: &[&str]| biggo(&[&["infer"], args].concat(), "");
+    let (stdout, _, code) = inferred(&[&format!("{data}/nested.jsonl"), "items"]);
+    let expected = "\
+type Items = {
+  sku: string,
+  qty: int,
+  `price.each`: float?,
+}
+
+let items = read_json<Items>(\"testdata/run/data/nested.jsonl\", rows = \"items\")
+";
+    assert_eq!((stdout.as_str(), code), (expected, Some(0)));
+
+    // A file that is one object has its rows in a list.
+    let expected = "\
+// The rows are the objects in the list `result.rows`; columns can have what is around it too: \
+`$.page`, `$.next`, `$.result.total`
+type Answer = {
+  id: int,
+  `user.login`: string?,
+  at: datetime?,
+}
+
+let answer = read_json<Answer>(\"testdata/run/data/answer.json.gz\", rows = \"result.rows\")
+";
+    let (stdout, _, code) = inferred(&[&format!("{data}/answer.json.gz")]);
+    assert_eq!((stdout.as_str(), code), (expected, Some(0)));
+    let (stdout, _, _) = inferred(&[&format!("{data}/answer.json"), "result.rows"]);
+    assert!(stdout.contains("let rows = read_json<Rows>("), "{stdout}");
+
+    let dir = scratch("infer-nested");
+    let infer = |text: &str, more: &[&str]| {
+        let path = dir.join("x.json");
+        std::fs::write(&path, text).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_biggo"))
+            .args([&["infer", "x.json"], more].concat())
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (text(&output.stdout), text(&output.stderr))
+    };
+    // What is an object at times and something else at others is text, and so are objects whose
+    // names are values.
+    let days: Vec<String> = (0..101).map(|day| format!("\"d{day}\": {day}")).collect();
+    let (program, _) = infer(
+        &format!(
+            "{{\"a\": {{\"b\": 1}}, \"c\": {{\"d.e\": 2}}, \"days\": {{{}}}}}\n\
+             {{\"a\": 5, \"c\": {{}}, \"days\": {{}}}}",
+            days.join(", ")
+        ),
+        &[],
+    );
+    let expected = "\
+// `a` holds objects or lists among other values, read as their JSON text
+// `days` holds objects with more than 100 different fields, read as their JSON text: \
+json_get(days, \"...\") takes one out
+type X = {
+  a: string,
+  `c[\"d.e\"]`: int?,
+  days: string,
+}
+";
+    assert!(program.starts_with(expected), "{program}");
+    // Mistakes in the name of the list.
+    let object = "{\"a\": {\"list\": [{\"n\": 1}]}, \"b\": 5, \"c\": [1]}";
+    let cases = [
+        (
+            "list",
+            "no object of x.json has a list `list`; the first one has `a.list`",
+        ),
+        (
+            "a..b",
+            "`a..b` is no path into a JSON value: a name is missing",
+        ),
+        (
+            "c",
+            "x.json, item 1: every row must be one JSON object, but this one is 1",
+        ),
+    ];
+    for (list, message) in cases {
+        for text in [object.to_string(), format!("{object}\n{object}")] {
+            let (_, stderr) = infer(&text, &[list]);
+            let told = stderr.strip_prefix("biggo infer: ").unwrap_or(&stderr);
+            let told = told.replace("object 1, item 1 of `c`", "item 1");
+            assert!(told.starts_with(message), "{stderr}");
+        }
+    }
+}
+
 /// What `infer` prints is a program: the type it writes reads the file it was made from.
 #[test]
 fn what_infer_writes_runs() {
@@ -1661,12 +1757,20 @@ fn what_infer_writes_runs() {
     let (_, stderr, code) = biggo(&["run", &path("write.bgo")], "");
     assert_eq!((stderr.as_str(), code), ("", Some(0)));
 
-    let sources: [&[&str]; 5] = [
+    let rows = "[{\"id\": 1, \"at\": \"2026-01-05\", \"ok\": true, \"by\": {\"a.b\": []}}, \
+                {\"id\": 2, \"at\": \"2026-01-06\", \"ok\": false, \"by\": {\"a.b\": null}}]";
+    let object = format!("{{\"n\": 1, \"in it\": {{\"rows\": {rows}}}, \"few\": [{{}}]}}");
+    std::fs::write(dir.join("object.json"), &object).unwrap();
+    std::fs::write(dir.join("objects.json"), format!("{object}{{\"n\": 2}}")).unwrap();
+
+    let sources: [&[&str]; 7] = [
         &["t.parquet"],
         &["shop.db", "orders"],
         &["plain.csv"],
         &["lines.json"],
         &["book.xlsx"],
+        &["object.json"],
+        &["objects.json", "in it.rows"],
     ];
     for source in sources {
         let output = Command::new(env!("CARGO_BIN_EXE_biggo"))
@@ -1682,8 +1786,8 @@ fn what_infer_writes_runs() {
             String::from_utf8_lossy(&output.stderr)
         );
         // A database keeps a truth value as a number, and says that any column may be null.
-        let (id, ok) = match source.len() {
-            2 => ("  id: int?,\n", "  ok: int?,\n"),
+        let (id, ok) = match source[0] {
+            "shop.db" => ("  id: int?,\n", "  ok: int?,\n"),
             _ => ("  id: int,\n", "  ok: bool,\n"),
         };
         assert!(program.contains(id) && program.contains(ok), "{program}");

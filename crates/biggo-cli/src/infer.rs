@@ -13,7 +13,8 @@ const USAGE: &str = "\
 usage: biggo infer <file> [<table>] [options]
 
   <file>            a file, or a pattern in quotes, such as \"data/*.csv\", for all that match it
-  <table>           for a SQLite database, the table to describe; for a workbook, the sheet
+  <table>           for a SQLite database, the table to describe; for a workbook, the sheet;
+                    for a JSON file, the list in its objects that holds the rows
   --delimiter <d>   the delimiter of a CSV file, when it is not to be found out
   --encoding <e>    the encoding of a CSV file that is not UTF-8, such as tis-620
   --skip <n>        the lines before the header of a CSV file or a sheet
@@ -59,7 +60,7 @@ fn request<'a>(args: &[&'a str]) -> Result<(&'a str, Known), String> {
         [file, table]
             if matches!(
                 format_of(Path::new(file)),
-                Some(Format::Sqlite | Format::Excel)
+                Some(Format::Sqlite | Format::Excel | Format::Json)
             ) =>
         {
             known.table = Some(table.to_string());
@@ -128,7 +129,15 @@ fn names(source: &str) -> (String, String) {
 
 /// The program text for a guess: notes, the row type, and the call that reads the file.
 fn render(file: &str, known: &Known, guess: &Guess) -> String {
-    let source = known.table.as_deref().unwrap_or(file);
+    let source = match known.table.as_deref() {
+        // Of the way to a list, the last name says what is in it.
+        Some(list) if guess.format == Format::Json => {
+            let mut names = list.rsplit(['.', '[', ']', '"', '\'']);
+            names.find(|name| !name.is_empty()).unwrap_or(list)
+        }
+        Some(table) => table,
+        None => file,
+    };
     let (ty, table) = names(source);
     let mut text = String::new();
     if let Some(rows) = guess.sampled {
@@ -168,6 +177,9 @@ fn render(file: &str, known: &Known, guess: &Guess) -> String {
         && let Some(sheet) = &known.table
     {
         option("sheet", &Quoted(sheet));
+    }
+    if let Some(rows) = &guess.rows {
+        option("rows", &Quoted(rows));
     }
     if guess.format == Format::Csv {
         if guess.delimiter != b',' {
