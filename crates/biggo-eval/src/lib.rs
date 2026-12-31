@@ -25,7 +25,7 @@ use biggo_types::hir::{Builtin, Expr, ExprKind, Program};
 use biggo_types::{Checked, Checker, Index, Input, Mark, Modules, Names, Namespace, Type, Use};
 
 pub use value::{Closure, Decimal, Key, Map, Record, Repr, Value};
-pub use vm::{Module, RuntimeError, Vm};
+pub use vm::{Module, Queries, RuntimeError, Vm};
 
 /// The syntax and type errors of one source text.
 #[derive(Debug)]

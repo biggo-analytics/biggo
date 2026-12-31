@@ -187,7 +187,8 @@ at fixed positions counted from the base of the frame.
   Nothing has run yet.
 - **Built-in functions that run a query** (`print`, `write_*`, `count`, `to_rows`, ...) call into
   `biggo-exec`. Under `biggo explain` they print the plan first, and only those run whose result the
-  program goes on with.
+  program goes on with. With `--timings` they all run, and print what `timings.rs` in `biggo-exec`
+  noted of each step: `execute`, which starts the steps, hands every one to `timings::step`.
 - The call stack can be 100,000 frames deep.
 
 `Session` (`lib.rs`) ties everything together for one piece of source: parse → parse and type check

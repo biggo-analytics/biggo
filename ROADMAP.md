@@ -379,9 +379,6 @@ VS Code extension with a grammar.
 | a Homebrew formula | `brew install` of the prebuilt executable of a release | Must |
 | the VS Code extension, verified | Tried in VS Code, fixed, and published to the Marketplace and Open VSX | Must |
 | language server: more | Go to definition, rename, the arguments of the function being typed, the outline of a file, and the type of the table between the stages of a pipeline | Should |
-| `biggo test` | Tests chosen by name, several files at the same time, and the time each took | Should |
-| `biggo explain --timings` | Runs the query and shows the rows and the time of each operator | Should |
-| `--threads n` and a memory limit | As options, beside the `RAYON_NUM_THREADS` variable | Should |
 | Neovim and Helix | The settings in [docs/07-tools.md](docs/07-tools.md) tried and made to work | Should |
 | documentation: a cookbook | "How do I ..." recipes, and tables that put SQL and pandas beside the biggo for the same thing | Should |
 | a contributing guide, issue templates | How to take part | Should |
@@ -397,6 +394,10 @@ VS Code extension with a grammar.
 - [x] `biggo help <name>`, for the words and signs of the language too, and `biggo help --list`
 - [x] `biggo run -e '...'`, `-` for standard input in `run`, `explain`, `check` and `fmt`, and folders
       for `check` and `fmt`
+- [x] `biggo explain --timings`, which runs the queries and shows the rows and the time of each step, and
+      `--threads n`
+- [x] `biggo test`: tests chosen by name, several files at the same time, and the time each took
+- [x] `biggo check --format json`, for other programs
 - [x] Language server: autocomplete of the columns available at that point in a pipeline, the
       fields of a record, the names in scope, the built-in functions and the keywords, also on
       a line that is still being typed; on hover the declaration of a name, the entry of a built-in

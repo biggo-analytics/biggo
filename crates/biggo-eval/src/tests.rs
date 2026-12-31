@@ -1,4 +1,4 @@
-use crate::{Failure, Outcome, Session};
+use crate::{Failure, Outcome, Queries, Session};
 
 struct Repl(Session<Vec<u8>>);
 
@@ -1510,7 +1510,7 @@ fn scalar_functions_agree_with_the_engine() {
 fn optimized(program: &str) -> Vec<String> {
     let mut output = Vec::new();
     let mut session = Session::new(&mut output);
-    session.vm().set_explain(true);
+    session.vm().set_queries(Queries::Explain);
     let tables = r#"
         type Order = { id: int, product: int, qty: int, price: float }
         type Product = { product: int, name: string, tags: string }

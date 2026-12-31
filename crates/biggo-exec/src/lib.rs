@@ -40,6 +40,7 @@ mod shared;
 mod stdin;
 mod stop;
 mod text;
+mod timings;
 mod wanted;
 mod window;
 mod workbook;
@@ -57,6 +58,7 @@ pub use report::{to_html, to_markdown, write_html, write_markdown};
 pub use scan::{list_files, read_text};
 pub use stdin::take_stdin;
 pub use stop::{go_on, stop, stopped};
+pub use timings::{Timings, timed};
 pub use write::{
     Unwritten, add_csv, add_json, csv_to, json_to, text_to, write_csv, write_json, write_text,
 };
@@ -129,13 +131,14 @@ impl Error {
 /// Only what is used takes memory.
 const WORKER_STACK: usize = 64 << 20;
 
-/// Sets up the threads that queries run on. It does nothing after the first time, or when the
-/// program that uses this library has set up its own.
-pub fn start_workers() {
+/// Sets up the threads that queries run on: as many as `threads` says, or else as the variable
+/// `RAYON_NUM_THREADS`, or else one for each core. It does nothing after the first time, or when
+/// the program that uses this library has set up its own.
+pub fn start_workers(threads: Option<usize>) {
     static START: std::sync::Once = std::sync::Once::new();
     START.call_once(|| {
-        let threads = rayon::ThreadPoolBuilder::new().stack_size(WORKER_STACK);
-        let _ = threads.build_global();
+        let workers = rayon::ThreadPoolBuilder::new().stack_size(WORKER_STACK);
+        let _ = workers.num_threads(threads.unwrap_or(0)).build_global();
     });
 }
 
@@ -208,6 +211,10 @@ pub type BatchIter = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
 /// stops early saves the work for the rest; sorts, joins, and aggregations do their work
 /// before the first row.
 pub fn execute(plan: &Plan) -> Result<BatchIter> {
+    timings::step(plan, || start(plan))
+}
+
+fn start(plan: &Plan) -> Result<BatchIter> {
     Ok(match plan {
         Plan::Scan(scan) => scan::scan(scan)?,
         Plan::Memory(memory) => {
@@ -218,7 +225,7 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
         }
         Plan::Filter { input, predicate } => {
             let rows = match &**input {
-                Plan::Window { .. } => run_window(input, Some(predicate))?,
+                Plan::Window { .. } => timings::step(input, || run_window(input, Some(predicate)))?,
                 _ => execute(input)?,
             };
             ops::filter(rows, predicate.clone())

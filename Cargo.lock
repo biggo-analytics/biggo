@@ -350,7 +350,9 @@ dependencies = [
  "biggo-types",
  "ctrlc",
  "libc",
+ "regex",
  "rustyline",
+ "serde_json",
  "terminal_size",
 ]
 

@@ -223,8 +223,8 @@ ok
 | `biggo run file.bgo` | Runs a program; `biggo run -e '...'` runs one given on the command line |
 | `biggo repl` | Interactive mode, with line editing, history, `:type` and `:help` |
 | `biggo check paths` | Reports syntax and type errors without running the programs. A path is a file or a folder |
-| `biggo explain file.bgo` | Shows each query's plan before and after optimization, in place of its result |
-| `biggo test [path]` | Runs the tests in `*_test.bgo` files |
+| `biggo explain file.bgo` | Shows each query's plan before and after optimization, in place of its result; with `--timings`, the rows and the time of each step |
+| `biggo test [path]` | Runs the tests in `*_test.bgo` files, all or those that `--filter` names |
 | `biggo fmt [--check] paths` | Formats code, or lists the files that need it |
 | `biggo build file.bgo -o app` | Builds a standalone executable |
 | `biggo infer data.csv` | Prints the row type of a data file, or of all files that a pattern matches, and the call that reads it |

@@ -76,6 +76,13 @@ What is new in each version, and what a program that was written for the one bef
 - [`assert_unique` and `assert_no_nulls`](docs/04-tables.md#checking-a-table) say in the program what it
   relies on, and [`scalar(t)`](docs/04-tables.md#tables-and-lists-of-records) gives the value of a table
   that has only one.
+- [`biggo explain --timings`](docs/07-tools.md#where-the-time-goes) runs a program and shows, for each of
+  its queries, the rows and the time of every step.
+- [`biggo test`](docs/07-tools.md#biggo-test) says how long each test took. `--filter discount` runs only
+  the tests with this text in their names, and `--jobs 4` runs four files at the same time.
+- [`biggo check --format json`](docs/07-tools.md#biggo-check) prints the errors as lines of JSON, for an
+  editor or a script.
+- `biggo run --threads 2 report.bgo` sets the number of threads, as the variable `RAYON_NUM_THREADS` does.
 
 ### Changed
 

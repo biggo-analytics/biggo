@@ -22,6 +22,13 @@ commands:
   parse <file>             print the syntax tree of a program
   version                  print the version
 
+options, which stand before the file:
+  --threads <n>            run, explain, test: how many threads the queries use
+  --timings                explain: run the program, and show the time and the rows of each step
+  --filter <text>          test: run only the tests whose file or name has the text in it
+  --jobs <n>               test: how many files run at the same time
+  --format json            check: print the errors as lines of JSON
+
 A path is a file or a folder, which stands for the programs in it and in the folders below it.
 `-` in place of a file is standard input. `fmt -` writes the formatted program to standard
 output.
@@ -102,12 +109,16 @@ On a terminal, a table is made to fit the width of the window. Long texts are cu
 and if that is not enough, columns in the middle are left out and named below the table. In a file or
 a pipe, a table is always printed whole.
 
-The number of threads the engine uses is set with `RAYON_NUM_THREADS` (the default is the total
-number of cores):
+The engine uses as many threads as the computer has cores. `--threads`, before the file, sets another
+number, to leave some of them to others:
 
 ```sh
-RAYON_NUM_THREADS=2 biggo run report.bgo
+biggo run --threads 2 report.bgo
 ```
+
+The result is the same, digit for digit, on any number of threads. `biggo explain` and `biggo test` take
+the option too. For an executable made by `biggo build`, whose arguments all belong to the program, the
+variable `RAYON_NUM_THREADS` does the same.
 
 `today()` and `now()` read the clock of the machine. To run a program as of another moment, for a
 report that should come out the same on a later day, set `BIGGO_NOW`:
@@ -146,6 +157,22 @@ It fits well in CI or in a pre-commit hook, together with `biggo fmt --check`. B
 of files and folders. In a folder they look for the files named `*.bgo`, but not in the folders
 named `target` or `node_modules` and those whose name begins with a dot.
 
+For another program, such as an editor or a script of the CI, `--format json` prints the same errors to
+standard output, each as an object on a line of its own:
+
+```sh
+biggo check --format json bad.bgo
+```
+
+```json
+{"file":"bad.bgo","line":3,"column":22,"end_line":3,"end_column":31,"message":"cannot apply `>` to int and string","notes":[]}
+{"file":"bad.bgo","line":4,"column":23,"end_line":4,"end_column":29,"message":"the table has no column `amount`; its columns are region, qty","notes":[]}
+```
+
+Lines and columns are counted from 1, and columns in characters. The end is the place just after the
+error. `notes` are the lines that the other form shows below the source. Of a file that cannot be read
+there is only the `file` and the `message`. The exit code is 1 if there is an error, as without the option.
+
 ## biggo explain
 
 ```sh
@@ -164,6 +191,57 @@ plan is printed: what the program does next depends on it. Use it to see whether
 
 Example output is in [Getting started](01-getting-started.md#see-what-the-engine-will-do).
 Inside a program, you can call `explain(table)` to print the plan of a single table.
+
+### Where the time goes
+
+```sh
+biggo explain --timings report.bgo
+```
+
+With `--timings` the program **really runs**, and the files that it writes are written. In place of each
+table that it prints there is the plan that ran, with the number of rows that came out of each step and
+the time that it took:
+
+```text
+let best = sales
+  |> where(qty > 5)
+  |> group(customer_id)
+  |> agg(revenue = sum(qty * price), orders = count())
+  |> sort(desc(revenue))
+print(best |> take(10))
+write_csv(best, "best.csv")
+```
+
+```text
+ran in 173.8 ms on 8 threads:
+       rows     time
+              0.0 ms  Output
+         10   0.0 ms    Limit: take 10
+         10   1.2 ms      Sort: revenue desc (first 10)
+    969,845  87.6 ms        Aggregate: by customer_id; revenue = sum(float(qty) * price), orders = count()
+  3,499,140  84.9 ms          Scan csv "sales.csv": customer_id, qty, price where qty > 5
+
+ran in 222.4 ms on 8 threads:
+       rows     time
+             40.9 ms  Output
+    969,845  19.1 ms    Sort: revenue desc
+    969,845  81.6 ms      Aggregate: by customer_id; revenue = sum(float(qty) * price), orders = count()
+  3,499,140  80.8 ms        Scan csv "sales.csv": customer_id, qty, price where qty > 5
+```
+
+Here the two queries read the file and group it all over again. With `let best = collect(sales |> ...)` it
+would be done once.
+
+- `time` is the time of the step alone, without that of the steps below it, which it gets its rows from.
+  All of them together are the time of the query.
+- `rows` are the rows that the step gave to the one above it. For a `Scan` with a filter, they are those
+  that passed it.
+- `Output` is what became of the rows: a table that was printed, a file that was written, or values that
+  the program goes on with.
+- `not run` stands before a step that nobody asked for rows, like the last table of a `union` when a
+  `take` has enough before it.
+- Queries that give the program a value, like `count(t)` or `to_rows(t)`, are shown too, each before
+  what the program prints next.
 
 ## biggo repl
 
@@ -320,9 +398,9 @@ fn test_rounding() {
 
 ```text
 $ biggo test
-ok    pricing_test.bgo::test_no_discount
-ok    pricing_test.bgo::test_half_price
-FAIL  pricing_test.bgo::test_rounding
+ok    pricing_test.bgo::test_no_discount (0 ms)
+ok    pricing_test.bgo::test_half_price (0 ms)
+FAIL  pricing_test.bgo::test_rounding (0 ms)
       error: assertion failed: the values differ
         left:  16.99
         right: 17.0
@@ -333,7 +411,7 @@ FAIL  pricing_test.bgo::test_rounding
       output:
       discounted: 16.9915
 
-2 passed, 1 failed
+2 passed, 1 failed in 2 ms
 ```
 
 How it works:
@@ -348,6 +426,19 @@ How it works:
 5. Folders whose names start with `.`, and the folders `target` and `node_modules`, are skipped.
 
 The exit code is 1 if any test fails.
+
+Two options are for a project with many tests:
+
+```sh
+biggo test --filter discount   # only the tests that have this text in their name or that of their file
+biggo test --jobs 4            # four files at the same time
+```
+
+- With `--filter`, the last line says how many tests were left out. If none is left, the exit code is 1:
+  a test that was renamed should not look like one that passes.
+- With `--jobs`, the files are still reported in their order, each as if it had run alone. Only use it if
+  the tests of different files do not write to the same file. The tests of one file always run one after
+  the other.
 
 ### assert and assert_eq
 

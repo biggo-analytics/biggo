@@ -5,6 +5,7 @@ mod build;
 mod files;
 mod help;
 mod infer;
+mod options;
 mod repl;
 mod signals;
 mod test;
@@ -13,9 +14,10 @@ use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-use biggo_eval::{Failure, Outcome, Session, StaticErrors};
+use biggo_eval::{Failure, Outcome, Queries, Session, StaticErrors};
 use biggo_exec::{Target, write_file};
-use biggo_syntax::{Interner, SourceFile, shown_path, visible};
+use biggo_syntax::{Diagnostic, Interner, SourceFile, shown_path, visible};
+use serde_json::json;
 
 const USAGE: &str = "\
 usage: biggo <command> [args]
@@ -35,6 +37,13 @@ commands:
   lsp                      serve an editor over the Language Server Protocol
   parse <file>             print the syntax tree of a program
   version                  print the version
+
+options, which stand before the file:
+  --threads <n>            run, explain, test: how many threads the queries use
+  --timings                explain: run the program, and show the time and the rows of each step
+  --filter <text>          test: run only the tests whose file or name has the text in it
+  --jobs <n>               test: how many files run at the same time
+  --format json            check: print the errors as lines of JSON
 
 A path is a file or a folder, which stands for the programs in it and in the folders below it.
 `-` in place of a file is standard input. `fmt -` writes the formatted program to standard
@@ -83,7 +92,7 @@ fn command(args: &[&str]) -> u8 {
     // the program's.
     if let Some(files) = build::embedded() {
         let (name, source) = files[0];
-        return run_source(name, source, Path::new(""), false, &files[1..], args);
+        return run_source(name, source, Path::new(""), Queries::Run, &files[1..], args);
     }
     match *args {
         ["version" | "--version" | "-V"] => {
@@ -127,32 +136,53 @@ fn command(args: &[&str]) -> u8 {
                 1
             }
         },
-        [command @ ("run" | "explain"), "-e", code, ref rest @ ..] => {
-            let explain = command == "explain";
-            run_source("<command line>", code, Path::new(""), explain, &[], rest)
+        [command @ ("run" | "explain"), ref rest @ ..] => {
+            let known: &[&str] = match command {
+                "run" => &["--threads"],
+                _ => &["--threads", "--timings"],
+            };
+            let (options, rest) = match options::take(rest, known, true) {
+                Ok(taken) => taken,
+                Err(message) => return misused(command, &message),
+            };
+            set_threads(options.threads);
+            let queries = match (command, options.timings) {
+                ("run", _) => Queries::Run,
+                (_, false) => Queries::Explain,
+                (_, true) => Queries::Time,
+            };
+            match rest[..] {
+                ["-e", code, ref rest @ ..] => {
+                    let name = "<command line>";
+                    run_source(name, code, Path::new(""), queries, &[], rest)
+                }
+                ["-e"] => misused(command, "expected a program after `-e`"),
+                [path, ref rest @ ..] => run(path, queries, rest),
+                [] => misused(command, "expected a file"),
+            }
         }
-        [command @ ("run" | "explain"), "-e"] => {
-            eprintln!("biggo {command}: expected a program after `-e`\n\n{USAGE}");
-            2
-        }
-        ["run", path, ref rest @ ..] => run(path, false, rest),
-        ["explain", path, ref rest @ ..] => run(path, true, rest),
         ["repl"] => repl::repl(),
-        ["check", ref paths @ ..] if !paths.is_empty() => check(paths),
-        ["test", ref paths @ ..] => test::test(paths),
+        ["check", ref rest @ ..] => match options::take(rest, &["--format"], false) {
+            Ok((_, paths)) if paths.is_empty() => misused("check", "expected at least one file"),
+            Ok((options, paths)) => check(&paths, options.json),
+            Err(message) => misused("check", &message),
+        },
+        ["test", ref rest @ ..] => {
+            match options::take(rest, &["--filter", "--jobs", "--threads"], false) {
+                Ok((options, paths)) => {
+                    set_threads(options.threads);
+                    test::test(&paths, options.filter, options.jobs.unwrap_or(1))
+                }
+                Err(message) => misused("test", &message),
+            }
+        }
         ["parse", path] => parse(path),
         ["fmt", "--check", ref paths @ ..] if !paths.is_empty() => fmt(paths, true),
         ["fmt", ref paths @ ..] if !paths.is_empty() => fmt(paths, false),
-        [command @ ("check" | "fmt"), ..] => {
-            eprintln!("biggo {command}: expected at least one file\n\n{USAGE}");
-            2
-        }
+        ["fmt", ..] => misused("fmt", "expected at least one file"),
         ["build", path] => build(path, None),
         ["build", path, "-o", output] | ["build", "-o", output, path] => build(path, Some(output)),
-        ["build", ..] => {
-            eprintln!("biggo build: expected a file and optionally `-o <output>`\n\n{USAGE}");
-            2
-        }
+        ["build", ..] => misused("build", "expected a file and optionally `-o <output>`"),
         // Editors say by which channel they speak; there is one.
         ["lsp"] | ["lsp", "--stdio"] => match serve_editor() {
             Ok(()) => 0,
@@ -161,22 +191,9 @@ fn command(args: &[&str]) -> u8 {
                 1
             }
         },
-        [command @ ("run" | "explain")] => {
-            eprintln!("biggo {command}: expected a file\n\n{USAGE}");
-            2
-        }
-        ["parse", ..] => {
-            eprintln!("biggo parse: expected exactly one file\n\n{USAGE}");
-            2
-        }
-        ["lsp", ..] => {
-            eprintln!("biggo lsp: takes no arguments but `--stdio`\n\n{USAGE}");
-            2
-        }
-        ["repl", ..] => {
-            eprintln!("biggo repl: takes no arguments\n\n{USAGE}");
-            2
-        }
+        ["parse", ..] => misused("parse", "expected exactly one file"),
+        ["lsp", ..] => misused("lsp", "takes no arguments but `--stdio`"),
+        ["repl", ..] => misused("repl", "takes no arguments"),
         [command, ..] => {
             eprintln!("biggo: unknown command `{command}`{}", instead(command));
             2
@@ -190,8 +207,25 @@ fn command(args: &[&str]) -> u8 {
 
 /// The names of the commands, as the usage lists them.
 fn commands() -> impl Iterator<Item = &'static str> {
-    let lines = USAGE.lines().filter_map(|line| line.strip_prefix("  "));
+    let list = USAGE
+        .split("\n\n")
+        .find(|part| part.starts_with("commands:"));
+    let lines = list.into_iter().flat_map(str::lines);
+    let lines = lines.filter_map(|line| line.strip_prefix("  "));
     lines.filter_map(|line| line.split(' ').next())
+}
+
+/// Says what is wrong with the arguments of a command, and how it is used.
+fn misused(command: &str, message: &str) -> u8 {
+    eprintln!("biggo {command}: {message}\n\n{USAGE}");
+    2
+}
+
+/// Sets how many threads the queries use, if the command line says so.
+fn set_threads(threads: Option<usize>) {
+    if threads.is_some() {
+        biggo_exec::start_workers(threads);
+    }
 }
 
 /// What to say after the name of a command that there is not.
@@ -225,7 +259,7 @@ fn shown(path: &str) -> String {
     }
 }
 
-fn read(path: &str) -> Option<String> {
+fn read_source(path: &str) -> Result<String, String> {
     let text = match path {
         STDIN => {
             biggo_exec::take_stdin("the program itself comes from there");
@@ -234,13 +268,12 @@ fn read(path: &str) -> Option<String> {
         }
         _ => std::fs::read_to_string(path),
     };
-    match text {
-        Ok(source) => Some(source),
-        Err(err) => {
-            eprintln!("biggo: cannot read {}: {err}", shown(path));
-            None
-        }
-    }
+    text.map_err(|err| format!("cannot read {}: {err}", shown(path)))
+}
+
+fn read(path: &str) -> Option<String> {
+    let source = read_source(path);
+    source.map_err(|message| eprintln!("biggo: {message}")).ok()
 }
 
 fn report(errors: &StaticErrors) {
@@ -261,25 +294,64 @@ fn programs(command: &str, paths: &[&str]) -> Result<Vec<String>, u8> {
     Ok(files)
 }
 
-fn check(paths: &[&str]) -> u8 {
-    match programs("check", paths) {
-        Ok(files) => files.iter().map(|file| check_file(file)).max().unwrap_or(0),
-        Err(code) => code,
-    }
+fn check(paths: &[&str], json: bool) -> u8 {
+    let files = match programs("check", paths) {
+        Ok(files) => files,
+        Err(code) => return code,
+    };
+    let codes = files.iter().map(|file| check_file(file, json));
+    codes.max().unwrap_or(0)
 }
 
-fn check_file(path: &str) -> u8 {
-    let Some(source) = read(path) else {
-        return 1;
+fn check_file(path: &str, json: bool) -> u8 {
+    let source = match read_source(path) {
+        Ok(source) => source,
+        Err(message) if json => {
+            println!("{}", json!({ "file": shown(path), "message": message }));
+            return 1;
+        }
+        Err(message) => {
+            eprintln!("biggo: {message}");
+            return 1;
+        }
     };
     let mut session = Session::new(io::sink());
     session.vm().set_base_dir(base_dir(path));
     match session.check(&shown(path), &source) {
         Ok(_) => 0,
         Err(errors) => {
-            report(&errors);
+            match json {
+                true => report_as_json(&errors),
+                false => report(&errors),
+            }
             1
         }
+    }
+}
+
+/// Prints each error as an object on a line of its own, for another program to read. Lines and
+/// columns are counted from 1, columns in characters, as in the errors for people; the end is
+/// the first place that does not belong to the error.
+fn report_as_json(errors: &StaticErrors) {
+    let file = SourceFile::new(&errors.name, &errors.source);
+    for Diagnostic {
+        span,
+        message,
+        notes,
+    } in &errors.diagnostics
+    {
+        let (line, column) = file.position(span.start);
+        let (end_line, end_column) = file.position(span.end);
+        let error = json!({
+            "file": errors.name,
+            "line": line,
+            "column": column,
+            "end_line": end_line,
+            "end_column": end_column,
+            "message": message,
+            "notes": notes,
+        });
+        println!("{error}");
     }
 }
 
@@ -360,13 +432,12 @@ fn base_dir(path: &str) -> &Path {
     Path::new(path).parent().unwrap_or(Path::new(""))
 }
 
-/// Runs the program in a file, which sees `args` as `args()`. With `explain`, its queries
-/// print their plans instead of running.
-fn run(path: &str, explain: bool, args: &[&str]) -> u8 {
+/// Runs the program in a file, which sees `args` as `args()`.
+fn run(path: &str, queries: Queries, args: &[&str]) -> u8 {
     let Some(source) = read(path) else {
         return 1;
     };
-    run_source(&shown(path), &source, base_dir(path), explain, &[], args)
+    run_source(&shown(path), &source, base_dir(path), queries, &[], args)
 }
 
 /// The number of characters in a line of the terminal that shows the output.
@@ -389,7 +460,7 @@ fn run_source(
     name: &str,
     source: &str,
     base_dir: &Path,
-    explain: bool,
+    queries: Queries,
     bundled: &[(&str, &str)],
     args: &[&str],
 ) -> u8 {
@@ -398,7 +469,7 @@ fn run_source(
         session.vm().set_screen(screen_width);
     }
     session.vm().set_base_dir(base_dir);
-    session.vm().set_explain(explain);
+    session.vm().set_queries(queries);
     session
         .vm()
         .set_args(args.iter().map(|arg| arg.to_string()));

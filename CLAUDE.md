@@ -48,8 +48,9 @@ cargo test -p biggo-cli --test cli fmt_rewrites          # one test by name
   and `BIGGO_TEST_MYSQL` hold a server's address.
 - After a change to `Cargo.lock`, `cargo deny check advisories` looks for known holes in the libraries, as
   CI does. `deny.toml` names the notices that are let through, and why.
-- `biggo explain` shows each plan before and after the optimizer. `RAYON_NUM_THREADS` sets the number of
-  threads, and `BIGGO_NOW=2026-01-31T18:30:00` fixes `now()` and `today()`.
+- `biggo explain` shows each plan before and after the optimizer, and `biggo explain --timings` the rows
+  and the time of each step. `--threads` or `RAYON_NUM_THREADS` sets the number of threads, and
+  `BIGGO_NOW=2026-01-31T18:30:00` fixes `now()` and `today()`.
 - Benchmarks: `cargo build --release`, then `python3 bench/run.py --only queries`. The data has to be
   made once: `python3 bench/gen.py 5000000`, then `biggo run` on each `bench/to_*.bgo`.
 

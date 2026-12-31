@@ -19,7 +19,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use biggo_eval::{Outcome, Session};
+use biggo_eval::{Outcome, Queries, Session};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -61,7 +61,10 @@ fn blocks(document: &str) -> Vec<Block> {
 fn session(dir: &Path, explain: bool) -> Session<Vec<u8>> {
     let mut session = Session::new(Vec::new());
     session.vm().set_base_dir(dir);
-    session.vm().set_explain(explain);
+    session.vm().set_queries(match explain {
+        true => Queries::Explain,
+        false => Queries::Run,
+    });
     session
 }
 

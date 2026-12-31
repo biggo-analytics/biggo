@@ -53,6 +53,15 @@ impl<'a> SourceFile<'a> {
         }
     }
 
+    /// The line and the column of a place in the text, both counted from 1, and columns in
+    /// characters.
+    pub fn position(&self, offset: u32) -> (usize, usize) {
+        let offset = (offset as usize).min(self.text.len());
+        let line = self.line_starts.partition_point(|&start| start <= offset);
+        let before = &self.text[self.line_starts[line - 1]..offset];
+        (line, before.chars().count() + 1)
+    }
+
     /// Formats `diag` with its source line and a caret underline. A span that covers several
     /// lines is underlined on its first line only. What a message quotes from a file or a
     /// server cannot control the terminal: only its line breaks are kept.
