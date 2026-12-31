@@ -382,7 +382,7 @@ branches are evaluated and then one is selected, which is faster.
 | optimizer | `biggo-eval/tests/pipelines.rs` | pipelines made at random give what the same pipelines give with `collect` after every step, and never an error that those do not |
 | sources | `biggo-eval/tests/sources.rs` | the same text or number is read the same from CSV, JSON, Parquet, Excel and SQLite, as each type |
 | many tables | `biggo-cli/tests/tpch.rs` | the 22 queries of `bench/tpch`, on 1 and on 7 threads, have the recorded answers; `bench/tpch/check.py` compares those with DuckDB |
-| damaged files | `biggo-eval/tests/damaged.rs` | files of every format with a part of them changed, cut out or doubled give rows or an error, never a crash |
+| damaged files | `biggo-eval/tests/damaged.rs` | files of every format with a part of them changed, cut out or doubled give rows or an error, never a crash; a sheet is written into a damaged workbook, or the file stays as it was |
 | formatter | `biggo-fmt/tests` | formatting does not change the meaning, and formatting again gives the same result, for every example file |
 | docs | `biggo-cli/tests/docs.rs` | every program in the docs runs, and the output shown matches the real output |
 | consistency | `biggo-types/tests/in_sync.rs` | every built-in function is in the editor grammar and in the reference |
@@ -413,6 +413,7 @@ Linux, macOS and Windows, with the newest stable Rust, whose lints may be newer 
 
 [design/engine.md](design/engine.md) is the design for the next engine: how it will run pipelines
 in parallel, handle data larger than memory, account for memory, and connect to data sources. It
+- compares 20,000 random pipelines, and reads and writes 5,000 damaged files of each kind;
 also lists the faults that reading the present engine for that design turned up.
 
 ## Adding a feature
