@@ -1,7 +1,7 @@
 {
   "name": "biggo",
   "displayName": "biggo",
-  "description": "Syntax highlighting, errors as you type, completion, types on hover, and formatting for the biggo data language.",
+  "description": "Syntax highlighting, errors as you type, completion, the columns at each step of a pipeline, go to definition, rename, and formatting for the biggo data language.",
   "version": "0.1.0",
   "publisher": "biggo",
   "license": "MIT",
@@ -84,6 +84,7 @@
       "[biggo]": {
         "editor.tabSize": 2,
         "editor.insertSpaces": true,
+        "editor.inlayHints.maximumLength": 100,
         "editor.defaultFormatter": "biggo.biggo"
       }
     }
@@ -92,9 +93,13 @@
     "vscode-languageclient": "^9.0.1"
   },
   "devDependencies": {
-    "@vscode/vsce": "^3.0.0"
+    "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "^3.0.0",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.1"
   },
   "scripts": {
-    "package": "vsce package"
+    "package": "vsce package --skip-license",
+    "test": "node test/run.js"
   }
 }

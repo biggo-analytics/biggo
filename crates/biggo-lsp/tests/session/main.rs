@@ -1,3 +1,11 @@
+mod files;
+mod names;
+mod writing;
+
+use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write, pipe};
+use std::path::Path;
+
+use biggo_lsp::Entry;
 use serde_json::{Value, json};
 
 fn frame(message: Value) -> String {
@@ -13,25 +21,92 @@ fn exchange(messages: Vec<Value>) -> Vec<Value> {
 }
 
 /// What stands for the reference of the built-in functions here.
-fn reference(name: &str) -> Option<String> {
-    (name == "upper").then(|| "All letters in upper case".to_string())
+fn reference(name: &str) -> Vec<Entry> {
+    let entry = |forms: &[&str], meaning: &str| Entry {
+        forms: forms.iter().map(|form| form.to_string()).collect(),
+        meaning: meaning.to_string(),
+    };
+    match name {
+        "upper" => vec![entry(&["upper(s)"], "All letters in upper case")],
+        "join" => vec![
+            entry(
+                &[
+                    "join(a, b, on = k, how = \"inner\")",
+                    "join(a, b, on = [k, x == y])",
+                ],
+                "Matches rows of two tables",
+            ),
+            entry(&["join(xs, separator)"], "One string of a list"),
+        ],
+        "derive" => vec![entry(&["derive(t, c = expr, ...)"], "Adds columns")],
+        _ => Vec::new(),
+    }
 }
 
 /// What the server writes back to `input`.
 fn answers(input: &str) -> Vec<Value> {
     let mut output = Vec::new();
     biggo_lsp::serve(input.as_bytes(), &mut output, reference).unwrap();
-    let mut rest = String::from_utf8(output).unwrap();
-    let mut replies = Vec::new();
-    while let Some(header_end) = rest.find("\r\n\r\n") {
-        let length: usize = rest["Content-Length: ".len()..header_end].parse().unwrap();
-        let body: String = rest
-            .drain(..header_end + 4 + length)
-            .skip(header_end + 4)
-            .collect();
-        replies.push(serde_json::from_str(&body).unwrap());
+    let mut output = &output[..];
+    std::iter::from_fn(|| next_reply(&mut output)).collect()
+}
+
+/// The next message that the server has written, if there is one.
+fn next_reply(output: &mut impl BufRead) -> Option<Value> {
+    let mut header = String::new();
+    if output.read_line(&mut header).unwrap() == 0 {
+        return None;
     }
-    replies
+    let length = header.trim_end().strip_prefix("Content-Length: ").unwrap();
+    let mut body = vec![0; "\r\n".len() + length.parse::<usize>().unwrap()];
+    output.read_exact(&mut body).unwrap();
+    Some(serde_json::from_slice(&body).unwrap())
+}
+
+/// A session in which something else can happen between two messages.
+struct Talk {
+    to_server: PipeWriter,
+    from_server: BufReader<PipeReader>,
+}
+
+impl Talk {
+    fn tell(&mut self, message: Value) {
+        self.to_server.write_all(frame(message).as_bytes()).unwrap();
+    }
+
+    /// Sends a request, and returns all that the server says until it has answered. The answer
+    /// is the last of it.
+    fn ask(&mut self, request: Value) -> Vec<Value> {
+        let id = request["id"].clone();
+        self.tell(request);
+        let mut replies = Vec::new();
+        while replies.last().is_none_or(|reply: &Value| reply["id"] != id) {
+            replies.push(next_reply(&mut self.from_server).unwrap());
+        }
+        replies
+    }
+}
+
+fn talk(test: impl FnOnce(&mut Talk)) {
+    let (input, to_server) = pipe().unwrap();
+    let (from_server, output) = pipe().unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| biggo_lsp::serve(BufReader::new(input), output, reference));
+        let from_server = BufReader::new(from_server);
+        test(&mut Talk {
+            to_server,
+            from_server,
+        });
+    });
+}
+
+/// How an editor calls the file at `path`: `file:///c%3A/sales/main.bgo` on Windows.
+fn uri_of(path: &Path) -> String {
+    let path = biggo_syntax::shown_path(path).replace(':', "%3A");
+    match path.starts_with('/') {
+        true => format!("file://{path}"),
+        false => format!("file:///{path}"),
+    }
 }
 
 fn open(text: &str) -> Value {
@@ -87,19 +162,18 @@ const SALES: &str = "type Sale = { region: string, units: int, price: float }\n\
 
 /// Asks for the names that can be written at `offset` of the file that was opened.
 fn complete(id: u32, text: &str, offset: usize) -> Value {
-    let before = &text[..offset];
-    let line = before.matches('\n').count();
-    let character = before
-        .rsplit('\n')
-        .next()
-        .unwrap_or("")
-        .encode_utf16()
-        .count();
     let params = json!({
         "textDocument": { "uri": "file:///demo.bgo" },
-        "position": { "line": line, "character": character },
+        "position": position(text, offset),
     });
     request(id, "textDocument/completion", params)
+}
+
+/// The place of the byte at `offset` of `text` as the protocol counts it.
+fn position(text: &str, offset: usize) -> Value {
+    let before = &text[..offset];
+    let line = before.rsplit('\n').next().unwrap_or("");
+    json!({ "line": before.matches('\n').count(), "character": line.encode_utf16().count() })
 }
 
 /// The names that the server offers where `$` stands in `text`.
@@ -265,13 +339,9 @@ fn hovers(text: &str, others: &[(&str, &str)]) -> Vec<(String, String)> {
             break;
         };
         before.push_str(part);
-        let line = before.rsplit('\n').next().unwrap();
         let params = json!({
             "textDocument": { "uri": uri("main.bgo") },
-            "position": {
-                "line": before.matches('\n').count(),
-                "character": line.encode_utf16().count(),
-            },
+            "position": position(&before, before.len()),
         });
         messages.push(request(index as u32, "textDocument/hover", params));
     }
@@ -404,8 +474,10 @@ print(sales |> group(m$ = qty) |> agg(t = sum(q$ty)))
         "m: int",
         "qty: int",
     ];
-    let said = said(&text.replace("; ", "\n"));
-    assert_eq!(said, expected);
+    assert_eq!(said(&text.replace("; ", "\n")), expected);
+    // A function that calls itself, in one whose body is checked for no type first.
+    let text = "fn f<T>(xs: list<T>) {\n  fn down(n: int) { dow$n(n) }\n  dow$n(len(xs))\n}";
+    assert_eq!(said(text), ["fn down(n: int)"; 2]);
 }
 
 /// The lines right above a declaration say what it is for.
@@ -496,7 +568,7 @@ let lower = \"a\"
 print(upp$er(\"a\"), \"a\" |> upper$(), lowe$r, low$er(\"A\"))
 print(from_rows([{ upper: 1 }]) |> where(upp$er > 0))
 ";
-    let upper = "All letters in upper case";
+    let upper = "upper(s)\n\nAll letters in upper case";
     let expected = [
         upper,
         upper,
@@ -728,6 +800,14 @@ fn completion_works_in_the_values_of_a_string() {
     ] {
         let items = completions(&format!("{SALES}sales |> derive(label = {label}"));
         assert_eq!(fields(&items), columns, "{label}");
+    }
+    // Behind the quotes, the string has ended.
+    for label in [
+        "f\"{region\", other = un$)\n",
+        "f\"{upper(region\", other = $",
+    ] {
+        let items = completions(&format!("{SALES}sales |> derive(label = {label}"));
+        assert_eq!(fields(&items)[3..], ["label: string"], "{label}");
     }
     let program = "let total = 3\nlet first = { id: 7 }\n".to_string();
     let items = completions(&(program.clone() + "print(f\"{first.$}\")\n"));
@@ -1016,7 +1096,7 @@ fn completion_tells_what_a_name_is_for() {
     let replies = exchange(vec![resolve(1, "upper"), resolve(2, "total"), nothing]);
     let resolved = &replies[0]["result"];
     assert_eq!(resolved["label"], "upper");
-    let said = "All letters in upper case";
+    let said = "```biggo\nupper(s)\n```\n\nAll letters in upper case";
     assert_eq!(resolved["documentation"]["value"], said);
     assert_eq!(&replies[1]["result"], named("total"));
     assert_eq!(replies[2]["result"], Value::Null);
@@ -1058,23 +1138,45 @@ fn completion_offers_nothing_where_no_name_fits() {
     assert_eq!(replies[2]["result"], json!([]));
 }
 
+/// The quotes that close a string are taken to begin one in its value if the `}` before them is
+/// missing. The cursor can be anywhere then, behind them too.
+#[test]
+fn completion_answers_around_a_string_that_does_not_end() {
+    let texts = [
+        "print(f\"{n\", n)\n",
+        "print(f\"{upper(\"a, n)\nprint(n)\n",
+        "print(f\"{n // \"one\", n)\n",
+        "print(f\"{f\"{n\"}\", n)\n",
+        "print(f\"\"\"\n  {n\n\"\"\")\nprint(n)\n",
+        "print(f\"\"\"\n  {n // one\n  {f\"{n\"}\n\"\"\", n)\n",
+        "print(f\"\"\"{upper(\"\"\"a\nprint(n)\n",
+    ];
+    for text in texts {
+        let text = format!("let n = 3\n{text}");
+        let mut messages = vec![open(&text)];
+        messages.extend((0..=text.len()).map(|cut| complete(1, &text, cut)));
+        let replies = exchange(messages);
+        let answers = replies.iter().filter(|reply| reply["result"].is_array());
+        assert_eq!(answers.count(), text.len() + 1, "{text}");
+    }
+}
+
 /// Whatever the text and wherever the cursor, the server answers with a list.
 #[test]
 fn completion_answers_at_every_position() {
-    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/");
-    for file in [
+    let files = [
         "sales.bgo",
         "core.bgo",
         "errors/syntax.bgo",
         "errors/patterns.bgo",
-    ] {
-        let program = std::fs::read_to_string(format!("{root}{file}")).unwrap();
+    ];
+    in_programs(&files, |file, program| {
         let mut messages = Vec::new();
         let cuts = (0..=program.len()).filter(|cut| program.is_char_boundary(*cut));
         for (id, cut) in cuts.enumerate() {
             // The whole file with the cursor here, then only the text typed up to here.
-            messages.push(open(&program));
-            messages.push(complete(id as u32, &program, cut));
+            messages.push(open(program));
+            messages.push(complete(id as u32, program, cut));
             messages.push(open(&program[..cut]));
             messages.push(complete(id as u32, &program[..cut], cut));
         }
@@ -1083,5 +1185,64 @@ fn completion_answers_at_every_position() {
         let answers = replies.iter().filter(|reply| reply.get("id").is_some());
         assert_eq!(answers.clone().count(), asked, "{file}");
         assert!(answers.clone().all(|reply| reply["result"].is_array()));
-    }
+    });
+}
+
+/// Runs `test` with the name and the text of each of these example programs, all at once.
+fn in_programs(files: &[&str], test: impl Fn(&str, &str) + Sync) {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/");
+    let test = &test;
+    std::thread::scope(|scope| {
+        for file in files {
+            scope.spawn(move || {
+                let program = std::fs::read_to_string(format!("{root}{file}")).unwrap();
+                test(file, &program);
+            });
+        }
+    });
+}
+
+/// The same for everything else that an editor asks about a place or a file, though less
+/// closely: with a cursor at every few characters.
+#[test]
+fn every_request_is_answered_at_every_position() {
+    let end = json!({ "line": 9999, "character": 0 });
+    let whole = json!({ "start": { "line": 0, "character": 0 }, "end": end });
+    let methods = [
+        "hover",
+        "definition",
+        "references",
+        "documentHighlight",
+        "prepareRename",
+        "rename",
+        "signatureHelp",
+        "documentSymbol",
+        "inlayHint",
+    ];
+    let files = ["core.bgo", "errors/patterns.bgo", "run/generics.bgo"];
+    in_programs(&files, |file, program| {
+        let mut messages = Vec::new();
+        let cuts = (0..=program.len()).step_by(17);
+        for cut in cuts.filter(|cut| program.is_char_boundary(*cut)) {
+            for text in [program, &program[..cut]] {
+                messages.push(open(text));
+                let params = json!({
+                    "textDocument": { "uri": "file:///demo.bgo" },
+                    "position": position(text, cut),
+                    "newName": "another",
+                    "range": whole,
+                });
+                let methods = methods.map(|method| format!("textDocument/{method}"));
+                messages.extend(methods.map(|method| request(1, &method, params.clone())));
+            }
+        }
+        let asked = messages.len() / (methods.len() + 1) * methods.len();
+        let replies = exchange(messages);
+        let answers = replies.iter().filter(|reply| reply["id"] == 1);
+        let fine = answers.filter(|answer| {
+            let refused = answer["error"]["code"] == -32803;
+            answer.get("result").is_some() || refused
+        });
+        assert_eq!(fine.count(), asked, "{file}");
+    });
 }

@@ -15,11 +15,14 @@
 //! A block marked `text output` right after a program holds what the program prints,
 //! followed by its error if it ends in one. File paths in a program start from the
 //! directory of its document.
+//!
+//! What stands as code in a table, in a column with the heading `biggo`, is a program too.
+//! It runs after the prelude, as at the prompt of the REPL, and must not fail.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use biggo_eval::{Outcome, Session};
+use biggo_eval::{Outcome, Queries, Session};
 
 const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
@@ -58,10 +61,33 @@ fn blocks(document: &str) -> Vec<Block> {
     blocks
 }
 
+/// The programs in the tables of a document, with the numbers of their lines.
+fn cells(document: &str) -> Vec<(usize, String)> {
+    let mut programs = Vec::new();
+    let mut column = None;
+    for (number, line) in document.lines().enumerate() {
+        // A `|` that belongs to a cell is written `\|`.
+        let line = line.replace("\\|", "\0");
+        let row: Vec<&str> = line.split('|').map(str::trim).collect();
+        match column {
+            _ if row.len() < 3 => column = None,
+            None => column = row.iter().position(|heading| *heading == "biggo"),
+            Some(column) => {
+                let code = row[column].split('`').skip(1).step_by(2);
+                programs.extend(code.map(|code| (number + 1, code.replace('\0', "|"))));
+            }
+        }
+    }
+    programs
+}
+
 fn session(dir: &Path, explain: bool) -> Session<Vec<u8>> {
     let mut session = Session::new(Vec::new());
     session.vm().set_base_dir(dir);
-    session.vm().set_explain(explain);
+    session.vm().set_queries(match explain {
+        true => Queries::Explain,
+        false => Queries::Run,
+    });
     session
 }
 
@@ -133,6 +159,15 @@ fn check_document(path: &Path) -> (Vec<String>, String) {
         }
     }
 
+    for (line, program) in cells(&document) {
+        let mut session = session(dir, false);
+        let _ = session.run("prelude.bgo", prelude.unwrap_or(""), Outcome::Unused);
+        if let Err(failure) = session.run("example.bgo", &program, Outcome::Shown) {
+            let failure = failure.render();
+            failures.push(format!("{name}:{line}: the program fails:\n{failure}"));
+        }
+    }
+
     let mut blessed = String::new();
     let mut lines = document.lines().enumerate();
     while let Some((number, line)) = lines.next() {
@@ -175,12 +210,14 @@ fn the_programs_in_the_documentation_run_as_shown() {
     let bless = std::env::var_os("BIGGO_BLESS").is_some();
     let mut failures = Vec::new();
     let mut programs = 0;
+    let mut in_tables = 0;
     for path in documents() {
         let (found, blessed) = check_document(&path);
         programs += blocks(&blessed)
             .iter()
             .filter(|block| block.info.first().is_some_and(|lang| lang == "biggo"))
             .count();
+        in_tables += cells(&blessed).len();
         if bless {
             fs::write(&path, blessed).unwrap();
             // A program that fails when it should not is wrong whatever output is shown.
@@ -200,7 +237,7 @@ fn the_programs_in_the_documentation_run_as_shown() {
     );
     // A sign that the documents were found and read, not a number to write towards.
     assert!(
-        programs >= 80,
-        "only {programs} programs in the documentation"
+        programs >= 80 && in_tables >= 40,
+        "only {programs} programs in the documentation, and {in_tables} in its tables"
     );
 }

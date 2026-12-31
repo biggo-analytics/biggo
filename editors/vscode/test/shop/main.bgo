@@ -1,0 +1,12 @@
+import "lib/tax.bgo"
+
+type Sale = { region: string, qty: int, price: float }
+let sales: table<Sale> = from_rows(
+  [{ region: "north", qty: 2, price: 10.0 }, { region: "south", qty: 1, price: 5.0 }],
+)
+let best = sales
+  |> derive(amount = with_tax(qty * price))
+  |> group(region)
+  |> agg(total = sum(amount))
+  |> sort(desc(total))
+write_text(to_rows(best)[0].region ?? "none", "ran.txt")

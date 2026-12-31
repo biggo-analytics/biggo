@@ -47,14 +47,23 @@ function runInTerminal(args) {
   terminal.sendText([executable(), ...args].map(quoted).join(" "));
 }
 
-// Saves the file being edited and runs `biggo <command>` on it.
+// Saves the biggo files that have changed: a program reads the ones that it imports from the disk.
+async function saveFiles() {
+  const changed = vscode.workspace.textDocuments.filter(
+    (document) => document.languageId === "biggo" && document.isDirty && !document.isUntitled
+  );
+  const saved = await Promise.all(changed.map((document) => document.save()));
+  return saved.every(Boolean);
+}
+
+// Runs `biggo <command>` on the file being edited.
 async function runOnFile(command) {
   const editor = vscode.window.activeTextEditor;
   if (!editor || editor.document.languageId !== "biggo") {
     vscode.window.showInformationMessage("Open a biggo file first.");
     return;
   }
-  if (editor.document.isUntitled || !(await editor.document.save())) {
+  if (editor.document.isUntitled || !(await saveFiles())) {
     vscode.window.showInformationMessage("Save the file to run it.");
     return;
   }
@@ -65,7 +74,8 @@ function activate(context) {
   context.subscriptions.push(
     vscode.commands.registerCommand("biggo.runFile", () => runOnFile("run")),
     vscode.commands.registerCommand("biggo.explainFile", () => runOnFile("explain")),
-    vscode.commands.registerCommand("biggo.runTests", () => {
+    vscode.commands.registerCommand("biggo.runTests", async () => {
+      await saveFiles();
       const folder = vscode.workspace.workspaceFolders?.[0];
       runInTerminal(folder ? ["test", folder.uri.fsPath] : ["test"]);
     }),

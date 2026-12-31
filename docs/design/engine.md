@@ -389,8 +389,8 @@ change in their last bits once, and `min` and `max` of floats follow the total o
   every thread count, with and without a `take` above it.
 - **Measure.** `bench/run.py` (q1 to q11, 8 threads against 1, peak memory) after every step. New
   queries for what the set does not stress: a join with a large build side, a full sort, a top-n
-  with a large n, a group by a long string key. `biggo explain --timings` (ROADMAP section 11)
-  reports rows, time and peak bytes per operator, and is built first.
+  with a large n, a group by a long string key. `biggo explain --timings` reports the rows and the
+  time of each operator; its peak bytes come with the accounting of memory.
 
 ## 2. Big data and very large files
 

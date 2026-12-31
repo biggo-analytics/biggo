@@ -22,6 +22,13 @@ commands:
   parse <file>             print the syntax tree of a program
   version                  print the version
 
+options, which stand before the file:
+  --threads <n>            run, explain, test: how many threads the queries use
+  --timings                explain: run the program, and show the time and the rows of each step
+  --filter <text>          test: run only the tests whose file or name has the text in it
+  --jobs <n>               test: how many files run at the same time
+  --format json            check: print the errors as lines of JSON
+
 A path is a file or a folder, which stands for the programs in it and in the folders below it.
 `-` in place of a file is standard input. `fmt -` writes the formatted program to standard
 output.
@@ -102,12 +109,16 @@ On a terminal, a table is made to fit the width of the window. Long texts are cu
 and if that is not enough, columns in the middle are left out and named below the table. In a file or
 a pipe, a table is always printed whole.
 
-The number of threads the engine uses is set with `RAYON_NUM_THREADS` (the default is the total
-number of cores):
+The engine uses as many threads as the computer has cores. `--threads`, before the file, sets another
+number, to leave some of them to others:
 
 ```sh
-RAYON_NUM_THREADS=2 biggo run report.bgo
+biggo run --threads 2 report.bgo
 ```
+
+The result is the same, digit for digit, on any number of threads. `biggo explain` and `biggo test` take
+the option too. For an executable made by `biggo build`, whose arguments all belong to the program, the
+variable `RAYON_NUM_THREADS` does the same.
 
 `today()` and `now()` read the clock of the machine. To run a program as of another moment, for a
 report that should come out the same on a later day, set `BIGGO_NOW`:
@@ -146,6 +157,22 @@ It fits well in CI or in a pre-commit hook, together with `biggo fmt --check`. B
 of files and folders. In a folder they look for the files named `*.bgo`, but not in the folders
 named `target` or `node_modules` and those whose name begins with a dot.
 
+For another program, such as an editor or a script of the CI, `--format json` prints the same errors to
+standard output, each as an object on a line of its own:
+
+```sh
+biggo check --format json bad.bgo
+```
+
+```json
+{"file":"bad.bgo","line":3,"column":22,"end_line":3,"end_column":31,"message":"cannot apply `>` to int and string","notes":[]}
+{"file":"bad.bgo","line":4,"column":23,"end_line":4,"end_column":29,"message":"the table has no column `amount`; its columns are region, qty","notes":[]}
+```
+
+Lines and columns are counted from 1, and columns in characters. The end is the place just after the
+error. `notes` are the lines that the other form shows below the source. Of a file that cannot be read
+there is only the `file` and the `message`. The exit code is 1 if there is an error, as without the option.
+
 ## biggo explain
 
 ```sh
@@ -165,11 +192,62 @@ plan is printed: what the program does next depends on it. Use it to see whether
 Example output is in [Getting started](01-getting-started.md#see-what-the-engine-will-do).
 Inside a program, you can call `explain(table)` to print the plan of a single table.
 
+### Where the time goes
+
+```sh
+biggo explain --timings report.bgo
+```
+
+With `--timings` the program **really runs**, and the files that it writes are written. In place of each
+table that it prints there is the plan that ran, with the number of rows that came out of each step and
+the time that it took:
+
+```text
+let best = sales
+  |> where(qty > 5)
+  |> group(customer_id)
+  |> agg(revenue = sum(qty * price), orders = count())
+  |> sort(desc(revenue))
+print(best |> take(10))
+write_csv(best, "best.csv")
+```
+
+```text
+ran in 173.8 ms on 8 threads:
+       rows     time
+              0.0 ms  Output
+         10   0.0 ms    Limit: take 10
+         10   1.2 ms      Sort: revenue desc (first 10)
+    969,845  87.6 ms        Aggregate: by customer_id; revenue = sum(float(qty) * price), orders = count()
+  3,499,140  84.9 ms          Scan csv "sales.csv": customer_id, qty, price where qty > 5
+
+ran in 222.4 ms on 8 threads:
+       rows     time
+             40.9 ms  Output
+    969,845  19.1 ms    Sort: revenue desc
+    969,845  81.6 ms      Aggregate: by customer_id; revenue = sum(float(qty) * price), orders = count()
+  3,499,140  80.8 ms        Scan csv "sales.csv": customer_id, qty, price where qty > 5
+```
+
+Here the two queries read the file and group it all over again. With `let best = collect(sales |> ...)` it
+would be done once.
+
+- `time` is the time of the step alone, without that of the steps below it, which it gets its rows from.
+  All of them together are the time of the query.
+- `rows` are the rows that the step gave to the one above it. For a `Scan` with a filter, they are those
+  that passed it.
+- `Output` is what became of the rows: a table that was printed, a file that was written, or values that
+  the program goes on with.
+- `not run` stands before a step that nobody asked for rows, like the last table of a `union` when a
+  `take` has enough before it.
+- Queries that give the program a value, like `count(t)` or `to_rows(t)`, are shown too, each before
+  what the program prints next.
+
 ## biggo repl
 
 ```text
 $ biggo repl
-biggo 0.3.0 (:help for commands, Ctrl-D to exit)
+biggo 0.4.0 (:help for commands, Ctrl-D to exit)
 >> type Sale = { region: string, qty: int }
 >> let sales = read_csv<Sale>("docs/data/sales.csv")
 >> sales |> group(region) |> agg(units = sum(qty))
@@ -320,9 +398,9 @@ fn test_rounding() {
 
 ```text
 $ biggo test
-ok    pricing_test.bgo::test_no_discount
-ok    pricing_test.bgo::test_half_price
-FAIL  pricing_test.bgo::test_rounding
+ok    pricing_test.bgo::test_no_discount (0 ms)
+ok    pricing_test.bgo::test_half_price (0 ms)
+FAIL  pricing_test.bgo::test_rounding (0 ms)
       error: assertion failed: the values differ
         left:  16.99
         right: 17.0
@@ -333,7 +411,7 @@ FAIL  pricing_test.bgo::test_rounding
       output:
       discounted: 16.9915
 
-2 passed, 1 failed
+2 passed, 1 failed in 2 ms
 ```
 
 How it works:
@@ -348,6 +426,19 @@ How it works:
 5. Folders whose names start with `.`, and the folders `target` and `node_modules`, are skipped.
 
 The exit code is 1 if any test fails.
+
+Two options are for a project with many tests:
+
+```sh
+biggo test --filter discount   # only the tests that have this text in their name or that of their file
+biggo test --jobs 4            # four files at the same time
+```
+
+- With `--filter`, the last line says how many tests were left out. If none is left, the exit code is 1:
+  a test that was renamed should not look like one that passes.
+- With `--jobs`, the files are still reported in their order, each as if it had run alone. Only use it if
+  the tests of different files do not write to the same file. The tests of one file always run one after
+  the other.
 
 ### assert and assert_eq
 
@@ -589,14 +680,51 @@ input/output. Any editor that supports LSP can use it. Features:
 | --- | --- |
 | diagnostics | syntax and type errors as you type, from the same checker as `biggo check` |
 | hover | what stands under the cursor, in a file with errors too: how a name is declared, with its type and the [comment](02-language.md#comment) above the declaration; what the [reference](06-builtins.md) says about a built-in function; the type of any other expression. The type of a table is the list of its columns at that point in the pipeline |
+| types in a pipeline | at the end of each line where a step of a pipeline ends that gives other columns, [what they are](#the-columns-after-each-step) |
 | completion | the names that can be written at the cursor: the columns of the table at that point in the pipeline, the fields of a record, the variables, functions and types in scope, the built-in functions, and the keywords. The comment above a declaration, or the entry of the reference, comes with the name |
+| arguments | while a call is being written, what the function takes, and which of it stands at the cursor. For a built-in function that is the form that the reference gives |
+| definition | goes from a name to where it is declared, in this file or an imported one, and from the path of an `import` to the file |
+| references | every place where a variable, a function, a parameter, a type or a named file is used, in all files that can use it. With the cursor on a name, its other places in the file are marked |
+| rename | gives what stands at the cursor [another name](#another-name) in all of these places |
+| outline | the functions, types with their fields, variables and named imports of the file |
 | formatting | formats the whole file with the same formatter as `biggo fmt` |
 
 A file that you `import` is read first from the content that is open in the editor (even if it is
-not saved yet). If it is not open, it is read from disk.
+not saved yet). If it is not open, it is read from disk, and read again once it has changed there.
 Errors in an imported file are shown on the `import` line of the file you are editing.
 
-Not available yet: go to definition, rename.
+### The columns after each step
+
+An editor that shows inlay hints says beside a pipeline what comes out of it. A step that keeps all
+columns shows only those that are new, or have another type; one that changes nothing about them,
+such as `where` or `sort`, shows nothing. What is too long for the line is shown when the pointer
+rests on the hint. With the hints in `«»`, a program looks like this:
+
+```text
+sales
+  |> where(units > 10)
+  |> derive(amount = units * price)  «{..., amount: float}»
+  |> group(region)
+  |> agg(total = sum(amount), orders = count())  «{region: string, total: float, orders: int}»
+  |> sort(desc(total))
+```
+
+### Another name
+
+The server looks for the uses of a name in the open files, in all `.bgo` files of the folders that
+the editor shows, except in hidden folders, `target` and `node_modules`, and in every file that one
+of these imports, wherever it is. It then checks each of these programs with the new name, and
+changes nothing when
+
+- the new name is taken: a program would not pass any more, or some name would stand for something else
+- a program has a mistake that hides whether a word in it is the name. Mend the mistake first
+- the name is that of a column. It comes from the data, or from the call that adds the column; there
+  is [`rename`](04-tables.md#selecting-and-creating-columns) for the columns of a table
+- a function [for tables of any type](02-language.md#functions-for-values-of-any-type) uses the name
+  where a table that it is given can have a column of the same name
+
+In a pattern such as `{ qty }`, which names a value after its field, the field keeps its name:
+`{ qty: units }`. A name that is no plain word is written in backquotes.
 
 ### Completion
 
@@ -638,18 +766,17 @@ in.
 
 ### VS Code
 
-The extension is in the [`editors/vscode`](../editors/vscode) folder. It provides syntax
-highlighting, bracket matching, every language server feature above, and the commands
-**biggo: Run File**, **biggo: Explain Query Plans of File**, **biggo: Run Tests**.
+The extension provides syntax highlighting, bracket matching, every language server feature above, and
+the commands **biggo: Run File**, **biggo: Explain Query Plans of File**, **biggo: Run Tests**. It is
+not in the Marketplace: take the file `biggo-vscode.vsix` from the
+[latest release](https://github.com/biggo-analytics/biggo/releases/latest), and give it to VS Code:
 
 ```sh
-cd editors/vscode
-npm install
-npx vsce package --allow-missing-repository --skip-license
-code --install-extension biggo-0.1.0.vsix
+code --install-extension biggo-vscode.vsix
 ```
 
-The extension runs `biggo` from `PATH`, or from the path set in the `biggo.path` setting.
+The extension runs `biggo` from `PATH`, or from the path set in the `biggo.path` setting. Its source is
+in the [`editors/vscode`](../editors/vscode) folder, whose README says how to build it.
 
 ### Other editors
 
@@ -663,9 +790,10 @@ vim.lsp.config("biggo", {
   root_markers = { ".git" },
 })
 vim.lsp.enable("biggo")
+vim.lsp.inlay_hint.enable() -- the columns after each step of a pipeline
 ```
 
-Helix (`~/.config/helix/languages.toml`):
+Helix, in `~/.config/helix/languages.toml`:
 
 ```toml
 [language-server.biggo]
@@ -681,7 +809,20 @@ indent = { tab-width = 2, unit = "  " }
 language-servers = ["biggo"]
 ```
 
-> Test status: the language server is tested automatically with real LSP messages (`cargo test -p biggo-lsp`),
-> and the VS Code grammar is tested with the same engine that VS Code uses (`vscode-textmate`).
-> The extension packages into a `.vsix` successfully, but it **has not been run in a real VS Code yet**.
-> The Neovim/Helix settings above are written from each editor's documentation and have not been run yet.
+and, for the messages of errors beside the text and the columns after each step of a pipeline, in
+`~/.config/helix/config.toml`:
+
+```toml
+[editor]
+end-of-line-diagnostics = "hint"
+
+[editor.inline-diagnostics]
+cursor-line = "warning"
+
+[editor.lsp]
+display-inlay-hints = true
+```
+
+The extension is tried in VS Code, and the settings above in Neovim and Helix, on every change of
+biggo: the CI opens a few programs in each editor and asks it for errors, definitions, hints and new
+names.

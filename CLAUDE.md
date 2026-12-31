@@ -37,19 +37,24 @@ cargo test -p biggo-cli --test cli fmt_rewrites          # one test by name
 - The type checker, the optimizer, and the engine's aggregation, windows and expressions have almost no
   unit tests. Whole programs test them: in `testdata/`, `docs/`, `biggo-eval/src/tests.rs`,
   `biggo-cli/tests/cli.rs`, and random ones in `biggo-eval/tests/pipelines.rs`.
-- Three tests of `biggo-eval` compare what must agree. After a change to the optimizer or the engine run
-  `BIGGO_PIPELINES=20000 cargo test -p biggo-eval --test pipelines`, after one to a reader
-  `BIGGO_DAMAGED=20000 cargo test -p biggo-eval --test damaged`, and `--test sources` holds all file
-  formats to one reading of a value.
+- Four tests of `biggo-eval` compare what must agree. After a change to the optimizer or the engine
+  run `BIGGO_PIPELINES=20000 cargo test -p biggo-eval --test pipelines`, after one to a reader
+  `BIGGO_DAMAGED=20000 cargo test -p biggo-eval --test damaged`, and after one to what a name stands
+  for `BIGGO_MISTAKES=600 cargo test -p biggo-eval --test mistakes`: it puts mistakes into programs,
+  and an editor must not be told anything wrong about the other names. `--test sources` holds all
+  file formats to one reading of a value.
 - `cargo test -p biggo-cli --test tpch` answers the 22 queries of `bench/tpch`, which join many tables.
   Their recorded answers are those of DuckDB: after a change to a query or an answer, run
   `bench/tpch/check.py`.
 - The `*_server_is_read_and_written` tests pass without testing anything unless `BIGGO_TEST_POSTGRES`
   and `BIGGO_TEST_MYSQL` hold a server's address.
+- The CI opens the extension in VS Code, and the settings of docs/07 in Neovim and Helix. With `biggo` on
+  the `PATH`, `npm ci && npm test` in `editors/vscode` and `editors/try.py` do so here.
 - After a change to `Cargo.lock`, `cargo deny check advisories` looks for known holes in the libraries, as
   CI does. `deny.toml` names the notices that are let through, and why.
-- `biggo explain` shows each plan before and after the optimizer. `RAYON_NUM_THREADS` sets the number of
-  threads, and `BIGGO_NOW=2026-01-31T18:30:00` fixes `now()` and `today()`.
+- `biggo explain` shows each plan before and after the optimizer, and `biggo explain --timings` the rows
+  and the time of each step. `--threads` or `RAYON_NUM_THREADS` sets the number of threads, and
+  `BIGGO_NOW=2026-01-31T18:30:00` fixes `now()` and `today()`.
 - Benchmarks: `cargo build --release`, then `python3 bench/run.py --only queries`. The data has to be
   made once: `python3 bench/gen.py 5000000`, then `biggo run` on each `bench/to_*.bgo`.
 
@@ -164,7 +169,8 @@ out). `pipelines.rs` does that with random programs.
   `.out`. A mistake that the checker reports belongs in `check/`.
 - A fenced block that begins with `biggo` in README.md or `docs/*.md` is a test. The words that can
   follow (`prelude`, `continue`, `error`, `check`, `explain`, `fragment`) are described at the top of
-  `biggo-cli/tests/docs.rs`. Output is compared only with a `text output` block right after it.
+  `biggo-cli/tests/docs.rs`. Output is compared only with a `text output` block right after it. Code in a
+  table, in a column with the heading `biggo`, is run too, as at the prompt of the REPL.
 - The table rows of `docs/06-builtins.md` are compiled into the executable: `biggo help` prints them. The
   usage in `main.rs` stands in docs/07 too, and a test compares the two.
 - In `biggo-cli`, `print!` and `println!` are macros of its own (`out.rs`), which end the program quietly

@@ -1556,4 +1556,4 @@ The engine runs on several cores, but **the result is the same every time, no ma
   row that it never needed, however far ahead other cores had read
 - A sum of `int` overflows only if the sum itself does not fit, whatever the order of the rows
 
-The number of threads is set with the environment variable `RAYON_NUM_THREADS` (the default is the number of cores).
+The number of threads is set with [`--threads`](07-tools.md#biggo-run) (the default is the number of cores).

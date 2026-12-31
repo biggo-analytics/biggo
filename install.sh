@@ -5,7 +5,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh | sh
 #
 # Settings, as environment variables:
-#   BIGGO_VERSION   the release to install, such as v0.3.0 (default: the latest)
+#   BIGGO_VERSION   the release to install, such as v0.4.0 (default: the latest)
 #   BIGGO_INSTALL   the directory to install into (default: ~/.local/bin)
 #   BIGGO_DOWNLOAD  where the releases are (default: the releases of the GitHub repository)
 set -eu

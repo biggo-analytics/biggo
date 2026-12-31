@@ -850,6 +850,17 @@ impl Plan {
         }
     }
 
+    /// The operator at the top of the plan as it is written in the tree, without its inputs.
+    pub fn step(&self) -> impl fmt::Display {
+        struct Step<'p>(&'p Plan);
+        impl fmt::Display for Step<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.0.fmt_node(f)
+            }
+        }
+        Step(self)
+    }
+
     fn fmt_tree(&self, f: &mut fmt::Formatter<'_>, depth: usize) -> fmt::Result {
         write!(f, "{:width$}", "", width = depth * 2)?;
         self.fmt_node(f)?;

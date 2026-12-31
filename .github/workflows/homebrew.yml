@@ -1,0 +1,49 @@
+name: Homebrew
+
+# Installs biggo with the formula of this repository, the way the README says. A release calls it
+# for the formula that it has written.
+on:
+  pull_request:
+    paths: ["Formula/**", ".github/formula.py", ".github/workflows/homebrew.yml"]
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    name: Install (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    env:
+      HOMEBREW_NO_ANALYTICS: 1
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Install biggo and run its test
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          # Homebrew trusts a formula of another repository once it is installed by its whole name.
+          brew tap biggo-analytics/biggo "$GITHUB_WORKSPACE"
+          brew install biggo-analytics/biggo/biggo
+          brew test biggo-analytics/biggo/biggo
+          brew style biggo-analytics/biggo/biggo
+          brew audit --strict --formula biggo-analytics/biggo/biggo
+
+          # A later release comes with `brew upgrade`.
+          formula="$(brew --repository biggo-analytics/biggo)/Formula/biggo.rb"
+          perl -pi -e 's/^(  license .*)$/$1\n  revision 1/' "$formula"
+          brew upgrade biggo
+          brew list --versions biggo | grep _1

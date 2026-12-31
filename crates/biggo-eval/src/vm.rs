@@ -101,6 +101,19 @@ struct LoopState {
     total: Value,
 }
 
+/// What becomes of the queries of a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Queries {
+    /// They run.
+    Run,
+    /// The plan of a query is printed where the program would run it to print a table or to
+    /// write one. A query whose result the program goes on with still runs, since what comes
+    /// next depends on it.
+    Explain,
+    /// They all run, and how long each step took is printed instead of the tables.
+    Time,
+}
+
 /// Runs modules one after another, keeping their globals and functions. Program output goes
 /// to `W`.
 pub struct Vm<W> {
@@ -116,7 +129,7 @@ pub struct Vm<W> {
     /// The loops in progress, innermost last.
     loops: Vec<LoopState>,
     base_dir: PathBuf,
-    explain: bool,
+    queries: Queries,
     /// How wide the terminal is that shows the output, if there is one.
     screen: Option<fn() -> Option<usize>>,
     /// Whether scalar functions of single values are computed here where they can be.
@@ -132,7 +145,7 @@ pub struct Vm<W> {
 
 impl<W: Write> Vm<W> {
     pub fn new(out: W) -> Self {
-        biggo_exec::start_workers();
+        biggo_exec::start_workers(None);
         Self {
             out,
             modules: Vec::new(),
@@ -142,7 +155,7 @@ impl<W: Write> Vm<W> {
             frames: Vec::new(),
             loops: Vec::new(),
             base_dir: PathBuf::new(),
-            explain: false,
+            queries: Queries::Run,
             screen: None,
             own_scalars: true,
             args: Rc::new([]),
@@ -215,11 +228,9 @@ impl<W: Write> Vm<W> {
         self.screen = Some(width);
     }
 
-    /// In explain mode, the plan of a query is printed where the program would run it to print
-    /// a table or to write one. A query whose result the program goes on with still runs, since
-    /// what comes next depends on it.
-    pub fn set_explain(&mut self, explain: bool) {
-        self.explain = explain;
+    /// Sets what becomes of the queries of the program.
+    pub fn set_queries(&mut self, queries: Queries) {
+        self.queries = queries;
     }
 
     /// Compiles a checked module, whose functions and globals join the session, and returns
@@ -704,7 +715,10 @@ impl<W: Write> Vm<W> {
                 }
                 Op::Builtin(builtin, args) => {
                     let args = self.pop_many(args);
-                    let result = self.builtin(&frame, builtin, args)?;
+                    let result = match self.queries {
+                        Queries::Time => self.timed_builtin(&frame, builtin, args)?,
+                        _ => self.builtin(&frame, builtin, args)?,
+                    };
                     self.stack.push(result);
                 }
                 Op::Scalar(index) => {
@@ -784,7 +798,7 @@ impl<W: Write> Vm<W> {
     /// In explain mode this is a query whose result the program goes on with, which has to run
     /// then too. Its plan is printed first.
     fn before_query(&mut self, frame: &Frame, plan: &Arc<Plan>) -> Result<()> {
-        if self.explain {
+        if self.queries == Queries::Explain {
             let text = explanation(plan);
             self.write(frame, &text)?;
         }
@@ -814,15 +828,36 @@ impl<W: Write> Vm<W> {
         if let Plan::Group { .. } = &**plan {
             return Ok("<grouped table; call agg(...) on it to get rows>\n".to_string());
         }
-        if self.explain {
+        if self.queries == Queries::Explain {
             return Ok(explanation(plan));
         }
         self.before_query(frame, plan)?;
         let width = self.screen.and_then(|width| width());
-        match biggo_exec::format_table(plan, rows, decimals, width) {
+        let format = || biggo_exec::format_table(plan, rows, decimals, width);
+        let shown = match self.queries {
+            Queries::Time => {
+                let (shown, timings) = biggo_exec::timed(format);
+                shown.map(|_| timings_text(&timings))
+            }
+            _ => format(),
+        };
+        match shown {
             Ok(text) => Ok(text),
             Err(err) => self.refuse(frame, err),
         }
+    }
+
+    /// Calls a built-in function, and prints how long the queries took that it ran.
+    fn timed_builtin(
+        &mut self,
+        frame: &Frame,
+        builtin: Builtin,
+        args: Vec<Value>,
+    ) -> Result<Value> {
+        let (result, timings) = biggo_exec::timed(|| self.builtin(frame, builtin, args));
+        let result = result?;
+        self.write(frame, &timings_text(&timings))?;
+        Ok(result)
     }
 
     /// How many decimals a call wants numbers to be shown with, if it says so.
@@ -1009,7 +1044,7 @@ impl<W: Write> Vm<W> {
             | Builtin::WriteHtml
             | Builtin::WriteSqlite => {
                 let (plan, path) = (table(0), path(1));
-                if self.explain {
+                if self.queries == Queries::Explain {
                     let text = explanation(&plan);
                     self.write(frame, &text)?;
                     return Ok(Value::Unit);
@@ -1075,7 +1110,7 @@ impl<W: Write> Vm<W> {
                 }
             }
             Builtin::WriteText => {
-                if self.explain {
+                if self.queries == Queries::Explain {
                     return Ok(Value::Unit);
                 }
                 let (written, shown) = (text(0), text(1));
@@ -1188,7 +1223,7 @@ impl<W: Write> Vm<W> {
             }
             Builtin::AssertUnique | Builtin::AssertNoNulls => {
                 let found = table(1);
-                if self.explain {
+                if self.queries == Queries::Explain {
                     let text = explanation(&found);
                     self.write(frame, &text)?;
                     return Ok(args[0].clone());
@@ -1326,7 +1361,7 @@ impl<W: Write> Vm<W> {
             Builtin::AssertEq => {
                 if let (Value::Table(left), Value::Table(right)) = (&args[0], &args[1]) {
                     // In explain mode, a query runs only for what the program does next.
-                    if !self.explain {
+                    if self.queries != Queries::Explain {
                         self.same_tables(frame, left, right)?;
                     }
                     return Ok(Value::Unit);
@@ -1389,6 +1424,11 @@ fn explanation(plan: &Arc<Plan>) -> String {
         indent(plan),
         indent(&optimized)
     )
+}
+
+/// Queries as they ran, each with the time and the rows of its steps.
+fn timings_text(timings: &[biggo_exec::Timings]) -> String {
+    timings.iter().map(|query| format!("{query}\n")).collect()
 }
 
 fn indent(plan: &Plan) -> String {

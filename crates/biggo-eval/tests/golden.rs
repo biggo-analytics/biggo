@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use biggo_eval::{Outcome, Session};
+use biggo_eval::{Outcome, Queries, Session};
 use biggo_syntax::ast::{StmtKind, TypeExpr, TypeKind};
 use biggo_syntax::{Interner, shown_path};
 
@@ -33,7 +33,10 @@ fn run(path: &Path, source: &str, explain: bool) -> String {
     // Paths in a program are relative to the program's own directory.
     let folder = path.parent().unwrap();
     session.vm().set_base_dir(folder);
-    session.vm().set_explain(explain);
+    session.vm().set_queries(match explain {
+        true => Queries::Explain,
+        false => Queries::Run,
+    });
     let result = session.run(&name, source, Outcome::Unused);
     let mut output = String::from_utf8(std::mem::take(session.vm().output())).unwrap();
     if let Err(failure) = result {

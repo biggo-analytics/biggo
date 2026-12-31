@@ -40,13 +40,13 @@ bytecode ── VM ──► values (int, string, list, record, closure, ...)
 | Crate | Role | Approximate size |
 | --- | --- | --- |
 | `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 5,400 lines |
-| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 14,400 |
+| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 14,900 |
 | `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 7,200 |
-| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 23,400 |
-| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 5,600 |
+| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 23,600 |
+| `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 5,900 |
 | `biggo-fmt` | formatter | 1,000 |
-| `biggo-lsp` | language server | 900 |
-| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,900 |
+| `biggo-lsp` | language server | 2,400 |
+| `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 2,100 |
 
 Dependencies go one way: `syntax` ← `plan` ← `types` ← `eval` → `exec`. `biggo-types` knows nothing
 about the engine (only the shape of a plan), and `biggo-exec` knows nothing about the language (it
@@ -187,7 +187,8 @@ at fixed positions counted from the base of the frame.
   Nothing has run yet.
 - **Built-in functions that run a query** (`print`, `write_*`, `count`, `to_rows`, ...) call into
   `biggo-exec`. Under `biggo explain` they print the plan first, and only those run whose result the
-  program goes on with.
+  program goes on with. With `--timings` they all run, and print what `timings.rs` in `biggo-exec`
+  noted of each step: `execute`, which starts the steps, hands every one to `timings::step`.
 - The call stack can be 100,000 frames deep.
 
 `Session` (`lib.rs`) ties everything together for one piece of source: parse → parse and type check
@@ -368,7 +369,18 @@ branches are evaluated and then one is selected, which is faster.
   version that a newer one has overtaken is skipped). It answers a hover request from an `Index` of
   the file (`uses.rs`), which `Checker::index` makes when the first one comes, also for a file with
   errors: the type of every expression, and for every name where it is declared, in this file or in
-  another. What the reference says about the built-in functions comes from `biggo-cli`.
+  another. What the reference says about the built-in functions comes from `biggo-cli`. The same
+  index answers what a name leads to, and what the steps of a pipeline give (`hints.rs`).
+- The check of a call ends at the first **mistake** in it, so what the other arguments name is
+  looked at afterwards (`broken.rs`), as columns or as values, by what the function called does with
+  them. Where the table is not known, a name may be a column that nobody sees, and is not `sure`
+  (`Use`).
+- For the **references** of a name the server makes an index of every program that imports the file
+  with the declaration (`Workspace::users_of`). A file is the same one however its path is written,
+  and one that is not open is read again when its `Stamp` is another (`biggo-eval/src/files.rs`). To
+  **rename**, the server also makes an index of each program as it would be, and refuses unless
+  every name still leads to the same declaration and every expression has the type that it had
+  (`allow` in `names.rs`). So the rules for what hides what are in the checker alone.
 - For a **completion** the text usually does not parse, so the server analyzes a copy of it: a name
   stands at the cursor, and the brackets and statements that are open there are closed. The checker
   runs on that copy (`Checker::names_at`) and, when it comes to the name at the cursor, notes what
@@ -392,17 +404,21 @@ branches are evaluated and then one is selected, which is faster.
 | optimizer | `biggo-eval/tests/pipelines.rs` | pipelines made at random give what the same pipelines give with `collect` after every step, and never an error that those do not |
 | sources | `biggo-eval/tests/sources.rs` | the same text or number is read the same from CSV, JSON, Parquet, Excel and SQLite, as each type |
 | many tables | `biggo-cli/tests/tpch.rs` | the 22 queries of `bench/tpch`, on 1 and on 7 threads, have the recorded answers; `bench/tpch/check.py` compares those with DuckDB |
+| mistakes | `biggo-eval/tests/mistakes.rs` | with a mistake put into it at random, a program tells an editor of its other names what it told before, or that this is not certain |
 | damaged files | `biggo-eval/tests/damaged.rs` | files of every format with a part of them changed, cut out or doubled give rows or an error, never a crash; a sheet is written into a damaged workbook, or the file stays as it was |
 | formatter | `biggo-fmt/tests` | formatting does not change the meaning, and formatting again gives the same result, for every example file |
-| docs | `biggo-cli/tests/docs.rs` | every program in the docs runs, and the output shown matches the real output |
+| docs | `biggo-cli/tests/docs.rs` | every program in the docs runs, those in a table column headed `biggo` too, and the output shown matches the real output |
 | consistency | `biggo-types/tests/in_sync.rs` | every built-in function is in the editor grammar and in the reference |
 | CLI | `biggo-cli/tests/cli.rs` | real commands through real processes: run, repl, fmt, test, build, lsp |
+| language server | `biggo-lsp/tests/session` | what an editor asks for, over messages as an editor sends them |
+| editors | `editors/vscode/test`, `editors/try.py` | the extension in VS Code, and the settings of [Tools](07-tools.md#other-editors) in Neovim and Helix |
 
 ```sh
 cargo test                      # everything
 BIGGO_BLESS=1 cargo test        # rewrite the golden files and the output in the docs to match current behavior
 BIGGO_PIPELINES=20000 cargo test --test pipelines   # more random pipelines, after a change to the optimizer or the engine
 BIGGO_DAMAGED=20000 cargo test --test damaged       # more damaged files, after a change to a reader
+BIGGO_MISTAKES=600 cargo test --test mistakes       # more mistakes, after a change to what a name stands for
 cargo clippy --all-targets      # lint
 cargo fmt                       # format the Rust code
 ```
@@ -413,12 +429,20 @@ the new behavior is correct.
 **CI** (`.github/workflows/ci.yml`) runs all tests for every pull request and every change of `main`, on
 Linux, macOS and Windows, with the newest stable Rust, whose lints may be newer than yours. It also
 
-- compares 20,000 random pipelines, and reads and writes 5,000 damaged files of each kind;
+- compares 20,000 random pipelines, reads and writes 5,000 damaged files of each kind, and puts 300
+  mistakes into each program;
 - reads and writes a real PostgreSQL and a real MySQL server. The tests for that do nothing unless
   `BIGGO_TEST_POSTGRES` and `BIGGO_TEST_MYSQL` hold the address of one;
 - looks for known holes in the libraries that `Cargo.lock` names (`cargo deny check advisories`), once a
   week too. `deny.toml` holds the notices that are let through, and why;
-- checks the formatting, runs clippy, and sees that the editor grammar has every built-in function.
+- checks the formatting, runs clippy, and sees that the editor grammar has every built-in function;
+- opens VS Code, Neovim and Helix, and asks each for errors, definitions, hints and new names.
+
+**A release** (`.github/workflows/release.yml`) is made by pushing a tag such as `v0.3.0`. It has to be the
+`version` in `Cargo.toml`, and `CHANGELOG.md` needs a section for it, which becomes the text of the
+release. The executables of five systems and the extension for VS Code are built and published with their
+checksums. Then `.github/formula.py` writes the Homebrew formula, which goes to `main`, and
+`.github/workflows/homebrew.yml` installs from it.
 
 ## Where the engine is going
 

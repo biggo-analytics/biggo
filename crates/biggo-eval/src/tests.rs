@@ -1,4 +1,4 @@
-use crate::{Failure, Outcome, Session};
+use crate::{Failure, Outcome, Queries, Session};
 
 struct Repl(Session<Vec<u8>>);
 
@@ -941,8 +941,7 @@ fn datetimes_and_durations() {
 }
 
 fn provide(repl: &mut Repl, path: &str, source: &str) {
-    repl.0
-        .provide(std::path::Path::new(path), source.to_string());
+    repl.0.provide(std::path::Path::new(path), source);
 }
 
 #[test]
@@ -1510,7 +1509,7 @@ fn scalar_functions_agree_with_the_engine() {
 fn optimized(program: &str) -> Vec<String> {
     let mut output = Vec::new();
     let mut session = Session::new(&mut output);
-    session.vm().set_explain(true);
+    session.vm().set_queries(Queries::Explain);
     let tables = r#"
         type Order = { id: int, product: int, qty: int, price: float }
         type Product = { product: int, name: string, tags: string }

@@ -2,6 +2,7 @@
 //! the REPL. The entries are the rows of the tables in `docs/06-builtins.md`, which is built
 //! into the executable, so the terminal and the documentation say the same thing.
 
+use biggo_lsp::Entry;
 use biggo_syntax::TokenKind;
 
 const REFERENCE: &str = include_str!("../../../docs/06-builtins.md");
@@ -110,25 +111,26 @@ fn plain(cell: &str) -> String {
     unlinked(cell).replace('`', "")
 }
 
-/// What the reference says about the built-in function `name`, in Markdown for an editor.
-pub fn markdown(name: &str) -> Option<String> {
+/// What the reference says about the built-in function `name`, for an editor.
+pub fn entries(name: &str) -> Vec<Entry> {
     let rows = rows().filter(|(section, _, row)| {
         *section != SYNTAX && names(&row[0]).any(|found| found == name)
     });
     let entries = rows.map(|(_, headings, row)| {
-        let forms: Vec<&str> = row[0].split('`').skip(1).step_by(2).collect();
-        let mut text = format!("```biggo\n{}\n```", forms.join("\n"));
-        for (heading, cell) in headings.iter().zip(&row).skip(1) {
+        let forms = row[0].split('`').skip(1).step_by(2);
+        let meaning = headings.iter().zip(&row).skip(1).map(|(heading, cell)| {
             let cell = unlinked(cell);
             match heading.as_str() {
-                "Takes" | "Returns" => text.push_str(&format!("\n\n{heading}: {cell}")),
-                _ => text.push_str(&format!("\n\n{cell}")),
+                "Takes" | "Returns" => format!("{heading}: {cell}"),
+                _ => cell,
             }
+        });
+        Entry {
+            forms: forms.map(str::to_string).collect(),
+            meaning: meaning.collect::<Vec<_>>().join("\n\n"),
         }
-        text
     });
-    let entries: Vec<String> = entries.collect();
-    (!entries.is_empty()).then(|| entries.join("\n\n---\n\n"))
+    entries.collect()
 }
 
 /// What the reference says about the built-in function `name`, or about a keyword or an
@@ -281,19 +283,29 @@ mod tests {
     }
 
     #[test]
-    fn an_editor_gets_markdown() {
-        let entry = markdown("split_part").unwrap();
-        assert!(
-            entry.starts_with("```biggo\nsplit_part("),
-            "a block of code first: {entry}"
-        );
+    fn an_editor_gets_the_forms_and_the_meaning() {
+        let forms = ["substring(s, start)", "substring(s, start, length)"];
+        let entry = &entries("substring")[0];
+        assert_eq!(entry.forms, forms);
+        assert!(entry.meaning.starts_with("Returns: `string`\n\nThe part"));
+        // A row for each of its meanings, which can describe other functions with it.
+        let forms: Vec<_> = entries("trim")
+            .into_iter()
+            .map(|entry| entry.forms)
+            .collect();
+        assert_eq!(forms.len(), 2);
+        assert_eq!(forms[0], ["trim(s)", "trim_left(s)", "trim_right(s)"]);
         // No link leads anywhere from an editor.
         for name in biggo_types::builtin_names() {
-            let entry = markdown(name).unwrap();
-            assert!(!entry.contains("](") && !entry.contains("\\|"), "{entry}");
+            let entries = entries(name);
+            assert!(!entries.is_empty(), "{name}");
+            for Entry { forms, meaning } in entries {
+                assert!(!forms.is_empty() && !meaning.contains("]("), "{meaning}");
+                assert!(!meaning.contains("\\|"), "{meaning}");
+            }
         }
-        assert_eq!(markdown("match"), None);
-        assert_eq!(markdown("nonesuch"), None);
+        assert!(entries("match").is_empty());
+        assert!(entries("nonesuch").is_empty());
     }
 
     #[test]

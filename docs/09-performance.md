@@ -200,7 +200,7 @@ At size 1, which is 6 million lines of orders in Parquet files:
 - The parts that are still single-threaded are the final merge of an aggregate with few groups, and
   building the hash table of a join.
 
-Set the number of threads with `RAYON_NUM_THREADS=n`.
+Set the number of threads with `--threads n`, or with the variable `RAYON_NUM_THREADS=n`.
 
 ## Virtual machine
 
@@ -287,6 +287,10 @@ What changed:
 - **Results a batch at a time**: a sort, a window and a join hold each row once, and Excel files,
   reports and `assert_eq` go through a table instead of building all of it.
 
+0.4.0 takes as long as 0.3.0 for these queries and for the programs of the VM: run in turns, they differ
+by 3% at most. It writes CSV and JSON on all cores, and reads a JSON file that is one array on all cores
+too: 114 MB in 0.12 seconds, instead of 0.23.
+
 ## Slow spots and limitations
 
 - **Parquet is 2.7–2.9 times slower than DuckDB and Polars** (q5): the file has each text once, in a
@@ -324,7 +328,8 @@ What changed:
   `decimal` is slower at multiplication and division, but on CSV the difference is barely visible.
 - **Otherwise you do not need to `select` for speed.** The optimizer already removes unused columns,
   and for the same reason you do not need to move `where` up to the start of the pipeline.
-- See what the engine does with `biggo explain file.bgo`.
+- See what the engine does with `biggo explain file.bgo`, and
+  [where the time goes](07-tools.md#where-the-time-goes) with `biggo explain --timings file.bgo`.
 
 ## Reproducing the results
 

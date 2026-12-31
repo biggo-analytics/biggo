@@ -1,0 +1,33 @@
+name: A mistake
+description: biggo gives a wrong result, stops when it should not, or says something that is not so
+body:
+  - type: textarea
+    id: program
+    attributes:
+      label: The program
+      description: As short as it can be. Data that is made up, in `from_rows([...])`, lets others run it.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: printed
+    attributes:
+      label: What biggo prints
+      description: The whole of it, with the error if there is one.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version and system
+      description: What `biggo version` prints, and the system it runs on.
+      placeholder: biggo 0.4.0, macOS 15 on Apple silicon
+    validations:
+      required: true

@@ -177,6 +177,34 @@ fn rejects_bad_usage() {
         "{stderr}"
     );
     assert_eq!(code, Some(2));
+    let options: [(&[&str], &str); 5] = [
+        (
+            &["run", "--thread", "2", "a.bgo"],
+            "run: unknown option `--thread`; there is --threads",
+        ),
+        (
+            &["explain", "--threads", "none", "a.bgo"],
+            "explain: `--threads` needs a number of threads from 1 to 1024 after it",
+        ),
+        (
+            &["run", "--timings", "a.bgo"],
+            "run: unknown option `--timings`; there is --threads",
+        ),
+        (
+            &["check", "--format", "xml", "a.bgo"],
+            "check: `--format` can only be `json`, not `xml`",
+        ),
+        (
+            &["test", "--jobs"],
+            "test: `--jobs` needs a number after it",
+        ),
+    ];
+    for (args, message) in options {
+        let (_, stderr, code) = biggo(args, "");
+        let expected = format!("biggo {message}\n\nusage: ");
+        assert!(stderr.starts_with(&expected), "{stderr}");
+        assert_eq!(code, Some(2));
+    }
     let known = [
         ("chek", "did you mean `check`?"),
         (
@@ -257,6 +285,70 @@ fn explain_prints_plans_without_running() {
         (stdout, stderr.as_str(), code),
         (snapshot("testdata/sales.plan"), "", Some(0))
     );
+}
+
+/// `text` with the word `time` for each time in it, such as `1.4 ms`.
+fn without_times(text: &str) -> String {
+    let time = regex::Regex::new(r"[\d,]+(\.\d)? m?s\b").unwrap();
+    time.replace_all(text, "time").into_owned()
+}
+
+#[test]
+fn explain_shows_how_long_each_step_took() {
+    let dir = scratch("timings");
+    let mut data = String::from("region,qty\n");
+    for row in 0..1500 {
+        data.push_str(&format!("{},{row}\n", ["north", "south"][row % 2]));
+    }
+    std::fs::write(dir.join("sales.csv"), data).unwrap();
+    let program = r#"
+type Sale = { region: string, qty: int }
+let sales = read_csv<Sale>("sales.csv")
+print("by region:", sales |> where(qty > 9) |> group(region) |> agg(units = sum(qty)))
+print(count(sales))
+let halves = union(sales |> where(qty < 750), sales |> where(qty >= 750))
+write_csv(halves |> join(sales |> select(qty), on = [qty]) |> take(3), "first.csv")
+"#;
+    std::fs::write(dir.join("report.bgo"), program).unwrap();
+    let args = ["explain", "--timings", "--threads", "3", "report.bgo"];
+    let (stdout, stderr, code) = biggo_in(&dir, &args, "");
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    // The times take as much room as the longest of them.
+    let blanks = regex::Regex::new(" +time").unwrap();
+    let stdout = without_times(&stdout);
+    assert_eq!(
+        blanks.replace_all(&stdout, " time"),
+        "\
+by region:
+ran in time on 3 threads:
+   rows time
+ time  Output
+      2 time    Limit: take 51
+      2 time      Aggregate: by region; units = sum(qty)
+  1,490 time        Scan csv \"sales.csv\": region, qty where qty > 9
+
+ran in time on 3 threads:
+   rows time
+ time  Output
+      1 time    Aggregate: count = count()
+  1,500 time      Scan csv \"sales.csv\": no columns
+
+1500
+ran in time on 3 threads:
+   rows time
+ time  Output
+      3 time    Limit: take 3
+    750 time      Join inner: qty == qty
+  1,500 time        Union
+    750 time          Scan csv \"sales.csv\": region, qty where qty < 750
+    750 time          Scan csv \"sales.csv\": region, qty where qty >= 750
+  1,500 time        Scan csv \"sales.csv\": qty
+
+"
+    );
+    // The program really runs.
+    let first = std::fs::read_to_string(dir.join("first.csv")).unwrap();
+    assert_eq!(first.lines().count(), 4, "{first}");
 }
 
 #[test]
@@ -417,6 +509,30 @@ fn check_reports_type_errors() {
         biggo(&["check", "testdata/sales.bgo"], ""),
         (String::new(), String::new(), Some(0))
     );
+}
+
+#[test]
+fn check_prints_errors_for_other_programs() {
+    let dir = scratch("check-json");
+    let main = "import \"lib.bgo\"\nlet น = [\n  1 + \"a\"]\nprint(น, lib.on)\n";
+    std::fs::write(dir.join("main.bgo"), main).unwrap();
+    std::fs::write(dir.join("lib.bgo"), "let one = 1\n").unwrap();
+    std::fs::write(dir.join("open.bgo"), "print(1").unwrap();
+    std::fs::write(dir.join("text.bgo"), [0xff, 0xfe]).unwrap();
+    let args = ["check", "--format", "json"];
+    let files = ["main.bgo", "lib.bgo", "open.bgo", "text.bgo"];
+    let (stdout, stderr, code) = biggo_in(&dir, &[&args[..], &files[..]].concat(), "");
+    assert_eq!((stderr.as_str(), code), ("", Some(1)));
+    let advice = r#"`f\"{a} {b}\"` puts values of any type into one string, and `to_int(s)` and `to_float(s)` make a number of a string"#;
+    let expected = [
+        format!(
+            r#"{{"file":"main.bgo","line":3,"column":3,"end_line":3,"end_column":10,"message":"cannot apply `+` to int and string; {advice}","notes":[]}}"#
+        ),
+        r#"{"file":"main.bgo","line":4,"column":10,"end_line":4,"end_column":13,"message":"undefined name `lib`","notes":[]}"#.to_string(),
+        r#"{"file":"open.bgo","line":1,"column":6,"end_line":1,"end_column":7,"message":"this `(` is never closed","notes":[]}"#.to_string(),
+        r#"{"file":"text.bgo","message":"cannot read text.bgo: stream did not contain valid UTF-8"}"#.to_string(),
+    ];
+    assert_eq!(stdout.lines().collect::<Vec<_>>(), expected);
 }
 
 #[test]
@@ -644,14 +760,14 @@ fn lsp_answers_an_editor() {
 fn test_runs_test_functions_and_reports_failures() {
     let (stdout, stderr, code) = biggo(&["test", "testdata/tests"], "");
     assert_eq!(
-        stdout,
+        without_times(&stdout),
         "\
-ok    testdata/tests/math_test.bgo::test_square
-ok    testdata/tests/math_test.bgo::test_units
-ok    testdata/tests/math_test.bgo::test_tables
-ok    testdata/tests/script_test.bgo
+ok    testdata/tests/math_test.bgo::test_square (time)
+ok    testdata/tests/math_test.bgo::test_units (time)
+ok    testdata/tests/math_test.bgo::test_tables (time)
+ok    testdata/tests/script_test.bgo (time)
 
-4 passed, 0 failed
+4 passed, 0 failed in time
 "
     );
     assert_eq!((stderr.as_str(), code), ("", Some(0)));
@@ -659,10 +775,10 @@ ok    testdata/tests/script_test.bgo
     // A failure shows the error and what the test printed; the other tests still run.
     let (stdout, _, code) = biggo(&["test", "testdata/tests_failing"], "");
     assert_eq!(
-        stdout,
+        without_times(&stdout),
         "\
-ok    testdata/tests_failing/broken_test.bgo::test_passes
-FAIL  testdata/tests_failing/broken_test.bgo::test_fails
+ok    testdata/tests_failing/broken_test.bgo::test_passes (time)
+FAIL  testdata/tests_failing/broken_test.bgo::test_fails (time)
       error: assertion failed: the values differ
         left:  2
         right: 3
@@ -674,7 +790,7 @@ FAIL  testdata/tests_failing/broken_test.bgo::test_fails
       checking the sum
 FAIL  testdata/tests_failing/broken_test.bgo::test_needs_argument
       a test function takes no parameters
-FAIL  testdata/tests_failing/script_test.bgo
+FAIL  testdata/tests_failing/script_test.bgo (time)
       error: assertion failed: checked at the top level
        --> testdata/tests_failing/script_test.bgo:3:1
         |
@@ -683,14 +799,15 @@ FAIL  testdata/tests_failing/script_test.bgo
       output:
       loading
 
-1 passed, 3 failed
+1 passed, 3 failed in time
 "
     );
     assert_eq!(code, Some(1));
 
     // One file can be named, and a path that does not exist is a mistake in the command.
     let (stdout, _, code) = biggo(&["test", "testdata/tests/script_test.bgo"], "");
-    assert!(stdout.ends_with("1 passed, 0 failed\n"), "{stdout}");
+    let stdout = without_times(&stdout);
+    assert!(stdout.ends_with("1 passed, 0 failed in time\n"), "{stdout}");
     assert_eq!(code, Some(0));
     let (_, stderr, code) = biggo(&["test", "testdata/nowhere"], "");
     assert_eq!(
@@ -698,6 +815,57 @@ FAIL  testdata/tests_failing/script_test.bgo
         "biggo test: there is no file or directory `testdata/nowhere`\n"
     );
     assert_eq!(code, Some(2));
+}
+
+#[test]
+fn test_runs_the_tests_that_are_asked_for() {
+    let filtered = |text: &str| biggo(&["test", "testdata/tests", "--filter", text], "");
+    let (stdout, stderr, code) = filtered("_units");
+    assert_eq!(
+        without_times(&stdout),
+        "\
+ok    testdata/tests/math_test.bgo::test_units (time)
+
+1 passed, 0 failed, 3 left out in time
+"
+    );
+    assert_eq!((stderr.as_str(), code), ("", Some(0)));
+    let (stdout, _, _) = filtered("script_test");
+    assert!(stdout.starts_with("ok    testdata/tests/script_test.bgo ("));
+    assert!(stdout.contains("\n1 passed, 0 failed, 3 left out in "));
+    // Nothing to run is no success: the name may have been changed since.
+    let (stdout, _, code) = filtered("test_nothing");
+    assert_eq!(
+        stdout,
+        "no test has `test_nothing` in its name or that of its file\n"
+    );
+    assert_eq!(code, Some(1));
+}
+
+#[test]
+fn test_reports_files_in_order_however_many_run() {
+    let dir = scratch("test-jobs");
+    for file in 0..12 {
+        // The first files take longest.
+        let source = format!(
+            "fn test_sum() {{\n  print(\"in file {file}\")\n  \
+             assert(fold(range(0, {}), 0, fn(sum, i) {{ sum + i }}) != 10)\n}}\n\
+             fn test_quick() {{ assert(true) }}\n",
+            if file == 7 { 5 } else { 20_000 * (12 - file) }
+        );
+        std::fs::write(dir.join(format!("f{file:02}_test.bgo")), source).unwrap();
+    }
+    let run = |args: &[&str]| {
+        let (stdout, stderr, code) = biggo_in(&dir, &[&["test"], args].concat(), "");
+        assert_eq!((stderr.as_str(), code), ("", Some(1)));
+        without_times(&stdout)
+    };
+    let one = run(&[]);
+    assert!(one.contains("FAIL  f07_test.bgo::test_sum (time)"), "{one}");
+    assert!(one.contains("      output:\n      in file 7\n"), "{one}");
+    assert!(one.ends_with("\n23 passed, 1 failed in time\n"), "{one}");
+    assert_eq!(run(&["--jobs", "4"]), one);
+    assert_eq!(run(&["--jobs", "100", "--threads", "2"]), one);
 }
 
 #[test]

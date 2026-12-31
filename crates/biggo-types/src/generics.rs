@@ -371,11 +371,14 @@ impl Cx<'_> {
         let declared = declaration(&input, stmt);
         let errors = self.error_count();
         let mark = self.checker.mark();
+        let function = self.checker.function_count() as u32;
+        let noted = self.uses.as_ref().map_or(0, Vec::len);
         self.with_unknown(declared.names, |cx| {
             let function = cx.add_function(signature);
             cx.function_body(function, &declared.takes(), declared.body, None);
         });
         // This one is no function that the program has: its types are not known.
+        self.note_types(noted, function);
         self.checker.rewind(mark);
         self.functions
             .truncate(self.checker.function_count() - self.first_function as usize);
@@ -438,18 +441,16 @@ impl Cx<'_> {
             ast::Expr::Field { base, name } => {
                 let at = self.ast.span(*base);
                 self.note_reach(at, Place::Expr);
-                if let ast::Expr::Name(module) = self.ast.expr(*base) {
-                    self.note_name(at, *module);
-                }
                 if let ast::Expr::Name(module) = self.ast.expr(*base)
                     && let Some(names) = self.module_named(*module)
                 {
+                    self.note_module(at, *module);
                     self.offer_member(&names, *name);
                 }
             }
             ast::Expr::Name(name) => {
                 self.note_reach(self.ast.span(id), place);
-                self.note_name(self.ast.span(id), *name);
+                self.note_function(self.ast.span(id), *name);
             }
             _ => {}
         }

@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use biggo_plan::Schema;
 use biggo_syntax::ast::{self, ExprId, Ident, StmtKind, UnaryOp};
-use biggo_syntax::{Interner, Name, Span, Symbol};
+use biggo_syntax::{Diagnostic, Interner, Name, Span, Symbol};
 
-use crate::check::{Call, Checker, Cx, Input, NameKind, Top};
+use crate::check::{Call, Checker, Cx, Input, NameKind, Top, excludes_column};
 use crate::hir::ExprKind;
 use crate::modules::Modules;
 use crate::ty::Type;
@@ -27,8 +27,8 @@ pub(crate) enum Meaning {
     Value(Type),
     /// A function by its number. What it returns may not be known yet.
     Function(u32),
-    /// The same for one with names for types.
-    Generic,
+    /// One that has no number, or none any more, by its type.
+    Unnumbered(Type),
     Type(Type),
     Module,
 }
@@ -37,11 +37,15 @@ pub(crate) struct Noted {
     name: Ident,
     site: Option<Site>,
     meaning: Meaning,
+    /// Whether it stands for nothing else, whatever columns the table at hand turns out to have.
+    sure: bool,
 }
 
 /// What an editor asks of a module: the type of each expression, and what each name stands for.
 pub struct Index {
     pub input: Arc<Input>,
+    /// What is wrong with it, in the order of the text.
+    pub errors: Vec<Diagnostic>,
     /// Indexed by `ExprId::index`; `Type::Error` where an error hides the type.
     pub types: Vec<Option<Type>>,
     /// In the order of the text.
@@ -57,6 +61,9 @@ pub struct Use {
     ty: Option<Type>,
     /// Where it is declared. A column is not declared anywhere.
     pub declared: Option<Declared>,
+    /// Whether it does stand for that. If not, it may be a column: the table that it is about is
+    /// not known, for it is that of a function with names for types, or a mistake hides it.
+    pub sure: bool,
 }
 
 /// Where a name is declared.
@@ -97,6 +104,44 @@ impl Declared {
             StmtKind::Let { name, .. } | StmtKind::Type { name, .. } => here(name),
             StmtKind::Import { alias, .. } => alias.as_ref().is_some_and(here),
             StmtKind::Expr(_) => false,
+        })
+    }
+
+    /// The names of the parameters, if `stmt` of the file declares a function or a variable that
+    /// is one.
+    fn parameters(&self, stmt: &ast::Stmt) -> Vec<Ident> {
+        match &stmt.kind {
+            StmtKind::Fn { params, .. } => params.iter().map(|param| param.name).collect(),
+            StmtKind::Let { value, .. } => match self.input.ast.expr(*value) {
+                ast::Expr::Lambda { params, .. } => params.iter().map(|param| param.name).collect(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// Where the function that is declared here has the parameter `name`.
+    fn parameter(&self, name: Symbol) -> Option<Declared> {
+        let mut parameters = self.parameters(self.stmt()?).into_iter();
+        let parameter = parameters.find(|parameter| parameter.name == name)?;
+        Some(Declared {
+            input: self.input.clone(),
+            span: parameter.span,
+        })
+    }
+
+    /// Whether other files can use it: it does not stand in a block, or in a function, unless it
+    /// is one of the parameters, which a call can name.
+    pub fn is_shared(&self) -> bool {
+        self.input.ast.stmts.iter().any(|stmt| {
+            let mut parameters = self.parameters(stmt).into_iter();
+            let own = match &stmt.kind {
+                StmtKind::Let { name, .. }
+                | StmtKind::Type { name, .. }
+                | StmtKind::Fn { name, .. } => name.span == self.span,
+                StmtKind::Import { .. } | StmtKind::Expr(_) => false,
+            };
+            own || parameters.any(|parameter| parameter.span == self.span)
         })
     }
 
@@ -167,6 +212,54 @@ impl Use {
     /// What the comment right above its declaration says.
     pub fn comment(&self) -> Option<String> {
         self.declared.as_ref().and_then(Declared::comment)
+    }
+
+    /// How it is called, if it is a function or a variable that holds one: the text before the
+    /// parameters, each parameter, and the text after them.
+    pub fn call(&self) -> Option<(String, Vec<String>, String)> {
+        let returns = |ty: &Type| match ty {
+            Type::Unit | Type::Error => ")".to_string(),
+            ty => format!(") -> {ty}"),
+        };
+        let name = Name(&self.name);
+        let function = match &self.ty {
+            Some(Type::Fn(function)) => Some(function),
+            _ => None,
+        };
+        if let Some(declared) = &self.declared
+            && let Some(stmt) = declared.stmt()
+            && let StmtKind::Fn {
+                type_params,
+                params,
+                ret,
+                ..
+            } = &stmt.kind
+        {
+            let input = &declared.input;
+            let ast = &input.ast;
+            let params = params.iter().map(|param| {
+                let end = param.default.map_or(param.ty.span, |value| ast.span(value));
+                input.written(param.name.span.to(end))
+            });
+            let types = type_params.iter().map(|name| input.written(name.span));
+            let types = types.collect::<Vec<_>>().join(", ");
+            let types = match types.is_empty() {
+                true => String::new(),
+                false => format!("<{types}>"),
+            };
+            let after = match (ret, function) {
+                (Some(ret), _) => format!(") -> {}", input.written(ret.span)),
+                (None, Some(function)) => returns(&function.ret),
+                (None, None) => ")".to_string(),
+            };
+            return Some((format!("{name}{types}("), params.collect(), after));
+        }
+        let function = function?;
+        let params = function.params.iter().map(|param| match &*param.text {
+            "" => param.ty.to_string(),
+            text => format!("{}: {}", Name(text), param.ty),
+        });
+        Some((format!("{name}("), params.collect(), returns(&function.ret)))
     }
 }
 
@@ -241,28 +334,38 @@ impl Input {
 }
 
 impl Checker {
-    /// What there is to know about each expression and each name of `input`. The module need not
-    /// pass, and the checker is left exactly as it was.
+    /// What there is to know about each expression and each name of `input`, a program that has
+    /// the `errors` already. The checker is left exactly as it was.
     pub fn index(
         &mut self,
         input: &Arc<Input>,
         interner: &mut Interner,
         modules: Modules,
+        mut errors: Vec<Diagnostic>,
     ) -> Index {
         let saved = self.mark();
         let mut cx = Cx::new(self, input, interner);
         cx.modules = modules;
+        cx.value_used = false;
         cx.uses = Some(Vec::new());
         cx.module();
+        errors.append(&mut cx.diags);
+        errors.sort_by_key(|error| error.span.start);
         let mut noted = cx.uses.take().unwrap_or_default();
         let types = std::mem::take(&mut cx.types);
         // What is checked twice is noted twice.
         noted.sort_by_key(|noted| noted.name.span.start);
         noted.dedup_by_key(|noted| noted.name.span);
-        let uses = noted.into_iter().map(|noted| cx.known(noted)).collect();
+        let passes = errors.is_empty();
+        let uses = noted.into_iter().map(|noted| cx.known(noted, passes));
+        let mut uses: Vec<Use> = uses.collect();
+        let arguments = cx.named_arguments(&uses);
+        uses.extend(arguments);
+        uses.sort_by_key(|name| name.span.start);
         self.rewind(saved);
         Index {
             input: input.clone(),
+            errors,
             types,
             uses,
         }
@@ -297,6 +400,7 @@ impl Checker {
                 input,
                 span: site.span,
             }),
+            sure: true,
         })
     }
 
@@ -305,7 +409,7 @@ impl Checker {
             Meaning::Column(ty) => (NameKind::Column, ty),
             Meaning::Value(ty) => (NameKind::Variable, ty),
             Meaning::Function(id) => (NameKind::Function, self.function_type(id)),
-            Meaning::Generic => (NameKind::Function, Type::Error),
+            Meaning::Unnumbered(ty) => (NameKind::Function, ty),
             Meaning::Type(ty) => (NameKind::Type, ty),
             Meaning::Module => (NameKind::Module, Type::Error),
         };
@@ -318,15 +422,22 @@ impl Top {
         match self {
             Top::Global(_, ty) => Meaning::Value(ty.clone()),
             Top::Function(id) => Meaning::Function(*id),
-            Top::Generic(_) => Meaning::Generic,
+            // It has a type for each call.
+            Top::Generic(_) => Meaning::Unnumbered(Type::Error),
             Top::Module(_) => Meaning::Module,
         }
     }
 }
 
 impl Cx<'_> {
-    /// What a name that was noted stands for, now that everything is known about the module.
-    fn known(&self, noted: Noted) -> Use {
+    /// What a name that was noted stands for, now that everything is known about the module,
+    /// and also whether it `passes`.
+    fn known(&self, noted: Noted, passes: bool) -> Use {
+        // If it does, no table there has a column with the name of such a variable.
+        let alone = match &noted.meaning {
+            Meaning::Value(ty) => passes && !ty.is_error() && excludes_column(ty),
+            _ => false,
+        };
         let (kind, ty) = self.checker.kind_and_type(noted.meaning);
         let declared = noted.site.map(|site| Declared {
             input: self.input_of(site).clone(),
@@ -338,6 +449,7 @@ impl Cx<'_> {
             kind,
             ty,
             declared,
+            sure: noted.sure || alone,
         }
     }
 
@@ -364,12 +476,29 @@ impl Cx<'_> {
 
     /// Notes what `name` stands for where it is written, if that is asked for.
     pub(crate) fn note(&mut self, name: Ident, site: Option<Site>, meaning: Meaning) {
+        self.note_as(name, site, meaning, true);
+    }
+
+    fn note_as(&mut self, name: Ident, site: Option<Site>, meaning: Meaning, sure: bool) {
         if let Some(uses) = &mut self.uses {
             uses.push(Noted {
                 name,
                 site,
                 meaning,
+                sure,
             });
+        }
+    }
+
+    /// Has the notes from the number `first` on do without the functions from the number
+    /// `function` on, which are about to be forgotten.
+    pub(crate) fn note_types(&mut self, first: usize, function: u32) {
+        for noted in self.uses.iter_mut().flat_map(|uses| &mut uses[first..]) {
+            if let Meaning::Function(id) = noted.meaning
+                && id >= function
+            {
+                noted.meaning = Meaning::Unnumbered(self.checker.function_type(id));
+            }
         }
     }
 
@@ -382,11 +511,34 @@ impl Cx<'_> {
 
     /// Notes what `name`, which is written at `span` as an expression, stands for.
     pub(crate) fn note_name(&mut self, span: Span, name: Symbol) {
-        if self.uses.is_none() {
-            return;
+        if self.uses.is_some() {
+            let column = match self.is_lost(name) {
+                true => Some(Type::Error),
+                false => self.column(name).map(|column| Type::from_col(column.ty)),
+            };
+            let guessed = self.columns.last().and_then(|scope| scope.guessed);
+            self.note_in_reach(span, name, column, guessed);
         }
-        let column = self.column(name);
+    }
+
+    /// The same for a function where it is called. No column is meant there, whatever its name.
+    pub(crate) fn note_function(&mut self, span: Span, name: Symbol) {
+        if self.uses.is_some() {
+            self.note_in_reach(span, name, None, None);
+        }
+    }
+
+    /// `column` is the type of the column that has the name here. In the expression `guessed`
+    /// there can be one that is not known.
+    fn note_in_reach(
+        &mut self,
+        span: Span,
+        name: Symbol,
+        column: Option<Type>,
+        guessed: Option<Span>,
+    ) {
         let mut found = None;
+        let mut sure = guessed.is_none();
         for frame in self.frames.iter().rev() {
             let mut locals = frame
                 .scopes
@@ -395,10 +547,12 @@ impl Cx<'_> {
                 .flat_map(|scope| scope.iter().rev());
             if let Some(local) = locals.find(|local| local.name == name) {
                 // The name that a pattern gives to a column can be its own.
-                let given = |column: &biggo_plan::Field| matches!(&local.read, ExprKind::Column(read) if *read == column.name);
-                if column.as_ref().is_none_or(given) {
+                let given =
+                    matches!(&local.read, ExprKind::Column(read) if *read == self.text(name));
+                if column.is_none() || given || local.ty.is_error() {
                     let site = Some(self.here(local.span));
                     found = Some((site, Meaning::Value(local.ty.clone())));
+                    sure |= guessed.is_some_and(|within| within.start <= local.span.start);
                 }
                 break;
             }
@@ -408,15 +562,62 @@ impl Cx<'_> {
             }
         }
         if let (None, Some(column)) = (&found, column) {
-            found = Some((None, Meaning::Column(Type::from_col(column.ty))));
+            found = Some((None, Meaning::Column(column)));
         }
         let found = found.or_else(|| {
             let entry = self.checker.scope.values.get(name)?;
             Some((Some(entry.site), entry.is.meaning()))
         });
         if let Some((site, meaning)) = found {
-            self.note(Ident { name, span }, site, meaning);
+            self.note_as(Ident { name, span }, site, meaning, sure);
         }
+    }
+
+    /// Notes that `name`, which is written at `span` before a `.`, stands for an imported file.
+    /// A column can have that name too.
+    pub(crate) fn note_module(&mut self, span: Span, name: Symbol) {
+        let entry = self.checker.scope.values.get(name);
+        let site = entry.map(|entry| entry.site);
+        self.note(Ident { name, span }, site, Meaning::Module);
+    }
+
+    /// The names before the arguments of calls that `uses` do not have yet: those of the
+    /// parameters of a function that is declared in a block, or is the value of a variable. All
+    /// that a call knows of it is the type.
+    fn named_arguments(&self, uses: &[Use]) -> Vec<Use> {
+        let at = |span: Span| {
+            let at = uses.binary_search_by_key(&span.start, |name| name.span.start);
+            at.ok().map(|at| &uses[at])
+        };
+        let ast = &self.input.ast;
+        let mut found = Vec::new();
+        for id in ast.expr_ids() {
+            let ast::Expr::Call { callee, args, .. } = ast.expr(id) else {
+                continue;
+            };
+            let names = args.iter().filter_map(|arg| arg.name);
+            for name in names.filter(|name| at(name.span).is_none()) {
+                let callee = match ast.expr(*callee) {
+                    // `shop.total(...)`, a function of a file.
+                    ast::Expr::Field { name, .. } => at(name.span),
+                    _ => at(ast.span(*callee)),
+                };
+                let function = callee.and_then(|callee| callee.declared.as_ref());
+                if let Some(parameter) = function.and_then(|it| it.parameter(name.name)) {
+                    let own = Arc::ptr_eq(&parameter.input, self.input);
+                    let known = at(parameter.span).filter(|_| own);
+                    found.push(Use {
+                        span: name.span,
+                        name: self.text(name.name),
+                        kind: NameKind::Variable,
+                        ty: known.and_then(|known| known.ty.clone()),
+                        declared: Some(parameter),
+                        sure: true,
+                    });
+                }
+            }
+        }
+        found
     }
 
     /// Notes which parameter of the function `id` the name before an argument is that of.
