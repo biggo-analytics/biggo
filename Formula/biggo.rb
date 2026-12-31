@@ -6,23 +6,23 @@ class Biggo < Formula
 
   on_macos do
     on_arm do
-      url "https://github.com/biggo-analytics/biggo/releases/download/v0.3.0/biggo-aarch64-apple-darwin.tar.gz"
-      sha256 "06cc73501c85f971ecebc2036945bd508b8f51603bdd981bdcc735c95b82b487"
+      url "https://github.com/biggo-analytics/biggo/releases/download/v0.4.0/biggo-aarch64-apple-darwin.tar.gz"
+      sha256 "5a72bae687a103e2aaafcad8d41def86f24976c0035d14bd1420ecd39db615b2"
     end
     on_intel do
-      url "https://github.com/biggo-analytics/biggo/releases/download/v0.3.0/biggo-x86_64-apple-darwin.tar.gz"
-      sha256 "a4be5cf2b96d0d7c13dc22d179b3a7e9752d0a3c6d125d66870d65f56d487a6d"
+      url "https://github.com/biggo-analytics/biggo/releases/download/v0.4.0/biggo-x86_64-apple-darwin.tar.gz"
+      sha256 "2a84548a8ad9fa2635c028fd79ad0a3d81d48823f9eb79ec2b9ae71f1cf3d2cd"
     end
   end
 
   on_linux do
     on_arm do
-      url "https://github.com/biggo-analytics/biggo/releases/download/v0.3.0/biggo-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "585cfaf80f705447384a17438c1924c992534496a61e6508e6493f0cc9d30b75"
+      url "https://github.com/biggo-analytics/biggo/releases/download/v0.4.0/biggo-aarch64-unknown-linux-gnu.tar.gz"
+      sha256 "4c13af0c326f07c47ac397d2bbea07d9892b17b59a51252db76a93b4f54862ad"
     end
     on_intel do
-      url "https://github.com/biggo-analytics/biggo/releases/download/v0.3.0/biggo-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "42400ab65a8e55a9ad7c46a2b9d65165fd583b4c0c297c37ce9d9c6720dbbae5"
+      url "https://github.com/biggo-analytics/biggo/releases/download/v0.4.0/biggo-x86_64-unknown-linux-gnu.tar.gz"
+      sha256 "809ff52921d70b4abdf76d89538a2bbff4ed39123e86842c292736c3b8131ca0"
     end
   end
 
