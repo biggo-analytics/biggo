@@ -724,7 +724,8 @@ the Parquet file.
 
 `read_json` reads files of JSON objects in either of two layouts: *JSON Lines* (NDJSON), with one
 object per line, and one array of objects, `[{...}, {...}]`. It tells them apart by the first
-character of the file. The example file [`data/events.json`](data/events.json):
+character of the file. Rows that stand [inside a list](#objects-and-lists-inside-them) of an object
+are read too. The example file [`data/events.json`](data/events.json):
 
 ```text
 {"id": 1, "kind": "click", "at": "2026-01-05T09:00:00", "cost": "0.25", "ok": true}
@@ -766,11 +767,8 @@ print(read_json<{ id: int, day: date, cost: decimal? }>("out/ok.json"))
   when the file has a field of nearly the same name, or none of those that are declared.
 - An empty text `""` is a value of a `string`, and null in a column of another type.
 - Fields that are not declared are skipped. Blank lines are skipped.
-- Values must be scalar values: a field that is a nested object or array cannot be read as a column.
-  If a file or a database has JSON as a text, [`json_get`](#json-inside-a-column) reads it. Nor are
-  the objects found that stand in a list inside another object, as in
-  `{"page": 1, "data": [{...}, {...}]}`: write that list to a file of its own first.
-- `write_json` writes one object per line. Fields that are null are omitted.
+- `write_json` writes one object per line, each with the names of the columns as its fields. Fields
+  that are null are omitted.
 
 A file that is one array, [`data/people.json`](data/people.json):
 
@@ -796,9 +794,82 @@ print(read_json<Person>("data/people.json") |> where(score > 5.0))
 +----+------+-------+------------+
 ```
 
-An array is cut into pieces between its objects and read on every core, like a file of lines. The
-places to cut are found by going through the text on one core, which a file of lines does not need,
-so a large array takes longer to read than the same objects with one on each line.
+An array is cut into pieces between its objects and read on every core, like a file of lines. To
+find the places to cut, its text is gone through once more, which a file of lines does not need, so
+a large array takes longer to read than the same objects with one on each line.
+
+### Objects and lists inside them
+
+The objects of a file often hold other objects, and lists. The example file
+[`data/orders.jsonl`](data/orders.jsonl):
+
+```text
+{"id": 1, "customer": {"name": "Ann", "city": "Phuket"}, "items": [{"sku": "tea", "qty": 2}, {"sku": "cup", "qty": 1}]}
+{"id": 2, "customer": {"name": "Bo"}, "tags": ["gift", "new"], "items": [{"sku": "tea", "qty": 5}]}
+{"id": 3, "customer": {"name": "Cy", "city": "Krabi"}, "tags": [], "items": []}
+```
+
+The name of a column can be the path to its value, written between backquotes as every name that is
+no plain word. With `rows`, the rows are the objects in a list, and a path that begins with `$`
+starts at the object that the list is in:
+
+```biggo
+type Order = { id: int, `customer.name`: string, `customer.city`: string?, tags: string? }
+print(read_json<Order>("data/orders.jsonl"))
+
+type Item = { `$.id`: int, sku: string, qty: int }
+let items = read_json<Item>("data/orders.jsonl", rows = "items") |> rename(order = `$.id`)
+print(items)
+```
+
+```text output
++----+---------------+---------------+-----------------+
+| id | customer.name | customer.city | tags            |
++----+---------------+---------------+-----------------+
+|  1 | Ann           | Phuket        | null            |
+|  2 | Bo            | null          | ["gift", "new"] |
+|  3 | Cy            | Krabi         | []              |
++----+---------------+---------------+-----------------+
++-------+-----+-----+
+| order | sku | qty |
++-------+-----+-----+
+|     1 | tea |   2 |
+|     1 | cup |   1 |
+|     2 | tea |   5 |
++-------+-----+-----+
+```
+
+A web service often answers with one object that has the rows in a list, as in
+[`data/answer.json`](data/answer.json), which is `{"page": 1, "data": [{...}, {...}]}`. It is read
+in the same way:
+
+```biggo
+print(read_json<{ id: int, city: string, `$.page`: int }>("data/answer.json", rows = "data"))
+```
+
+```text output
++----+--------+--------+
+| id | city   | $.page |
++----+--------+--------+
+|  1 | Phuket |      1 |
+|  3 | Krabi  |      1 |
++----+--------+--------+
+```
+
+- `biggo infer data/orders.jsonl` writes the row type with these paths, and
+  `biggo infer data/orders.jsonl items` that of the objects in the list `items`.
+- A path is made of names with points between them, and of places in a list, counted from 0:
+  `items[0].sku`. A name that has a point or a bracket in it is written `["first.name"]`. A field
+  that has the whole name of the column, points included, comes before the value at the path.
+- An object or a list is read as its JSON text where the column is a `string`.
+  [`explode(tags, json = true)`](04-tables.md#explode-one-row--many-rows) makes a row of each item
+  of such a list, and [`json_get`](#json-inside-a-column) takes a value out of a text.
+- `rows` can name a list that is deeper inside, as in `rows = "result.rows"`. The rows come in the
+  order of the file. An object that does not have the list, or has an empty one, gives no row; an
+  item that is no object is an error.
+- What is said above of fields that are missing or null holds for paths too.
+- `write_json` does not put objects inside others: a column named `customer.name` becomes a field of
+  that name, which `read_json` finds again.
 
 ### JSON inside a column
 
@@ -1164,6 +1235,8 @@ Connect to it with `ssl-mode=REQUIRED`, or name the file with the certificate of
 | `cannot connect to postgres://app:***@db/shop: password authentication failed for user "app"` | What the PostgreSQL server said. `Connection refused` means no server answers at that host and port |
 | `cannot connect to postgres://app:***@db/shop: ... invalid peer certificate ...` | The certificate of the server is not from an authority that this machine trusts, or is made out for another host: see [PostgreSQL](#postgresql) |
 | `postgres://app:***@db/shop: relation "orders" does not exist` | A message straight from PostgreSQL, here for a table that is not there or is in another schema |
+| `no object of x.json has a field `id`; its field `data` holds a list of 2 objects: to read those, add `rows = "data"`` | The rows are [in a list](#objects-and-lists-inside-them) of the object that the file is |
+| `no item of `items` in x.json has a field `id`; the object around them has one: name the column `$.id`` | With `rows`, a name without `$` is that of a field of the items |
 
 Errors from data point to the program line that *runs* the query (such as `print`), not the line
 where `read_csv` is written, because the file is read when the query runs.

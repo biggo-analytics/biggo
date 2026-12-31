@@ -1,0 +1,20 @@
+(let orders
+  (call from_rows (list (record (id: 1) (tags: "a, b") (items: "[1, 2]")))))
+(|> orders (call explode))
+(|> orders (call explode id))
+(|> orders (call explode tag))
+(|> orders (call explode id (json: true)))
+(|> orders (call explode tags ""))
+(|> orders (call explode tags (sep: ",")))
+(|> orders (call explode tags (json: 1)))
+(let json true)
+(|> orders (call explode tags (json: json)))
+(|> orders (call explode tags "," (json: true)))
+(|> orders (call explode (json: true) tags))
+(|> orders (call explode tags "," ";"))
+(let part: string
+  (. (index (call to_rows (|> orders (call explode tags))) 0) tags))
+(let item: string
+  (.
+    (index (call to_rows (|> orders (call explode items (json: true)))) 0)
+    items))

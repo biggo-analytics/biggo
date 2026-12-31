@@ -1,0 +1,5 @@
+{"id": 1, "by": {"name": "Ann", "home": {"city": "Lampang"}}, "items": [{"sku": "tea", "qty": 2}, {"sku": "cup", "qty": 1, "price": {"each": 4.5}}], "tags": ["new", "a, b"]}
+{"id": 2, "by": {"name": "Bo"}, "items": [], "tags": []}
+{"id": 3, "by": {"name": "Cy", "home": null}, "items": [{"sku": "milk", "qty": 3, "price": {"each": 1.25}}]}
+
+{"id": 4, "by.name": "Di", "by": {"name": "not this one"}, "items": null, "tags": [null, 5]}

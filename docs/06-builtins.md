@@ -693,7 +693,7 @@ noted).
 | `date_range(first, last)`, `date_range(first, last, every = "month")` | A table with a column `date`: the days from the first to the last. `every` is a unit or a duration; between two datetimes it gives moments |
 | `pivot(t, column, [values], aggregate, others = "other")` | The values of `column` become columns. `others` names a column for the rows with any other value, or is `null` to leave them out; without it such a row stops the program |
 | `unpivot(t, a, b, names = "name", values = "value")` | Columns become rows |
-| `explode(t, column)`, `explode(t, column, sep)` | Splits a string that holds several values into several rows |
+| `explode(t, column)`, `explode(t, column, sep)`, `explode(t, column, json = true)` | Splits a string that holds several values, or a JSON list, into several rows |
 | `collect(t)` | Runs the query and keeps the result in memory |
 | `count(t)` | Number of rows (`int`) |
 | `scalar(t)` | The value of a table that has one column and one row, of the type of the column |
@@ -788,7 +788,7 @@ Details: [Working with tables](04-tables.md)
 | `read_csv<T>(path, on_error = "null")`, and so `read_json` and `read_excel` | A value that cannot be read becomes null, where its column can hold one, and a note at the end of the program says how many there are |
 | `read_csv<T>(path, zone = "Asia/Bangkok")`, and so every other function that reads | Times with an offset from UTC, `2026-01-05T09:30:00+07:00`, are read as what the clocks of the zone show. Without `zone` they are an error |
 | `read_parquet<T>(path)` | A table from a Parquet file |
-| `read_json<T>(path)` | A table from a file of JSON objects: one per line, or one array of them |
+| `read_json<T>(path)`, `read_json<T>(path, rows = "data")` | A table from a file of JSON objects: one per line, one array of them, or those in a list inside the objects of the file. The name of a column can be a path, as in `customer.name` |
 | `read_csv<T>("-")`, `read_json<T>("-")`; `write_csv(t, "-")`, and so the other functions that write text | A table from standard input, and one to standard output |
 | `read_csv<T>(pattern, file_name = "column")`, and so `read_json` and `read_parquet` | A table from every file that a pattern such as `"logs/*.csv"` matches; the column named takes the path of the file of each row |
 | `read_excel<T>(path)`, `read_excel<T>(path, sheet = s, range = "B3:F200", skip = n, header = false, nulls = [...])` | A table from one sheet of an Excel workbook: the first sheet, or the one named, and all of it, or a block of its cells |

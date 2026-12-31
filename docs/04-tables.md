@@ -1285,6 +1285,45 @@ print(from_rows([{ path: "usr/local/bin" }]) |> explode(path, "/"))
 
 A row whose value is null stays as one row whose value is null.
 
+With `json = true` the column holds JSON lists, as a web service or a database gives them, and each
+item becomes a row:
+
+```biggo
+let orders = from_rows([
+  { id: 1, items: "[{\"sku\": \"tea\", \"qty\": 2}, {\"sku\": \"cup\", \"qty\": 1}]", tags: "[\"new\", \"gift\"]" },
+  { id: 2, items: "[]", tags: null },
+])
+print(orders |> select(id, tags) |> explode(tags, json = true))
+orders
+  |> select(id, item = items)
+  |> explode(item, json = true)
+  |> derive(sku = json_get(item, "sku"), qty = to_int(json_get(item, "qty")))
+  |> drop(item)
+  |> print()
+```
+
+```text output
++----+------+
+| id | tags |
++----+------+
+|  1 | new  |
+|  1 | gift |
+|  2 | null |
++----+------+
++----+------+------+
+| id | sku  |  qty |
++----+------+------+
+|  1 | tea  |    2 |
+|  1 | cup  |    1 |
+|  2 | null | null |
++----+------+------+
+```
+
+An item is given as [`json_get`](05-data-sources.md#json-inside-a-column) gives a value: a string
+without its quotes, `null` as null, and anything else as its text. An empty list stays as one row
+whose value is null; `where(not is_null(item))` leaves such rows out. A text that is no JSON list
+stops the program.
+
 ## Statistics
 
 ```biggo

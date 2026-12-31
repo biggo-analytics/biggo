@@ -1,0 +1,45 @@
+// What stands inside the objects and lists of a JSON file.
+
+// The name of a column can be the path to its value. A field with the whole name comes first,
+// and a list or an object is read as its text.
+type Order = {
+  id: int,
+  `by.name`: string,
+  `by.home.city`: string?,
+  `items[0].sku`: string?,
+  tags: string?,
+}
+let orders = read_json<Order>("data/nested.jsonl")
+print(orders)
+orders
+  |> where(is_null(`by.home.city`) and id < 4)
+  |> select(id, name = `by.name`)
+  |> print()
+
+// The rows can be the objects in a list, and `$` is the object that the list is in.
+type Line = { `$.id`: int, `$.by.name`: string, sku: string, qty: int, `price.each`: float? }
+let lines = read_json<Line>("data/nested.jsonl", rows = "items")
+print(lines)
+print(lines |> group(sku) |> agg(qty = sum(qty)) |> sort(sku), count(lines))
+print(lines |> take(2) |> select(order = `$.id`))
+
+// A file that is one object, as a web service answers.
+type User = { id: int, `user.login`: string?, at: datetime?, `$.page`: int, `$.result.total`: int }
+let list = "result.rows"
+print(read_json<User>("data/answer.json", rows = list))
+print(read_json<User>("data/answer.json.gz", rows = "$.result.rows") |> where(id == 2))
+
+// A column of lists makes a row for each of their items.
+let tags = orders |> select(id, tags) |> explode(tags, json = true)
+print(tags)
+print(tags |> where(not is_null(tags)) |> count())
+type Cart = { id: int, items: string? }
+read_json<Cart>("data/nested.jsonl")
+  |> explode(items, json = true)
+  |> derive(sku = json_get(items, "sku"), qty = to_int(json_get(items, "qty")))
+  |> drop(items)
+  |> print()
+
+// What is written has the names as they are, and is read again.
+write_json(lines, "out/json_nested.json")
+print(read_json<Line>("out/json_nested.json") |> except(lines) |> count())

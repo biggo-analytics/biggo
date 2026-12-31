@@ -156,11 +156,11 @@ fn map_plan(
         Plan::Explode {
             input: source,
             column,
-            separator,
+            parts,
         } => Plan::Explode {
             input: input(source),
             column: column.clone(),
-            separator: separator.clone(),
+            parts: parts.clone(),
         },
     }
 }
@@ -492,7 +492,7 @@ fn push_filters(plan: &Arc<Plan>, mut predicates: Vec<Expr>) -> Arc<Plan> {
         Plan::Explode {
             input,
             column,
-            separator,
+            parts,
         } => {
             let (pushed, kept) = split(predicates, |predicate| {
                 let splits = predicate.reads_any(|name| *name == **column);
@@ -501,7 +501,7 @@ fn push_filters(plan: &Arc<Plan>, mut predicates: Vec<Expr>) -> Arc<Plan> {
             let explode = Plan::Explode {
                 input: push_filters(input, pushed),
                 column: column.clone(),
-                separator: separator.clone(),
+                parts: parts.clone(),
             };
             filtered(explode, kept)
         }
@@ -947,14 +947,14 @@ fn prune(plan: &Arc<Plan>, required: &Columns) -> Arc<Plan> {
         Plan::Explode {
             input,
             column,
-            separator,
+            parts,
         } => {
             let mut needed = required.clone();
             needed.insert(column.clone());
             Arc::new(Plan::Explode {
                 input: prune(input, &needed),
                 column: column.clone(),
-                separator: separator.clone(),
+                parts: parts.clone(),
             })
         }
         // The rows of the inputs follow one another, so each has to give the same columns in

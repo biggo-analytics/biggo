@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use encoding_rs::{Encoding, UTF_8};
 
-use crate::{Name, Quoted, Spelling};
+use crate::{JsonPath, Name, Quoted, Spelling};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CsvOptions {
@@ -84,6 +84,9 @@ pub struct ReadOptions {
     /// For a workbook: the block of cells that holds the table, as in `B3:F200`, when it is
     /// not all of the sheet.
     pub range: Option<Arc<str>>,
+    /// For a JSON file: the list in each of its objects that holds the rows, when the objects
+    /// are not the rows themselves.
+    pub rows: Option<JsonPath>,
     /// How the numbers and dates are written.
     pub spelling: Spelling,
     /// Whether a value that cannot be read is null, in a column that can hold one. It stops the
@@ -100,6 +103,7 @@ impl Default for ReadOptions {
             file_column: None,
             sheet: None,
             range: None,
+            rows: None,
             spelling: Spelling::default(),
             lenient: false,
         }
@@ -128,6 +132,9 @@ impl fmt::Display for ReadOptions {
         }
         if let Some(range) = &self.range {
             write!(f, " range {range}")?;
+        }
+        if let Some(rows) = &self.rows {
+            write!(f, " rows in {}", Quoted(&rows.to_string()))?;
         }
         if !self.header {
             f.write_str(" no header")?;
@@ -208,6 +215,7 @@ mod tests {
             file_column: Some("from file".into()),
             sheet: Some("2026".into()),
             range: Some("B3:F9".into()),
+            rows: JsonPath::new("$.data").ok(),
             spelling: Spelling {
                 zone: Zone::named("Asia/Bangkok").ok(),
                 decimal: Some(','),
@@ -215,8 +223,8 @@ mod tests {
             },
             lenient: true,
         };
-        let shown = " sheet \"2026\" range B3:F9 no header skip 2 nulls [\"NA\", \"-\"] \
-                     decimal \",\" zone Asia/Bangkok errors as null file name in `from file`";
+        let shown = " sheet \"2026\" range B3:F9 rows in \"data\" no header skip 2 \
+                     nulls [\"NA\", \"-\"] decimal \",\" zone Asia/Bangkok errors as null file name in `from file`";
         assert_eq!(options.to_string(), shown);
     }
 }

@@ -391,7 +391,19 @@ impl Pipeline<'_> {
                 )
             }
             17 => match self.of(Type::Str) {
-                Some(text) => format!("explode({}, \"/\")", text.name),
+                Some(text) if self.random.chance(50) => format!("explode({}, \"/\")", text.name),
+                // The items of JSON lists, one of which may be broken.
+                Some(text) => {
+                    let list = self.new_name();
+                    let broken = *self.random.pick(&["[2, 1]", "[2", "12"]);
+                    self.columns.push(column(&list, Type::Str, true));
+                    format!(
+                        "derive({list} = recode({}, {{ \"p\": \"[12, null, \\\"p\\\"]\", \
+                         \"q\": \"[]\", \"12\": \"[{{\\\"a\\\": 1}}]\", \"n/a\": \"{broken}\" }}, \
+                         null)) |> explode({list}, json = true)",
+                        text.name
+                    )
+                }
                 None => return self.step(),
             },
             _ => {

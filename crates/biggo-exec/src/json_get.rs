@@ -113,6 +113,22 @@ fn as_text(value: &str) -> serde_json::Result<Option<Cow<'_, str>>> {
     })
 }
 
+/// The items of a JSON list as strings, as `as_text` gives them, or what is wrong with it.
+pub(crate) fn items(list: &str) -> std::result::Result<Vec<Option<Cow<'_, str>>>, String> {
+    let unreadable = |err: serde_json::Error| unreadable(list, &err).message;
+    let list = match serde_json::from_str::<&RawValue>(list) {
+        Ok(value) if value.get().starts_with('[') => value.get(),
+        Ok(value) => {
+            let shown = Quoted(&shortened(value.get())).to_string();
+            return Err(format!("the string {shown} is no JSON list"));
+        }
+        Err(err) => return Err(unreadable(err)),
+    };
+    let items: Vec<&RawValue> = serde_json::from_str(list).map_err(unreadable)?;
+    let texts = items.into_iter().map(|item| as_text(item.get()));
+    texts.collect::<serde_json::Result<_>>().map_err(unreadable)
+}
+
 /// The value at the path that the second of `args` names, in each text of the first. A text
 /// that is no JSON is an error, or null if the program asked for that.
 pub fn call(args: &[Col], or_null: bool) -> Result<Col> {
