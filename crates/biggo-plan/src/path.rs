@@ -1,19 +1,61 @@
 //! The path to a value inside a JSON value: `user.name`, `items[0].price`.
 
+use std::fmt;
+
 /// The way from a JSON value to one inside it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonPath {
     pub steps: Vec<Step>,
 }
 
 /// One step: to a field of an object, or to an item of an array, counted from 0.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
     Field(Box<str>),
     Item(usize),
 }
 
+/// Writes a path as `new` reads it.
+impl fmt::Display for JsonPath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, step) in self.steps.iter().enumerate() {
+            match step {
+                Step::Item(place) => write!(f, "[{place}]")?,
+                Step::Field(name) => {
+                    let alone = JsonPath::new(name)
+                        .ok()
+                        .filter(|path| path.steps == [step.clone()]);
+                    match alone {
+                        Some(_) if index == 0 => f.write_str(name)?,
+                        Some(_) => write!(f, ".{name}")?,
+                        None if name.contains('"') => write!(f, "['{name}']")?,
+                        None => write!(f, "[\"{name}\"]")?,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl JsonPath {
+    /// The path to the list that holds the rows of a file, as in `data` for
+    /// `{"page": 1, "data": [{...}, {...}]}`.
+    pub fn to_rows(path: &str) -> Result<JsonPath, String> {
+        let path = JsonPath::new(path)?;
+        match path.steps.is_empty() {
+            true => Err("`rows` names a list inside the objects of a file, as in \"data\"".into()),
+            false => Ok(path),
+        }
+    }
+
+    /// The path that goes one step further.
+    pub fn then(&self, step: Step) -> JsonPath {
+        let mut steps = self.steps.clone();
+        steps.push(step);
+        JsonPath { steps }
+    }
+
     /// Reads a path. An error says what is wrong with it.
     pub fn new(path: &str) -> Result<JsonPath, String> {
         let wrong = |what: &str| {

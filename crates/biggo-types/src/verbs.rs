@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use biggo_plan::{
     self as plan, AggCall, AggFn, ColType, CsvOptions, DataType, Extra, Field, Format, JsonPath,
-    Origin, Reach, ReadOptions, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall, WindowFn,
-    Zone, dates, source, text,
+    Origin, Parts, Reach, ReadOptions, Scalar, ScalarFn, Schema, SortKey, TableOp, WindowCall,
+    WindowFn, Zone, dates, source, text,
 };
 use biggo_syntax::Span;
 use biggo_syntax::ast::{self, BinaryOp, Date, ExprId, Ident};
@@ -270,6 +270,7 @@ const APPEND: FileOption = FileOption {
     what: "`append`",
     ty: || Type::Bool,
 };
+const ROWS_IN: FileOption = text_option("rows", "`rows`");
 const ROWS: FileOption = FileOption {
     name: "rows",
     what: "`rows`",
@@ -319,6 +320,7 @@ fn read_options(format: Format) -> &'static [FileOption] {
             FILE_NAME,
         ],
         Format::Json => &[
+            ROWS_IN,
             DECIMAL,
             DATE_FORMAT,
             DATETIME_FORMAT,
@@ -343,9 +345,8 @@ fn all_options(takes: &[FileOption], given: Given, span: Span) -> Vec<Expr> {
         let kind = match option.name {
             "delimiter" => ExprKind::Str(",".into()),
             "encoding" => ExprKind::Str("utf-8".into()),
-            "sheet" => ExprKind::Str("Sheet1".into()),
             "append" => ExprKind::Bool(false),
-            "rows" | "decimals" => ExprKind::Null,
+            "sheet" | "rows" | "decimals" => ExprKind::Null,
             name => unreachable!("`{name}` is an option of functions that read"),
         };
         Expr::new(kind, (option.ty)(), span)
@@ -1509,6 +1510,7 @@ impl Cx<'_> {
                     form.and_then(|form| form.reads(option.name == "datetime_format"))
                 }
                 (ExprKind::Str(what), "on_error") => ReadOptions::lenient(what).map(drop),
+                (ExprKind::Str(path), "rows") => JsonPath::to_rows(path).map(drop),
                 (_, name @ ("skip" | "rows"))
                     if written_int(&value).is_some_and(|count| count < 0) =>
                 {
@@ -1805,23 +1807,49 @@ impl Cx<'_> {
     }
 
     /// `explode(t, column)` or `explode(t, column, ";")`: one row per part of a string that
-    /// lists several values.
+    /// lists several values. `explode(t, column, json = true)`: one per item of a JSON list.
     fn verb_explode(&mut self, call: &Call) -> Expr {
         let Some((input, schema)) = self.table_arg(call, 0) else {
             return Expr::error(call.span);
         };
-        let (column, separator) = match call.args {
+        let named = |arg: &ArgSrc| arg.name.is_some();
+        let (positional, options) = match call.args.iter().position(named) {
+            Some(first) => call.args.split_at(first),
+            None => (call.args, &[][..]),
+        };
+        let mut json = false;
+        for option in options {
+            let span = self.ast.span(option.value);
+            let Some(name) = option.name else {
+                let message = "positional arguments must come before named arguments";
+                return self.error(span, message);
+            };
+            let written = self.text(name.name);
+            if &*written != "json" {
+                let message = format!("`explode` has no argument `{written}`; it takes `json`");
+                return self.error(name.span, message);
+            }
+            let ast::Expr::Bool(value) = self.ast.expr(option.value) else {
+                let message = "`json` is written out as `true` or `false`, since it decides the \
+                               type of the column";
+                return self.error(span, message);
+            };
+            json = *value;
+        }
+        let (column, separator) = match positional {
             [_, column] => (column, None),
+            [_, _, separator] if json => {
+                let message = "with `json = true` the column holds JSON lists, whose items need no \
+                               other text between them";
+                return self.error(self.ast.span(separator.value), message);
+            }
             [_, column, separator] => (column, Some(separator)),
             _ => {
-                let message =
-                    "`explode` takes a column and, optionally, the text that separates its parts";
+                let message = "`explode` takes a column and, optionally, the text that separates \
+                               its parts, or `json = true` if it holds JSON lists";
                 return self.error(call.span, message);
             }
         };
-        if !self.all_positional(call, call.args) {
-            return Expr::error(call.span);
-        }
         let Some(field) = self.column_name(call, &schema, column.value) else {
             return Expr::error(call.span);
         };
@@ -1840,9 +1868,14 @@ impl Cx<'_> {
             },
             None => ",".into(),
         };
+        let parts = match json {
+            true => Parts::Json,
+            false => Parts::Between(separator),
+        };
+        let schema = parts.schema(&schema, &field.name);
         let op = TableOp::Explode {
             column: field.name,
-            separator,
+            parts,
         };
         self.table(call.span, op, vec![input], Vec::new(), schema)
     }

@@ -13,7 +13,7 @@ use arrow::datatypes::{
 };
 use biggo_plan::read::{self, Read, Unread};
 use biggo_plan::{DataType, Plan, Quoted, ReadOptions, Scalar, Scan, Schema, scalar, shown_path};
-use calamine::{Cell, Data, DataRef, ExcelDateTime, Reader, Sheets, Xlsx, open_workbook_auto};
+use calamine::{Cell, Data, DataRef, ExcelDateTime, Reader, Sheets, open_workbook_auto};
 use rust_xlsxwriter::{Format, Workbook, Worksheet, XlsxError};
 use unicode_width::UnicodeWidthStr;
 
@@ -23,6 +23,7 @@ use crate::fields::{Fault, checked};
 use crate::guard::guarded_write;
 use crate::scan::{Batches, Gathered, Piece, Pieces, Shape, Unreadable, watched};
 use crate::shared::Shared;
+use crate::workbook::Standing;
 use crate::{Error, Result, execute, optimize};
 
 /// The rows of a sheet, and so the rows of a table that fits in one with its header.
@@ -516,58 +517,45 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     Ok(Box::new(std::iter::once(Box::new(piece) as Piece)))
 }
 
-/// Checks that a workbook with the one sheet `sheet` can take the place of what is at `path`:
-/// the sheets that somebody else put into a workbook are not removed.
-fn check_replaced(target: &Target, sheet: &str) -> Result<()> {
-    let refuse = |why: String| Err(target.refuse(why));
-    let existing = std::fs::metadata(&target.path).ok();
-    // What is no file, such as a pipe, has no sheets, and may have any name.
-    if existing.as_ref().is_some_and(|found| !found.is_file()) {
-        return Ok(());
-    }
-    let extension = target.path.extension().and_then(|name| name.to_str());
-    if !extension.is_some_and(|name| name.eq_ignore_ascii_case("xlsx")) {
-        return refuse("the name of a workbook has to end in .xlsx".into());
-    }
-    if existing.is_none_or(|found| found.len() == 0) {
-        return Ok(());
-    }
-    let way_out = "write to another file, or delete this one first";
-    let file = BufReader::new(crate::open(&target.path, &target.shown)?);
-    let names = match Xlsx::new(file) {
-        Ok(workbook) => workbook.sheet_names(),
-        Err(err) => {
-            return refuse(format!(
-                "the file that is there cannot be read as a workbook ({err}); {way_out}"
-            ));
-        }
-    };
-    // Excel takes two names that differ only in the case of their letters for one.
-    let same = |name: &String| name.to_lowercase() == sheet.to_lowercase();
-    let others: Vec<String> = names.into_iter().filter(|name| !same(name)).collect();
-    match others.is_empty() {
-        true => Ok(()),
-        false => refuse(format!(
-            "the workbook that is there has other sheets, which would be lost: {}; {way_out}",
-            others.join(", ")
-        )),
-    }
-}
+/// The name of a sheet for which the program gives none.
+const USUAL_SHEET: &str = "Sheet1";
 
-/// Writes a table as a workbook with one sheet, with the names of the columns in its
-/// first row. The rows wait in a temporary file until the workbook is put together, and only
-/// the texts, each of them once, in memory.
-pub fn write_excel(plan: &Arc<Plan>, target: &Target, sheet: &str) -> Result<()> {
-    check_replaced(target, sheet)?;
+/// Writes a table as a sheet of a workbook, with the names of the columns in its first row. A
+/// workbook that is there keeps its other sheets if the program names the one to write. The
+/// rows wait in a temporary file until the workbook is put together, and only the texts, each
+/// of them once, in memory.
+pub fn write_excel(plan: &Arc<Plan>, target: &Target, sheet: Option<&str>) -> Result<()> {
+    let mut standing = guarded_write(target, || Standing::open(target, sheet, USUAL_SHEET))?;
+    if let Some(standing) = &mut standing {
+        guarded_write(target, || standing.check(target))?;
+    }
     let batches = execute(&optimize(plan))?;
+    let sheet = sheet.unwrap_or(USUAL_SHEET);
     let mut book = guarded_write(target, || Book::new(&plan.schema(), target, sheet))?;
     for batch in batches {
         let batch = batch?;
         guarded_write(target, || book.add(&batch))?;
     }
+    let Some(standing) = standing else {
+        let (file, draft) = Draft::create(target)?;
+        guarded_write(target, || book.save(file))?;
+        return draft.keep();
+    };
+    let new = tempfile::tempfile_in(std::env::temp_dir());
+    let new = new.map_err(|err| no_room(target, err))?;
+    let written = new.try_clone().map_err(|err| no_room(target, err))?;
+    // It is read back at once, so that packing it well would be lost time.
+    book.workbook.set_zip_compression_level(1);
+    guarded_write(target, || book.save(written))?;
     let (file, draft) = Draft::create(target)?;
-    guarded_write(target, || book.save(file))?;
+    guarded_write(target, || standing.write(target, new, file))?;
     draft.keep()
+}
+
+/// What to say when a file for the rows cannot be made.
+fn no_room(target: &Target, why: impl std::fmt::Display) -> Error {
+    let folder = shown_path(std::env::temp_dir());
+    target.refuse(format!("no temporary file can be made in {folder}: {why}"))
 }
 
 /// A workbook that is being written.
@@ -586,15 +574,11 @@ impl Book<'_> {
     fn new<'t>(schema: &Schema, target: &'t Target, sheet: &str) -> Result<Book<'t>> {
         let refuse = |err: XlsxError| target.refuse(err);
         let mut workbook = Workbook::new();
-        let folder = std::env::temp_dir();
-        let no_file = |err: XlsxError| {
-            let folder = shown_path(&folder);
-            let why = match err {
-                XlsxError::TempFileError(_, why) => why.to_string(),
-                err => err.to_string(),
-            };
-            target.refuse(format!("no temporary file can be made in {folder}: {why}"))
+        let no_file = |err: XlsxError| match err {
+            XlsxError::TempFileError(_, why) => no_room(target, why),
+            err => no_room(target, err),
         };
+        let folder = std::env::temp_dir();
         workbook.set_tempdir(&folder).map_err(no_file)?;
         let page = workbook.add_worksheet_with_low_memory().map_err(no_file)?;
         page.set_name(sheet).map_err(|_| {

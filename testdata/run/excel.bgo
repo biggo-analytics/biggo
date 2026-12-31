@@ -49,5 +49,12 @@ write_excel(summary |> select(branch, units), "out/named.xlsx", sheet = "By bran
 write_excel(summary |> select(branch, units), "out/named.xlsx", sheet = "By branch")
 print(read_excel<{ branch: string, units: int? }>("out/named.xlsx", sheet = "By branch", file_name = "branch") |> count())
 
-// It does not take the place of a workbook with other sheets.
-write_excel(summary, "data/book.xlsx", sheet = "Plain")
+// A second sheet goes beside the first, and one of the same name takes its place.
+write_excel(summary |> select(branch, best), "out/sheets.xlsx", sheet = "Best")
+write_excel(summary |> select(branch, units), "out/sheets.xlsx", sheet = "Units of ก & \"b\"")
+write_excel(summary |> select(branch, best) |> where(best > 3), "out/sheets.xlsx", sheet = "BEST")
+print(read_excel<{ branch: string, best: float }>("out/sheets.xlsx"))
+print(read_excel<{ branch: string, units: int? }>("out/sheets.xlsx", sheet = "Units of ก & \"b\""))
+
+// A workbook with other sheets does not make room for one that has no name.
+write_excel(summary, "data/book.xlsx")

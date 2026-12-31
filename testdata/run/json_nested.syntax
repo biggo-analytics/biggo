@@ -1,0 +1,39 @@
+(type Order {id: int, by.name: string, by.home.city: string?, items[0].sku: string?, tags: string?})
+(let orders (call read_json <Order> "data/nested.jsonl"))
+(call print orders)
+(|> orders
+  (call where (and (call is_null by.home.city) (< id 4)))
+  (call select id (name: by.name))
+  (call print))
+(type Line {$.id: int, $.by.name: string, sku: string, qty: int, price.each: float?})
+(let lines (call read_json <Line> "data/nested.jsonl" (rows: "items")))
+(call print lines)
+(call print
+  (|> lines (call group sku) (call agg (qty: (call sum qty))) (call sort sku))
+  (call count lines))
+(call print (|> lines (call take 2) (call select (order: $.id))))
+(type User {id: int, user.login: string?, at: datetime?, $.page: int, $.result.total: int})
+(let list "result.rows")
+(call print (call read_json <User> "data/answer.json" (rows: list)))
+(call print
+  (|>
+    (call read_json <User> "data/answer.json.gz" (rows: "$.result.rows"))
+    (call where (== id 2))))
+(let tags (|> orders (call select id tags) (call explode tags (json: true))))
+(call print tags)
+(call print (|> tags (call where (not (call is_null tags))) (call count)))
+(type Cart {id: int, items: string?})
+(|>
+  (call read_json <Cart> "data/nested.jsonl")
+  (call explode items (json: true))
+  (call derive
+    (sku: (call json_get items "sku"))
+    (qty: (call to_int (call json_get items "qty"))))
+  (call drop items)
+  (call print))
+(call write_json lines "out/json_nested.json")
+(call print
+  (|>
+    (call read_json <Line> "out/json_nested.json")
+    (call except lines)
+    (call count)))

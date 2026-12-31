@@ -7,6 +7,7 @@ mod compare;
 mod connect;
 mod convert;
 mod csv;
+mod cuts;
 mod database;
 mod dates;
 mod draft;
@@ -24,8 +25,10 @@ mod json_get;
 mod keys;
 mod lookups;
 mod mapped;
+mod markup;
 mod math;
 mod ops;
+mod outline;
 mod packed;
 mod parts;
 mod print;
@@ -37,7 +40,9 @@ mod shared;
 mod stdin;
 mod stop;
 mod text;
+mod wanted;
 mod window;
+mod workbook;
 mod write;
 mod written;
 
@@ -258,8 +263,8 @@ pub fn execute(plan: &Plan) -> Result<BatchIter> {
         Plan::Explode {
             input,
             column,
-            separator,
-        } => ops::explode(execute(input)?, column.clone(), separator.clone()),
+            parts,
+        } => ops::explode(execute(input)?, column.clone(), parts.clone()),
     })
 }
 

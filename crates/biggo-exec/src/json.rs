@@ -8,15 +8,18 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use biggo_plan::read::{self, Read, Unread};
-use biggo_plan::{Scan, Spelling, nearest};
+use biggo_plan::{JsonPath, Quoted, Scan, Spelling, Step, nearest};
 use rayon::prelude::*;
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::de::{IgnoredAny, SeqAccess, Visitor};
 use serde_json::value::RawValue;
 
 use crate::csv::{line_end, line_of};
+use crate::cuts::{Items, OuterCommas, closing, opening};
 use crate::fields::{Fault, Notation, Nulls, Texts, shortened};
+use crate::outline::{List, Outline};
 use crate::packed::{Cut, Packing, Parts, Unpacked};
 use crate::scan::{Batches, Cells, PIECE_BYTES, Piece, Pieces, Shape, Text, failed, reading};
+use crate::wanted::{Reader, Seen, Wanted};
 use crate::{Error, Result};
 
 /// Where a file starts, after the byte order mark that some programs put there.
@@ -52,77 +55,24 @@ pub(crate) fn array_items(data: &[u8], file: &str) -> Result<Option<Range<usize>
     }
 }
 
-/// Finds the commas that are outside every string, object and array: in the items of a JSON
-/// array, those between the items.
-pub(crate) struct OuterCommas<'t> {
-    text: &'t [u8],
-    at: usize,
-    depth: usize,
-}
-
-impl<'t> OuterCommas<'t> {
-    pub(crate) fn of(text: &'t [u8]) -> Self {
-        OuterCommas {
-            text,
-            at: 0,
-            depth: 0,
-        }
-    }
-}
-
-impl Iterator for OuterCommas<'_> {
-    type Item = usize;
-
-    fn next(&mut self) -> Option<usize> {
-        while let Some(&byte) = self.text.get(self.at) {
-            let at = self.at;
-            self.at += 1;
-            match byte {
-                // A string ends at the first quote with no backslash before it that counts.
-                b'"' => loop {
-                    let rest = self.text.get(self.at..).unwrap_or_default();
-                    let Some(stop) = memchr::memchr2(b'"', b'\\', rest) else {
-                        self.at = self.text.len();
-                        return None;
-                    };
-                    self.at += stop + 1;
-                    match rest[stop] {
-                        b'"' => break,
-                        _ => self.at += 1,
-                    }
-                },
-                b'{' | b'[' => self.depth += 1,
-                b'}' | b']' => self.depth = self.depth.saturating_sub(1),
-                b',' if self.depth == 0 => return Some(at),
-                _ => {}
-            }
-        }
-        None
-    }
-}
-
 /// Cuts a file into ranges of whole objects of about `target` bytes each.
 struct Ranges {
     text: Arc<Text>,
     target: usize,
-    /// What is between the brackets, if the file is an array.
-    items: Option<Range<usize>>,
-    /// Where the next range starts, unless there is none.
-    start: usize,
-    done: bool,
+    /// How a list is cut, if the objects are in one.
+    items: Option<Items>,
+    /// Where the next range starts, unless there is none, in a file of lines.
+    start: Option<usize>,
 }
 
 impl Ranges {
-    fn new(text: Arc<Text>, items: Option<Range<usize>>, target: usize) -> Self {
-        let start = items
-            .as_ref()
-            .map_or(after_mark(&text), |items| items.start);
+    /// The ranges of `text`, or of what is between the brackets of a list in it.
+    fn new(text: Arc<Text>, list: Option<Range<usize>>, target: usize) -> Self {
         Ranges {
+            start: Some(after_mark(&text)),
             text,
             target,
-            items,
-            start,
-            done: false,
+            items: list.map(|list| Items::new(list, target)),
         }
     }
 }
@@ -132,29 +82,14 @@ impl Iterator for Ranges {
 
     fn next(&mut self) -> Option<Range<usize>> {
         let data: &[u8] = &self.text;
-        if self.done {
-            return None;
+        if let Some(items) = &mut self.items {
+            return items.next(data);
         }
-        let start = self.start;
-        if let Some(items) = &self.items {
-            let mut commas = OuterCommas::of(&data[start..items.end]);
-            let comma = commas.find(|&comma| comma >= self.target);
-            return Some(match comma {
-                Some(comma) => {
-                    self.start = start + comma + 1;
-                    start..start + comma
-                }
-                None => {
-                    self.done = true;
-                    start..items.end
-                }
-            });
-        }
+        let start = self.start.take()?;
         if let Some(end) = object_start(&data[start..], self.target) {
-            self.start = start + end;
+            self.start = Some(start + end);
             return Some(start..start + end);
         }
-        self.done = true;
         (start < data.len()).then_some(start..data.len())
     }
 }
@@ -191,79 +126,259 @@ fn parts(
     })
 }
 
-/// The values of the wanted fields of a run of objects, as they are written in the file.
-struct Grid<'t, 'n> {
-    names: &'n [&'n str],
-    /// An object after another, each with a cell for every name: `None` where the object
-    /// has no such field, or null in it.
-    cells: Vec<Option<&'t str>>,
-    /// Where each object starts in the text.
-    starts: Vec<usize>,
-    /// Which of the names were seen.
-    seen: Vec<bool>,
-    /// The fields of the last object, in its order, each with its place in `names`. Objects
-    /// tend to have the same fields in the same order, so this finds most of them at once.
-    keys: Vec<(Box<str>, Option<usize>)>,
-    /// The names of the fields of all the objects, for messages. No more than `NAMED` are
-    /// kept, since some programs use the names of fields as values.
-    known: Vec<Box<str>>,
+/// What is wanted of the objects of a file.
+struct Wants {
+    /// Of each row, with a cell for every column that is read.
+    row: Wanted,
+    /// Of the objects around the rows, if the rows are in lists inside them.
+    around: Option<Around>,
 }
 
-const NAMED: usize = 100;
+/// What is wanted of an object that has a list of rows inside it.
+struct Around {
+    /// The way to the list.
+    rows: JsonPath,
+    /// The cells are those of the columns, of which it fills some, and one for the list.
+    wanted: Wanted,
+    list: usize,
+    /// The columns whose values stand around the rows.
+    columns: Vec<usize>,
+    /// Whether one of these has the list in it, or is in the list.
+    of_list: bool,
+}
 
-impl<'t, 'n> Grid<'t, 'n> {
-    fn new(names: &'n [&'n str]) -> Self {
+/// What a column is named after, if that stands around the rows and not in them: `page` for
+/// `$.page`.
+fn outermost(name: &str) -> Option<&str> {
+    let outer = name.starts_with("$.") || name.starts_with("$[");
+    (outer && JsonPath::new(name).is_ok()).then(|| name.strip_prefix("$.").unwrap_or(name))
+}
+
+impl Wants {
+    /// Wants the columns `names` of the rows, which are in the lists at `rows` if that is given.
+    fn new(names: &[&str], rows: Option<&JsonPath>) -> Self {
+        let mut row = Wanted::new(names.len());
+        let Some(rows) = rows else {
+            for (cell, name) in names.iter().enumerate() {
+                row.column(name, cell);
+            }
+            return Wants { row, around: None };
+        };
+        let list = names.len();
+        let mut wanted = Wanted::new(list + 1);
+        wanted.path(rows, list);
+        let mut columns = Vec::new();
+        let mut of_list = false;
+        for (cell, name) in names.iter().enumerate() {
+            match outermost(name) {
+                Some(name) => {
+                    wanted.column(name, cell);
+                    columns.push(cell);
+                    let steps = JsonPath::new(name).map_or(Vec::new(), |path| path.steps);
+                    of_list |= steps.starts_with(&rows.steps) || rows.steps.starts_with(&steps);
+                }
+                None => row.column(name, cell),
+            }
+        }
+        let around = Around {
+            rows: rows.clone(),
+            wanted,
+            list,
+            columns,
+            of_list,
+        };
+        Wants {
+            row,
+            around: Some(around),
+        }
+    }
+}
+
+/// Where a row is: where the object starts that it is, or is in, and in that which item of the
+/// list it is, counted from 1. That is 0 for one that is in no list.
+#[derive(Clone, Copy)]
+struct At {
+    start: usize,
+    item: usize,
+}
+
+/// Something that is no row where one should be: where it is, and what is to be said of it.
+struct Wrong {
+    at: At,
+    what: String,
+}
+
+/// Why an object gives no rows.
+enum Unfit {
+    /// It is no object.
+    Unread(serde_json::Error),
+    /// Something is wrong with the list that they are in.
+    Rows(Box<Wrong>),
+}
+
+impl From<serde_json::Error> for Unfit {
+    fn from(err: serde_json::Error) -> Self {
+        Unfit::Unread(err)
+    }
+}
+
+/// What is wrong with a JSON text, without the place that the reader ends with.
+fn reason(err: &serde_json::Error) -> String {
+    let mut reason = err.to_string();
+    if let Some(place) = reason.find(" at line ") {
+        reason.truncate(place);
+    }
+    reason
+}
+
+/// What to say of `part`, a line or an item as `each` says, which `err` says is no object.
+fn not_an_object(each: &str, part: &str, err: &serde_json::Error) -> String {
+    let part = part.trim();
+    match part.starts_with('{') {
+        true => format!("the {each} is not a whole JSON object: {}", reason(err)),
+        false => format!(
+            "every {each} must be one JSON object, but this one is {}",
+            shortened(part.lines().next().unwrap_or(""))
+        ),
+    }
+}
+
+/// The values that are wanted of a run of rows, as they are written in the file.
+struct Grid<'t, 'w> {
+    wants: &'w Wants,
+    row: Reader<'w>,
+    /// For the objects around the rows, and what is wanted of the last of them.
+    around: Option<(Reader<'w>, Vec<Option<&'t str>>)>,
+    /// Whether the rows are to be found in the lists of the objects.
+    lists: bool,
+    /// The number of objects that were looked through for lists.
+    objects: usize,
+    /// A row after another, each with `width` cells for its values: `None` where the row has no
+    /// such field, or null in it.
+    cells: Vec<Option<&'t str>>,
+    width: usize,
+    /// Where each row is.
+    places: Vec<At>,
+}
+
+impl<'t, 'w> Grid<'t, 'w> {
+    fn new(wants: &'w Wants) -> Self {
+        let around = wants.around.as_ref();
+        let around = around.map(|around| {
+            let nothing = vec![None; around.wanted.cells];
+            (Reader::new(&around.wanted), nothing)
+        });
         Grid {
-            names,
+            wants,
+            row: Reader::new(&wants.row),
+            lists: around.is_some(),
+            around,
+            objects: 0,
+            width: wants.row.cells,
             cells: Vec::new(),
-            starts: Vec::new(),
-            seen: vec![false; names.len()],
-            keys: Vec::new(),
-            known: Vec::new(),
+            places: Vec::new(),
         }
     }
 
     fn rows(&self) -> usize {
-        self.starts.len()
+        self.places.len()
     }
 
-    /// Adds the object that is all of `text`, which starts at `start`.
-    fn object(&mut self, text: &'t str, start: usize) -> serde_json::Result<()> {
-        let row = self.cells.len();
-        self.cells.resize(row + self.names.len(), None);
-        let mut reader = serde_json::Deserializer::from_str(text);
-        let read = Object { grid: self, row }.deserialize(&mut reader);
-        match read.and_then(|()| reader.end()) {
-            Ok(()) => {
-                self.starts.push(start);
-                Ok(())
-            }
-            Err(err) => {
-                self.cells.truncate(row);
-                Err(err)
-            }
+    /// Whether any row, or any object around the rows, had a value for the column, if only null.
+    fn saw(&self, column: usize) -> bool {
+        let around = self.around.as_ref();
+        self.row.saw(column) || around.is_some_and(|(reader, _)| reader.saw(column))
+    }
+
+    /// Whether any object had the list for its rows, if only null.
+    fn saw_list(&self) -> bool {
+        match (&self.wants.around, &self.around) {
+            (Some(around), Some((reader, _))) => reader.saw(around.list),
+            _ => true,
         }
     }
 
-    /// Adds the objects of a piece, up to `most` of them. If something in it is no object,
-    /// returns where it starts, and what is wrong.
-    fn fill(&mut self, text: &'t str, array: bool, most: usize) -> Option<(usize, String)> {
+    /// Adds the object that is all of `text`, which starts at `start`, or the rows in it, of
+    /// which no more than `most` are wanted.
+    fn object(
+        &mut self,
+        text: &'t str,
+        start: usize,
+        most: usize,
+    ) -> std::result::Result<(), Unfit> {
+        if self.lists {
+            return self.list(text, start, most);
+        }
+        let row = self.cells.len();
+        self.cells.resize(row + self.width, None);
+        if let Err(err) = self.row.read(text, &mut self.cells[row..]) {
+            self.cells.truncate(row);
+            return Err(err.into());
+        }
+        self.add(row, At { start, item: 0 });
+        Ok(())
+    }
+
+    /// Adds the rows in the list of the object that is all of `text`.
+    fn list(&mut self, text: &'t str, start: usize, most: usize) -> std::result::Result<(), Unfit> {
+        let (Some(around), Some((reader, values))) = (&self.wants.around, &mut self.around) else {
+            return Ok(());
+        };
+        values.fill(None);
+        reader.read(text, values)?;
+        self.objects += 1;
+        let Some(list) = values[around.list] else {
+            return Ok(());
+        };
+        if !list.starts_with('[') {
+            let rows = &around.rows;
+            let what = format!(
+                "`{rows}` must be a list of objects, but is {}",
+                shortened(list)
+            );
+            let at = At { start, item: 0 };
+            return Err(Unfit::Rows(Box::new(Wrong { at, what })));
+        }
+        let before = self.rows();
+        let rows = Rows {
+            grid: self,
+            start,
+            most,
+        };
+        let mut source = serde_json::Deserializer::from_str(list);
+        let Err(err) = serde::Deserializer::deserialize_seq(&mut source, rows) else {
+            return Ok(());
+        };
+        let index = self.rows() - before;
+        let items: Vec<&RawValue> = serde_json::from_str(list)?;
+        let item = items.get(index).map_or("", |item| item.get());
+        let what = not_an_object("item", item, &err);
+        let at = At {
+            start,
+            item: index + 1,
+        };
+        Err(Unfit::Rows(Box::new(Wrong { at, what })))
+    }
+
+    /// Adds the row whose cells start at `row`, of which those are still to be filled that have
+    /// what stands around the rows.
+    fn add(&mut self, row: usize, at: At) {
+        if let (Some(around), Some((_, values))) = (&self.wants.around, &self.around) {
+            for &column in &around.columns {
+                self.cells[row + column] = values[column];
+            }
+        }
+        self.places.push(at);
+    }
+
+    /// Adds the rows of a piece, up to `most` of them. If something in it is none, returns
+    /// where that is, and what is wrong.
+    fn fill(&mut self, text: &'t str, array: bool, most: usize) -> Option<Wrong> {
         let each = if array { "item" } else { "line" };
-        let wrong = |start: usize, part: &str, err: serde_json::Error| {
-            let part = part.trim();
-            let what = match part.starts_with('{') {
-                true => {
-                    // The reader ends with the place, of which only the column is new.
-                    let reason = err.to_string();
-                    let reason = reason.split(" at line ").next().unwrap_or(&reason);
-                    format!("the {each} is not a whole JSON object: {reason}")
-                }
-                false => format!(
-                    "every {each} must be one JSON object, but this one is {}",
-                    shortened(part.lines().next().unwrap_or(""))
-                ),
-            };
-            Some((start, what))
+        let wrong = |start: usize, part: &str, err: &serde_json::Error| {
+            let at = At { start, item: 0 };
+            let what = not_an_object(each, part, err);
+            Some(Wrong { at, what })
         };
         if array {
             let mut start = 0;
@@ -275,10 +390,12 @@ impl<'t, 'n> Grid<'t, 'n> {
                 if self.rows() == most || nothing {
                     return None;
                 }
-                if let Err(err) = self.object(item, start + leading(item)) {
-                    return wrong(start + leading(item), item, err);
+                let at = start + leading(item);
+                match self.object(item, at, most) {
+                    Ok(()) => start = end + 1,
+                    Err(Unfit::Unread(err)) => return wrong(at, item, &err),
+                    Err(Unfit::Rows(wrong)) => return Some(*wrong),
                 }
-                start = end + 1;
             }
             return None;
         }
@@ -290,24 +407,40 @@ impl<'t, 'n> Grid<'t, 'n> {
                 at = end;
                 continue;
             }
-            let Err(err) = self.object(line, at) else {
-                at = end;
-                continue;
+            let err = match self.object(line, at, most) {
+                Ok(()) => {
+                    at = end;
+                    continue;
+                }
+                Err(Unfit::Unread(err)) => err,
+                Err(Unfit::Rows(wrong)) => return Some(*wrong),
             };
             // The object may go on on the lines below, or share its line with others.
             let start = at + leading(line);
             let mut values = serde_json::Deserializer::from_str(&text[at..]).into_iter();
             let next: Option<serde_json::Result<&RawValue>> = values.next();
             let read = match next {
-                Some(Ok(value)) if value.get().starts_with('{') => self.object(value.get(), start),
+                Some(Ok(value)) if value.get().starts_with('{') => {
+                    self.object(value.get(), start, most)
+                }
                 // One that goes on below may have what is wrong with it there.
-                Some(Err(below)) if err.is_eof() => Err(below),
-                _ => Err(err),
+                Some(Err(below)) if err.is_eof() => {
+                    if below.line() > 1 && !below.is_eof() {
+                        let lines = text[at..].split_inclusive('\n').take(below.line() - 1);
+                        let start = at + lines.map(str::len).sum::<usize>();
+                        let what = format!("the JSON object is broken here: {}", reason(&below));
+                        let at = At { start, item: 0 };
+                        return Some(Wrong { at, what });
+                    }
+                    Err(below.into())
+                }
+                _ => Err(err.into()),
             };
-            if let Err(err) = read {
-                return wrong(start, line, err);
+            match read {
+                Ok(()) => at += values.byte_offset(),
+                Err(Unfit::Unread(err)) => return wrong(start, line, &err),
+                Err(Unfit::Rows(wrong)) => return Some(*wrong),
             }
-            at += values.byte_offset();
         }
         None
     }
@@ -321,95 +454,44 @@ fn leading(text: &str) -> usize {
 /// The raw text of the wanted values.
 impl Texts for Grid<'_, '_> {
     fn text(&self, row: usize, column: usize) -> Option<&str> {
-        self.cells[row * self.names.len() + column]
+        self.cells[row * self.width + column]
     }
 }
 
-/// Reads one object into the row of a grid whose cells start at `row`.
-struct Object<'g, 't, 'n> {
-    grid: &'g mut Grid<'t, 'n>,
-    row: usize,
+/// Reads a list of objects as rows of a grid.
+struct Rows<'g, 't, 'w> {
+    grid: &'g mut Grid<'t, 'w>,
+    /// Where the object starts that the list is in.
+    start: usize,
+    most: usize,
 }
 
-impl<'t> DeserializeSeed<'t> for Object<'_, 't, '_> {
-    type Value = ();
-
-    fn deserialize<D: serde::Deserializer<'t>>(
-        self,
-        reader: D,
-    ) -> std::result::Result<(), D::Error> {
-        reader.deserialize_map(self)
-    }
-}
-
-impl<'t> Visitor<'t> for Object<'_, 't, '_> {
+impl<'t> Visitor<'t> for Rows<'_, 't, '_> {
     type Value = ();
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("an object")
+        f.write_str("a list of objects")
     }
 
-    fn visit_map<A: MapAccess<'t>>(self, mut fields: A) -> std::result::Result<(), A::Error> {
-        let grid = self.grid;
-        let mut index = 0;
-        while let Some(place) = fields.next_key_seed(Key {
-            names: grid.names,
-            keys: &mut grid.keys,
-            known: &mut grid.known,
-            index,
-        })? {
-            index += 1;
-            let Some(place) = place else {
-                fields.next_value::<IgnoredAny>()?;
+    fn visit_seq<A: SeqAccess<'t>>(self, mut items: A) -> std::result::Result<(), A::Error> {
+        let Rows { grid, start, most } = self;
+        for item in 1.. {
+            if grid.rows() == most {
+                while items.next_element::<IgnoredAny>()?.is_some() {}
+                break;
+            }
+            let row = grid.cells.len();
+            grid.cells.resize(row + grid.width, None);
+            let object = grid.row.object(&mut grid.cells[row..]);
+            let read = items.next_element_seed(object);
+            if let Ok(Some(())) = read {
+                grid.add(row, At { start, item });
                 continue;
-            };
-            let value: &'t RawValue = fields.next_value()?;
-            grid.seen[place] = true;
-            grid.cells[self.row + place] = Some(value.get()).filter(|raw| *raw != "null");
+            }
+            grid.cells.truncate(row);
+            return read.map(drop);
         }
         Ok(())
-    }
-}
-
-/// Reads the name of a field as its place among the wanted ones.
-struct Key<'g, 'n> {
-    names: &'n [&'n str],
-    keys: &'g mut Vec<(Box<str>, Option<usize>)>,
-    known: &'g mut Vec<Box<str>>,
-    index: usize,
-}
-
-impl<'t> DeserializeSeed<'t> for Key<'_, '_> {
-    type Value = Option<usize>;
-
-    fn deserialize<D: serde::Deserializer<'t>>(
-        self,
-        reader: D,
-    ) -> std::result::Result<Option<usize>, D::Error> {
-        reader.deserialize_str(self)
-    }
-}
-
-impl Visitor<'_> for Key<'_, '_> {
-    type Value = Option<usize>;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the name of a field")
-    }
-
-    fn visit_str<E>(self, key: &str) -> std::result::Result<Option<usize>, E> {
-        if let Some((known, place)) = self.keys.get(self.index)
-            && **known == *key
-        {
-            return Ok(*place);
-        }
-        let place = self.names.iter().position(|name| *name == key);
-        self.keys.truncate(self.index);
-        self.keys.push((key.into(), place));
-        if self.known.len() < NAMED && !self.known.iter().any(|known| **known == *key) {
-            self.known.push(key.into());
-        }
-        Ok(place)
     }
 }
 
@@ -466,11 +548,8 @@ impl Notation for Json {
             false => read::duration(raw),
         }
     }
-    /// A number or a truth value is a string too: that of its text.
+    /// Any other value is a string too: that of its text.
     fn string(&self, raw: &str, bytes: &mut Vec<u8>) -> Read<()> {
-        if raw.starts_with(['{', '[']) {
-            return Err(Unread::Form);
-        }
         bytes.extend_from_slice(said(raw)?.as_bytes());
         Ok(())
     }
@@ -479,11 +558,93 @@ impl Notation for Json {
     }
 }
 
+/// What stands around the rows of a file that is one object with a list of them in it: the
+/// values that `Around` wants.
+struct Frame {
+    values: Vec<Option<String>>,
+    seen: Seen,
+}
+
+impl Frame {
+    /// If `text` is one object with the list of its rows in it, what is between the brackets of
+    /// the list, and what stands around it.
+    fn of(text: &[u8], around: &Around) -> Option<(Range<usize>, Frame)> {
+        if around.of_list {
+            return None;
+        }
+        let start = after_mark(text);
+        let open = start + opening(&text[start..], &around.rows)?;
+        let close = closing(text, open + 1, 0)?;
+        let end = closing(text, close + 1, around.rows.steps.len() - 1)?;
+        if !text[end + 1..].trim_ascii().is_empty() {
+            return None;
+        }
+        // The object without its rows is read as others are, and has to be one.
+        let object = [&text[start..=open], &text[close..=end]].concat();
+        let object = String::from_utf8(object).ok()?;
+        let mut reader = Reader::new(&around.wanted);
+        let mut values = vec![None; around.wanted.cells];
+        reader.read(&object, &mut values).ok()?;
+        // Of two lists with one name the last counts, and that is another one.
+        let place = |value: &str| value.as_ptr() as usize - object.as_ptr() as usize;
+        if values[around.list].map(place) != Some(open - start) {
+            return None;
+        }
+        let frame = Frame {
+            values: values
+                .iter()
+                .map(|value| value.map(str::to_string))
+                .collect(),
+            seen: reader.seen,
+        };
+        Some((open + 1..close, frame))
+    }
+}
+
+/// Whether nothing follows the first object of a text, as far as can be seen: the text may have
+/// been cut short.
+pub(crate) fn is_alone(text: &[u8]) -> bool {
+    let start = after_mark(text);
+    let start = start + text[start..].len() - text[start..].trim_ascii_start().len();
+    let end = closing(text, (start + 1).min(text.len()), 0);
+    end.is_none_or(|end| text[end + 1..].trim_ascii().is_empty())
+}
+
+/// The name among `known`, those of the fields that are there, that someone who wrote `name`
+/// probably meant. A field that is `taken` is another column already.
+fn meant(name: &str, known: &[String], taken: impl Fn(&str) -> bool) -> Option<String> {
+    let known: Vec<&str> = known.iter().map(|name| &**name).collect();
+    let free = known.iter().copied().filter(|name| !taken(name));
+    if let Some(near) = nearest(name, free) {
+        return Some(near.to_string());
+    }
+    // The slip may be in the name of an object on the way to the value.
+    let steps = JsonPath::new(name).ok()?.steps;
+    for end in 1..steps.len() {
+        let (outer, inner) = steps.split_at(end);
+        let outer = outer.to_vec();
+        let outer = JsonPath { steps: outer }.to_string();
+        if !known.contains(&&*outer) {
+            let near = JsonPath::new(nearest(&outer, known)?).ok()?;
+            let path = inner
+                .iter()
+                .cloned()
+                .fold(near, |path, step| path.then(step));
+            return Some(path.to_string());
+        }
+    }
+    None
+}
+
 /// A file of JSON objects, or a part of a packed one. A field that an object lacks reads as null.
 struct File {
     shape: Arc<Shape>,
+    wants: Arc<Wants>,
     text: Arc<Text>,
+    /// What is between the brackets, if the text is one list, or the rows are in one.
     items: Option<Range<usize>>,
+    /// If that list is in an object that is all there is, what stands around it.
+    frame: Option<Frame>,
     /// The lines of the file that are before the text.
     lines: usize,
     /// For a part, all of the file, as it is packed.
@@ -491,8 +652,34 @@ struct File {
 }
 
 impl File {
+    /// A whole file, whose text is `bytes`.
+    fn of(shape: Arc<Shape>, wants: Arc<Wants>, text: Arc<Text>, bytes: &[u8]) -> Result<Self> {
+        let mut items = array_items(bytes, &shape.file)?;
+        let mut frame = None;
+        if let (None, Some(around)) = (&items, &wants.around)
+            && let Some((list, found)) = Frame::of(bytes, around)
+        {
+            items = Some(list);
+            frame = Some(found);
+        }
+        Ok(File {
+            shape,
+            wants,
+            text,
+            items,
+            frame,
+            lines: 0,
+            whole: None,
+        })
+    }
+
     fn array(&self) -> bool {
         self.items.is_some()
+    }
+
+    /// The way to the lists that the rows are in, if they are in lists.
+    fn rows(&self) -> Option<&JsonPath> {
+        self.wants.around.as_ref().map(|around| &around.rows)
     }
 
     fn text(&self, range: Range<usize>) -> Result<&str> {
@@ -501,95 +688,220 @@ impl File {
     }
 
     /// Says where in the file `at` is, for a message: on which line, or in which item.
-    fn place(&self, at: usize) -> String {
-        match &self.items {
+    fn place(&self, at: At) -> String {
+        let file = &self.shape.file;
+        let place = match &self.items {
             Some(items) => {
-                let before = OuterCommas::of(&self.text[items.start..at]).count();
-                format!("{}, item {}", self.shape.file, before + 1)
+                let before = OuterCommas::of(&self.text[items.start..at.start]).count();
+                format!("item {}", before + 1)
             }
-            None => {
-                let line = self.lines + line_of(&self.text, at);
-                format!("{}, line {line}", self.shape.file)
-            }
+            None => format!("line {}", self.lines + line_of(&self.text, at.start)),
+        };
+        match self.rows() {
+            Some(rows) if self.frame.is_some() => format!("{file}, {place} of `{rows}`"),
+            Some(rows) if at.item > 0 => format!("{file}, {place}, item {} of `{rows}`", at.item),
+            _ => format!("{file}, {place}"),
         }
     }
 
-    /// Whether any object of the file has the field `name`.
-    fn has(&self, name: &str) -> bool {
-        let seen = |text: &[u8]| {
-            let names = [name];
-            let mut grid = Grid::new(&names);
+    /// Whether `test` holds for any piece of the file, when `wants` is what is looked for.
+    fn any(&self, wants: &Wants, test: impl Fn(&Grid) -> bool + Sync) -> bool {
+        let holds = |text: &[u8]| {
+            let mut grid = Grid::new(wants);
+            // Of a list that all the rows are in, the pieces have no more than rows.
+            grid.lists &= self.frame.is_none();
             let text = std::str::from_utf8(text).unwrap_or("");
             grid.fill(text, self.array(), usize::MAX);
-            grid.seen[0]
+            test(&grid)
         };
         if let Some((packed, packing)) = &self.whole {
             let unpacked = Unpacked::new(packed, *packing, &self.shape.file);
             let parts = unpacked.map(|unpacked| parts(unpacked, Vec::new(), PIECE_BYTES));
             let mut parts = parts.into_iter().flatten().map_while(Result::ok);
-            return parts.any(|part| seen(&part.text));
+            return parts.any(|part| holds(&part.text));
         }
         let ranges = Ranges::new(self.text.clone(), self.items.clone(), PIECE_BYTES);
         let ranges: Vec<Range<usize>> = ranges.collect();
-        ranges.into_par_iter().any(|range| seen(&self.text[range]))
+        ranges.into_par_iter().any(|range| holds(&self.text[range]))
     }
 
-    /// What to say of a field that no object of the file has. `others` are the names of
-    /// fields that some do.
-    fn no_field(&self, name: &str, others: &[&str]) -> Error {
-        let file = &self.shape.file;
-        let hint = match (self.inner_list(), nearest(name, others.iter().copied())) {
-            (Some((list, count)), _) => format!(
-                "the file is one object, whose field `{list}` holds a list of {count} objects: \
-                 to read those, write that list to a file of its own"
-            ),
-            (None, Some(near)) => format!("did you mean `{near}`?"),
-            (None, None) => format!("its fields are {}", others.join(", ")),
-        };
-        Error::new(format!("no object of {file} has a field `{name}`; {hint}"))
+    /// Whether there is anything in the file for the column `name`.
+    fn has(&self, name: &str) -> bool {
+        // What stands around the only list was looked at when that was found.
+        let looked = self.frame.is_some() && outermost(name).is_some();
+        !looked && self.any(&Wants::new(&[name], self.rows()), |grid| grid.saw(0))
     }
 
-    /// If the file is one object with a list of objects in it, as what a web service answers
-    /// often is, the field that holds the list, and how many objects are in it.
-    fn inner_list(&self) -> Option<(String, usize)> {
-        use serde_json::{Map, Value};
-        let text = &self.text[after_mark(&self.text)..];
-        let one: Map<String, Value> = serde_json::from_slice(text).ok()?;
-        one.into_iter().find_map(|(name, value)| match value {
-            Value::Array(items) if !items.is_empty() && items.iter().all(Value::is_object) => {
-                Some((name, items.len()))
+    /// The first object of the text, or the first row of a list that has them all.
+    fn first(&self) -> &str {
+        let text = match &self.items {
+            Some(items) => {
+                let items = &self.text[items.clone()];
+                &items[..OuterCommas::of(items).next().unwrap_or(items.len())]
             }
-            _ => None,
-        })
+            None => &self.text[after_mark(&self.text)..],
+        };
+        let mut values = serde_json::Deserializer::from_slice(text).into_iter::<&RawValue>();
+        let first = values.next().and_then(|value| value.ok());
+        first.map_or("", |value| value.get())
+    }
+
+    /// What to say of a list for the rows that no object of the file has.
+    fn no_list(&self, rows: &JsonPath) -> Error {
+        let outline = Outline::of(self.first());
+        let lists = outline.lists.iter().map(|list| list.path.to_string());
+        let lists: Vec<String> = lists.collect();
+        let near = nearest(&rows.to_string(), lists.iter().map(|list| &**list));
+        let hint = match (near, &lists[..]) {
+            (Some(near), _) => format!("did you mean `{near}`?"),
+            (None, []) => "no field of the first one holds a list of objects".to_string(),
+            (None, [list]) => format!("the first one has `{list}`"),
+            (None, lists) => format!("the first one has `{}`", lists.join("`, `")),
+        };
+        let file = &self.shape.file;
+        Error::new(format!("no object of {file} has a list `{rows}`; {hint}"))
+    }
+
+    /// What to say of a column that there is nothing for in the file. `grid` has seen some of the
+    /// fields that there are.
+    fn no_field(&self, name: &str, grid: &Grid) -> Error {
+        let file = &self.shape.file;
+        let taken = |name: &str| self.shape.declares(name).is_some();
+        let fields = |names: &[String]| match names {
+            [] => "it has no fields".to_string(),
+            names => format!("its fields are {}", names.join(", ")),
+        };
+        let in_rows = &grid.row.seen.names;
+        let near = |name: &str, known: &[String]| {
+            let near = meant(name, known, taken);
+            near.map(|near| format!("did you mean `{near}`?"))
+        };
+        // A field of that name deeper in the first object.
+        let deeper = |outline: &Outline| {
+            let last = |path: &&JsonPath| {
+                let last = path.steps.last();
+                path.steps.len() > 1 && matches!(last, Some(Step::Field(last)) if **last == *name)
+            };
+            let path = outline.fields.iter().find(last)?;
+            Some(format!("did you mean `{path}`?"))
+        };
+        let (whose, hint) = match (self.rows(), &grid.around, outermost(name)) {
+            // A value around the rows.
+            (Some(_), Some((around, _)), Some(outer)) => {
+                let known = &around.seen.names;
+                let hint = if in_rows.iter().any(|known| *known == outer) {
+                    format!("the rows have one: name the column `{outer}`")
+                } else if let Some(near) = meant(outer, known, |_| false) {
+                    format!("did you mean `$.{near}`?")
+                } else {
+                    fields(known)
+                };
+                let message = format!("no object of {file} has a field `{outer}`; {hint}");
+                return Error::new(message);
+            }
+            (Some(rows), Some((around, _)), None) => {
+                let whose = format!("no item of `{rows}` in {file}");
+                let hint = if around.seen.names.iter().any(|known| *known == *name) {
+                    format!("the object around them has one: name the column `$.{name}`")
+                } else {
+                    let near = near(name, in_rows);
+                    near.unwrap_or_else(|| fields(in_rows))
+                };
+                (whose, hint)
+            }
+            _ => {
+                let first = self.first();
+                let outline = Outline::of(first);
+                let has = |list: &&List| {
+                    let wants = Wants::new(&[name], None);
+                    let mut grid = Grid::new(&wants);
+                    grid.fill(list.first(), true, 1);
+                    grid.saw(0)
+                };
+                let list = |list: &List| {
+                    let (path, count) = (&list.path, list.count());
+                    format!(
+                        "its field `{path}` holds a list of {count} objects: to read those, add \
+                         `rows = {}`",
+                        Quoted(&path.to_string())
+                    )
+                };
+                let with_it = outline.lists.iter().find(has).map(list);
+                let hint = with_it
+                    .or_else(|| near(name, in_rows))
+                    .or_else(|| deeper(&outline))
+                    .or_else(|| {
+                        let alone = !self.array() && is_alone(&self.text);
+                        outline.lists.first().filter(|_| alone).map(list)
+                    });
+                let whose = format!("no object of {file}");
+                (whose, hint.unwrap_or_else(|| fields(in_rows)))
+            }
+        };
+        Error::new(format!("{whose} has a field `{name}`; {hint}"))
+    }
+
+    /// Once the first piece is read, looks for what is wanted and nowhere in the file.
+    fn check(&self, grid: &Grid) -> Result<()> {
+        if let Some(rows) = self.rows()
+            && grid.objects > 0
+            && !grid.saw_list()
+            && !self.any(&Wants::new(&[], Some(rows)), |grid| grid.saw_list())
+        {
+            return Err(self.no_list(rows));
+        }
+        if grid.rows() == 0 {
+            return Ok(());
+        }
+        // A field that may be missing may be missing everywhere: programs leave out the
+        // fields that have no value. But when a field has the name of a wanted one but
+        // for a letter, or stands around the rows and not in them, or none of the wanted
+        // ones is there, the type is wrong.
+        let fields = self.shape.read.fields.iter().enumerate();
+        let none = fields.clone().all(|(column, _)| !grid.saw(column));
+        let taken = |name: &str| self.shape.declares(name).is_some();
+        let in_rows = &grid.row.seen.names;
+        for (_, field) in fields.filter(|(column, _)| !grid.saw(*column)) {
+            let named = |known: &[String], name: &str| known.iter().any(|known| *known == *name);
+            let suspect = match (outermost(&field.name), &grid.around) {
+                (Some(outer), Some((around, _))) => {
+                    let near = meant(outer, &around.seen.names, |_| false);
+                    near.is_some() || named(in_rows, outer)
+                }
+                (None, Some((around, _))) if named(&around.seen.names, &field.name) => true,
+                _ => meant(&field.name, in_rows, taken).is_some(),
+            };
+            if (none || suspect) && !self.has(&field.name) {
+                return Err(self.no_field(&field.name, grid));
+            }
+        }
+        Ok(())
     }
 
     /// Reads a piece of the file. The first one also looks for wanted fields that are not in
     /// the file at all.
     fn read(&self, range: Range<usize>, first: bool, batches: &mut Batches) -> Result<()> {
         let shape = &*self.shape;
-        let names: Vec<&str> = shape.read.fields.iter().map(|field| &*field.name).collect();
-        let mut grid = Grid::new(&names);
+        let mut grid = Grid::new(&self.wants);
+        if let (Some(frame), Some(around)) = (&self.frame, &self.wants.around) {
+            let values = frame.values.iter().map(|value| value.as_deref());
+            let reader = Reader::after(&around.wanted, frame.seen.clone());
+            grid.around = Some((reader, values.collect()));
+            grid.lists = false;
+        }
         let text = self.text(range.clone())?;
         let wrong = grid.fill(text, self.array(), shape.most());
-        if first && grid.rows() > 0 {
-            // A field that may be missing may be missing everywhere: programs leave out the
-            // fields that have no value. But when a field has the name of a wanted one but
-            // for a letter, or none of the wanted ones is there, the type is wrong.
-            let known = grid.known.iter().map(|name| &**name);
-            let undeclared: Vec<&str> = known
-                .filter(|name| shape.declares(name).is_none())
-                .collect();
-            let none = !grid.seen.contains(&true);
-            let fields = shape.read.fields.iter().zip(&grid.seen);
-            for (field, _) in fields.filter(|(_, seen)| !**seen) {
-                let suspect = none || nearest(&field.name, undeclared.iter().copied()).is_some();
-                if suspect && !self.has(&field.name) {
-                    return Err(self.no_field(&field.name, &undeclared));
-                }
-            }
+        if first {
+            self.check(&grid)?;
         }
 
-        let places: Vec<usize> = (0..names.len()).collect();
+        let place = |at: At| {
+            self.place(At {
+                start: range.start + at.start,
+                item: at.item,
+            })
+        };
+        let places: Vec<usize> = (0..shape.read.fields.len()).collect();
         let plain = || Spelling::plain(shape.zone);
         let notation = Json(shape.spelling.clone().unwrap_or_else(plain));
         let cells = Cells {
@@ -599,25 +911,20 @@ impl File {
             nulls: Nulls::None,
         };
         let told = |row: usize, index: usize, fault: Fault| {
-            let place = self.place(range.start + grid.starts[row]);
             let what = shape.told(&fault, &shape.read.fields[index], "field");
-            format!("{place}: {what}")
+            format!("{}: {what}", place(grid.places[row]))
         };
         let bad = shape.rows(&cells, &notation, batches, told)?;
-        if let Some((row, place, fault)) = bad {
-            let field = &shape.read.fields[place];
+        if let Some((row, index, fault)) = bad {
+            let field = &shape.read.fields[index];
             // Which is the word for it when no object has the field.
             if matches!(fault, Fault::Missing(_)) && !self.has(&field.name) {
-                let known: Vec<&str> = grid.known.iter().map(|name| &**name).collect();
-                return Err(self.no_field(&field.name, &known));
+                return Err(self.no_field(&field.name, &grid));
             }
-            return Err(Error::new(told(row, place, fault)));
+            return Err(Error::new(told(row, index, fault)));
         }
         match wrong {
-            Some((at, what)) => {
-                let place = self.place(range.start + at);
-                Err(Error::new(format!("{place}: {what}")))
-            }
+            Some(Wrong { at, what }) => Err(Error::new(format!("{}: {what}", place(at)))),
             None => Ok(()),
         }
     }
@@ -633,12 +940,15 @@ fn piece(file: Arc<File>, range: Range<usize>, first: bool) -> Piece {
 
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let shown = &scan.display_path;
+    let names: Vec<&str> = shape.read.fields.iter().map(|field| &*field.name).collect();
+    let wants = Arc::new(Wants::new(&names, scan.read.rows.as_ref()));
     let mut text = Arc::new(Text::open(scan)?);
     if let Some(packing) = Packing::of(&text) {
         let mut unpacked = Unpacked::new(&text, packing, shown)?;
         let mut held = Vec::new();
         unpacked.fill(&mut held, PIECE_BYTES)?;
-        if !starts_array(&held) {
+        // A list, or an object that has all the rows in it, is looked at from both of its ends.
+        if !starts_array(&held) && (wants.around.is_none() || !is_alone(&held)) {
             let shape = shape.clone();
             let parts = parts(unpacked, held, PIECE_BYTES).enumerate();
             return Ok(Box::new(parts.map(move |(index, part)| match part {
@@ -647,8 +957,10 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                     let whole = 0..part.text.len();
                     let file = File {
                         shape: shape.clone(),
+                        wants: wants.clone(),
                         text: part.text,
                         items: None,
+                        frame: None,
                         lines: part.lines,
                         whole: Some((text.clone(), packing)),
                     };
@@ -656,19 +968,12 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                 }
             })));
         }
-        // An array is looked at from both of its ends.
         text = Arc::new(Text::Held(unpacked.rest(held)?));
     }
-    let items = text.read(shown, |text| array_items(text, shown))?;
-    let ranges = Ranges::new(text.clone(), items.clone(), PIECE_BYTES);
-    let file = Arc::new(File {
-        shape: shape.clone(),
-        text,
-        items,
-        lines: 0,
-        whole: None,
-    });
-    let pieces = ranges.enumerate();
+    let file = Arc::new(text.read(shown, |bytes| {
+        File::of(shape.clone(), wants, text.clone(), bytes)
+    })?);
+    let pieces = Ranges::new(text, file.items.clone(), PIECE_BYTES).enumerate();
     Ok(Box::new(pieces.map(move |(index, range)| {
         piece(file.clone(), range, index == 0)
     })))
@@ -684,23 +989,26 @@ mod tests {
     /// Reads a text as a file cut into pieces of about `target` bytes: the rows as text, and
     /// the message if there is one.
     fn read(text: &str, fields: &[(&str, ColType)], target: usize) -> (Vec<String>, String) {
-        let fields = fields
-            .iter()
-            .map(|(name, ty)| Field::new(*name, *ty))
-            .collect();
-        let shape = Arc::new(Shape::plain("x.json", fields));
+        read_in(None, text, fields, target)
+    }
+
+    /// The same for rows that are in lists inside the objects.
+    fn read_in(
+        rows: Option<&str>,
+        text: &str,
+        fields: &[(&str, ColType)],
+        target: usize,
+    ) -> (Vec<String>, String) {
+        let rows = rows.map(|rows| JsonPath::to_rows(rows).unwrap());
+        let columns = fields.iter().map(|(name, ty)| Field::new(*name, *ty));
+        let shape = Arc::new(Shape::plain("x.json", columns.collect()));
         let text = Arc::new(Text::Held(text.as_bytes().to_vec()));
         let mut batches = Batches::default();
         let mut run = || {
-            let items = array_items(&text, "x.json")?;
-            let ranges = Ranges::new(text.clone(), items.clone(), target);
-            let file = File {
-                shape: shape.clone(),
-                text: text.clone(),
-                items,
-                lines: 0,
-                whole: None,
-            };
+            let names: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+            let wants = Arc::new(Wants::new(&names, rows.as_ref()));
+            let file = File::of(shape.clone(), wants, text.clone(), &text)?;
+            let ranges = Ranges::new(text.clone(), file.items.clone(), target);
             for (index, range) in ranges.enumerate() {
                 file.read(range, index == 0, &mut batches)?;
             }
@@ -826,10 +1134,10 @@ mod tests {
             )
         );
         assert_eq!(
-            message("{\"id\":{}}", TEXT),
+            message("{\"id\":{}}", INT),
             (
                 0,
-                "x.json, line 1: cannot read '{}' as a string for field `id`".into()
+                "x.json, line 1: cannot read '{}' as an int for field `id`".into()
             )
         );
         assert_eq!(
@@ -851,6 +1159,183 @@ mod tests {
             rows == 1 && cut.starts_with("x.json, line 2: the line is not a whole"),
             "{cut}"
         );
+        assert_eq!(
+            message("{\"id\":1}\n{\n\"id\":2,\n\"s\":x\n}\n", INT),
+            (
+                1,
+                "x.json, line 4: the JSON object is broken here: expected value".into()
+            )
+        );
+    }
+
+    #[test]
+    fn values_inside_objects_and_lists_have_their_path_as_a_name() {
+        let lines = r#"{"id":1,"by":{"name":"Ann","at":{"city":"Lampang"}},"tags":["x","y"]}
+{"id":2,"by":{"at":null},"tags":[]}
+{"id":3,"by.name":"Bo","tags":[{"n": 1}, null, 5]}
+{"id":4,"by":"Cy","tags":"none"}"#;
+        let columns = [
+            ("id", INT),
+            ("by.name", TEXT),
+            ("by.at.city", TEXT),
+            ("tags[1]", TEXT),
+            ("tags", TEXT),
+            ("by", TEXT),
+        ];
+        let rows = [
+            r#"1 Ann Lampang y ["x","y"] {"name":"Ann","at":{"city":"Lampang"}}"#,
+            r#"2 - - - [] {"at":null}"#,
+            r#"3 Bo - - [{"n": 1}, null, 5] -"#,
+            "4 - - - none Cy",
+        ];
+        let array = format!("[{}]", lines.replace('\n', ","));
+        for (text, target) in [(lines, 1), (lines, 1000), (&array, 1), (&array, 1000)] {
+            let found = read(text, &columns, target);
+            assert_eq!(found, (rows.map(String::from).to_vec(), String::new()));
+        }
+        let message = |column, ty| read(lines, &[("id", INT), (column, ty)], 1000).1;
+        assert_eq!(
+            message("by.name", ColType::required(DataType::Str)),
+            "x.json, line 2: field `by.name` has no value, but is declared `string`; declare it \
+             `string?`"
+        );
+        assert_eq!(
+            message("by.at", INT),
+            "x.json, line 1: cannot read '{\"city\":\"Lampang\"}' as an int for field `by.at`"
+        );
+        assert_eq!(
+            message("by.nam", TEXT),
+            "no object of x.json has a field `by.nam`; did you mean `by.name`?"
+        );
+        assert_eq!(
+            message("tag[0]", TEXT),
+            "no object of x.json has a field `tag[0]`; did you mean `tags[0]`?"
+        );
+        assert_eq!(
+            message("city", INT),
+            "no object of x.json has a field `city`; did you mean `by.at.city`?"
+        );
+        // One that is only missing is null.
+        assert_eq!(message("by.phone", TEXT), "");
+    }
+
+    #[test]
+    fn rows_can_stand_in_the_lists_of_objects() {
+        let columns = [
+            ("$.id", INT),
+            ("sku", TEXT),
+            ("n.of", INT),
+            ("$.by.name", TEXT),
+        ];
+        let columns = columns.map(|(name, ty)| (name, ColType::nullable(ty.dtype)));
+        let lines = r#"{"id":1,"by":{"name":"Ann"},"items":[{"sku":"a","n":{"of":1}},{"sku":"]"}]}
+{"id":2,"items":[]}
+{"id":3}
+{"items":[{"n.of":4,"sku":"c"},{}],"id":4}
+{"items":null}"#;
+        let rows = ["1 a 1 Ann", "1 ] - Ann", "4 c 4 -", "4 - - -"].map(String::from);
+        let spread = lines.replace(",\"items\"", ",\n  \"items\"");
+        let array = format!("[{}]", lines.replace('\n', ","));
+        for text in [lines, &spread, &array] {
+            for target in [1, 30, 1000] {
+                let found = read_in(Some("items"), text, &columns, target);
+                assert_eq!(
+                    found,
+                    (rows.to_vec(), String::new()),
+                    "{text} cut at {target}"
+                );
+            }
+        }
+
+        // One object that has them all is cut between the rows.
+        let one = r#" {"id": 7, "answer": {"items": [{"sku": "a", "n": {"of": 1}} , {"sku": "b"},
+            {"n.of": 3}]}, "by": {"name": "Cy"}} "#;
+        let rows = ["7 a 1 Cy", "7 b - Cy", "7 - 3 Cy"].map(String::from);
+        for target in [1, 30, 1000] {
+            let found = read_in(Some("answer.items"), one, &columns, target);
+            assert_eq!(found, (rows.to_vec(), String::new()), "cut at {target}");
+        }
+        for empty in [
+            r#"{"items":[]}"#,
+            r#"{"items": [ ] }"#,
+            r#"{"items":null}"#,
+            "",
+            "[]",
+        ] {
+            let found = read_in(Some("items"), empty, &columns, 1000);
+            assert_eq!(found, (vec![], String::new()), "{empty}");
+        }
+    }
+
+    #[test]
+    fn a_message_says_which_item_of_a_list_is_wrong() {
+        let columns = [("n", INT), ("$.id", INT)];
+        let message = |text: &str| read_in(Some("items"), text, &columns, 1000).1;
+        let several = |last: &str| format!("{{\"items\":[],\"id\":1}}\n{last}");
+        assert_eq!(
+            message(&several(r#"{"id":2,"items":[{"n":1},{"n":1.5}]}"#)),
+            "x.json, line 2, item 2 of `items`: cannot read '1.5' as an int for field `n`; it has \
+             digits after the point, so read it as `float` or `decimal`"
+        );
+        assert_eq!(
+            message(&several(r#"{"id":2,"items":[{"n":1},{"n":2},[3]]}"#)),
+            "x.json, line 2, item 3 of `items`: every item must be one JSON object, but this one \
+             is [3]"
+        );
+        assert_eq!(
+            message(&several(r#"{"id":2,"items":{"n":1}}"#)),
+            "x.json, line 2: `items` must be a list of objects, but is {\"n\":1}"
+        );
+        assert_eq!(
+            message(r#"{"id":2,"items":[{"n":1},{"n":2},5]}"#),
+            "x.json, item 3 of `items`: every item must be one JSON object, but this one is 5"
+        );
+        assert_eq!(
+            message(r#"{"id":2,"items":[{"n":1},{}]}"#),
+            "x.json, item 2 of `items`: field `n` has no value, but is declared `int`; declare it \
+             `int?`"
+        );
+        assert_eq!(
+            message(r#"{"id":2,"item":[{"n":1}]}"#),
+            "no object of x.json has a list `items`; did you mean `item`?"
+        );
+        assert_eq!(
+            message(r#"{"id":2,"data":{"rows":[{"n":1}]}}"#),
+            "no object of x.json has a list `items`; the first one has `data.rows`"
+        );
+        assert_eq!(
+            message(r#"{"id":2,"names":["n"]}"#),
+            "no object of x.json has a list `items`; no field of the first one holds a list of \
+             objects"
+        );
+        assert_eq!(
+            message(r#"{"items":[{"n":1}]}"#),
+            "no object of x.json has a field `id`; its fields are items"
+        );
+
+        let one = r#"{"id":2,"page":1,"items":[{"n":1,"id":5,"by":{"name":"Ann"}}]}"#;
+        let message = |column| read_in(Some("items"), one, &[(column, TEXT), ("n", INT)], 1000).1;
+        for (column, expected) in [
+            (
+                "page",
+                "no item of `items` in x.json has a field `page`; the object around them has one: \
+                 name the column `$.page`",
+            ),
+            (
+                "$.n",
+                "no object of x.json has a field `n`; the rows have one: name the column `n`",
+            ),
+            (
+                "$.pages",
+                "no object of x.json has a field `pages`; did you mean `$.page`?",
+            ),
+            (
+                "by.nam",
+                "no item of `items` in x.json has a field `by.nam`; did you mean `by.name`?",
+            ),
+        ] {
+            assert_eq!(message(column), expected);
+        }
     }
 
     #[test]
@@ -878,18 +1363,10 @@ mod tests {
         let answer = r#"{"page":1,"next":null,"data":[{"id":1},{"id":2}]}"#;
         let (rows, message) = read(answer, &[("id", INT)], 1000);
         assert!(rows.is_empty());
-        assert!(
-            message.contains("whose field `data` holds a list of 2 objects"),
-            "{message}"
+        assert_eq!(
+            message,
+            "no object of x.json has a field `id`; its field `data` holds a list of 2 objects: to \
+             read those, add `rows = \"data\"`"
         );
-    }
-
-    #[test]
-    fn commas_inside_an_item_do_not_end_it() {
-        let commas = |text: &str| OuterCommas::of(text.as_bytes()).collect::<Vec<_>>();
-        assert_eq!(commas("1,2"), [1]);
-        assert_eq!(commas(r#"{"a":[1,2]},"x,\"y",3"#), [11, 19]);
-        assert_eq!(commas(r#""\\",5"#), [4]);
-        assert!(commas("\"never closed, or so").is_empty());
     }
 }

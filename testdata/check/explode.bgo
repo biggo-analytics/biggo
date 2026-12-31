@@ -1,0 +1,18 @@
+// Mistakes in taking a string apart into rows.
+let orders = from_rows([{ id: 1, tags: "a, b", items: "[1, 2]" }])
+
+orders |> explode()
+orders |> explode(id)
+orders |> explode(tag)
+orders |> explode(id, json = true)
+orders |> explode(tags, "")
+orders |> explode(tags, sep = ",")
+orders |> explode(tags, json = 1)
+let json = true
+orders |> explode(tags, json = json)
+orders |> explode(tags, ",", json = true)
+orders |> explode(json = true, tags)
+orders |> explode(tags, ",", ";")
+// An item of a JSON list can be null, a part of any other string cannot.
+let part: string = to_rows(orders |> explode(tags))[0].tags
+let item: string = to_rows(orders |> explode(items, json = true))[0].items

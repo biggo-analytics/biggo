@@ -1,0 +1,12 @@
+{
+  "page": 1,
+  "next": null,
+  "result": {
+    "rows": [
+      {"id": 1, "user": {"login": "ann"}, "at": "2026-01-05T09:00:00"},
+      {"id": 2, "user": {"login": "bo"}, "at": "2026-01-06T10:30:00"},
+      {"id": 3, "user": {}, "at": null}
+    ],
+    "total": 3
+  }
+}

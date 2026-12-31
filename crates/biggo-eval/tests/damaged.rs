@@ -1,7 +1,7 @@
 //! Files of every format with a part of them changed, cut out or doubled. A program that reads
 //! one gets rows or an error, and goes on either way: none of them ends the process.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use biggo_eval::{Outcome, Session};
 
@@ -21,6 +21,37 @@ const FILES: [(&str, &str, &str); 7] = [
     ),
     ("t.db", "write_sql(t, \"t.db\", \"t\")", "read_sql"),
 ];
+
+/// JSON files whose rows are in lists inside objects: the name of each, its text, and the call
+/// that reads it.
+fn nested() -> [(&'static str, String, String); 2] {
+    let item = |i: usize| {
+        let day = i % 28 + 1;
+        format!("{{\"n\": {i}, \"at\": {{\"day\": \"2026-01-{day:02}\", \"of\": [\"x\", {i}]}}}}")
+    };
+    let items = |range: std::ops::Range<usize>| range.map(item).collect::<Vec<_>>().join(", ");
+    let line = |i: usize| {
+        let items = items(i..i + i % 4);
+        format!("{{\"id\": {i}, \"by\": {{\"name\": \"{i}\"}}, \"items\": [{items}]}}\n")
+    };
+    let row = "{ n: int?, `at.day`: date?, `at.of[1]`: string?, `$.by.name`: string? }";
+    let read = |call: &str| format!("read_json<{row}>({call})");
+    [
+        (
+            "nested.jsonl",
+            (0..100).map(line).collect(),
+            read("\"nested.jsonl\", rows = \"items\""),
+        ),
+        (
+            "one.json",
+            format!(
+                "{{\"page\": 1, \"data\": {{\"rows\": [{}]}}, \"by\": {{\"name\": null}}}}",
+                items(0..100)
+            ),
+            read("\"one.json\", rows = \"data.rows\""),
+        ),
+    ]
+}
 
 /// Numbers that look like chance, the same in every run.
 fn chance(mut seed: u64) -> impl FnMut(usize) -> usize {
@@ -69,17 +100,25 @@ fn read_damaged(folder: &Path, rounds: usize) -> Vec<(usize, usize)> {
       day: add_days(@2026-01-05, i), ok: i % 3 == 0
     } }))";
     session.run("t", rows, Outcome::Unused).unwrap();
-    let mut counts = Vec::new();
+    let mut files = Vec::new();
     for (name, write, read) in FILES {
         session.run("t", write, Outcome::Unused).unwrap();
-        let path = folder.join(name);
-        let whole = std::fs::read(&path).unwrap();
         let query = if read == "read_sql" {
             ", \"select * from t\""
         } else {
             ""
         };
-        let program = format!("len(to_rows({read}<{ROW}>(\"{name}\"{query})))");
+        files.push((name, format!("{read}<{ROW}>(\"{name}\"{query})")));
+    }
+    for (name, text, read) in nested() {
+        std::fs::write(folder.join(name), text).unwrap();
+        files.push((name, read));
+    }
+    let mut counts = Vec::new();
+    for (name, read) in files {
+        let path = folder.join(name);
+        let whole = std::fs::read(&path).unwrap();
+        let program = format!("len(to_rows({read}))");
         let mut below = chance(name.len() as u64);
         let mut count = (0, 0);
         for round in 0..rounds {
@@ -103,14 +142,74 @@ fn read_damaged(folder: &Path, rounds: usize) -> Vec<(usize, usize)> {
     counts
 }
 
+/// How many files are tried of each kind. `BIGGO_DAMAGED=20000` tries more of them than there
+/// is time for every day.
+fn rounds() -> usize {
+    let rounds = std::env::var("BIGGO_DAMAGED").ok();
+    rounds.map_or(300, |rounds| rounds.parse().expect("a number of files"))
+}
+
+fn folder(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("biggo-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// A sheet is written into a workbook that is damaged, or the file stays as it was.
+#[test]
+fn a_damaged_workbook_is_written_into_or_left_alone() {
+    let folder = folder("damaged-book");
+    let mut session = Session::new(Vec::new());
+    session.vm().set_base_dir(&folder);
+    let mut run = |program: &str| session.run("t", program, Outcome::Returned);
+    let of = |sheet: &str| format!("write_excel(t, \"b.xlsx\", sheet = \"{sheet}\")");
+    run("let t = from_rows(map(range(0, 20), fn(i) { { id: i, name: \"n\" + to_string(i) } }))")
+        .unwrap();
+    for sheet in ["A", "B", "C"] {
+        run(&of(sheet)).unwrap();
+    }
+    let path = folder.join("b.xlsx");
+    let whole = std::fs::read(&path).unwrap();
+    let mut below = chance(5);
+    let mut count = (0, 0);
+    for round in 0..rounds() {
+        let data = match round {
+            0 => whole.clone(),
+            _ => damaged(&whole, &mut below),
+        };
+        std::fs::write(&path, &data).unwrap();
+        let sheet = ["B", "D"][round % 2];
+        match run(&of(sheet)) {
+            Ok(_) => {
+                let read = format!(
+                    "len(to_rows(read_excel<{{ id: int, name: string }}>(\"b.xlsx\", sheet = \
+                     \"{sheet}\")))"
+                );
+                let rows = run(&read).map_err(|failure| failure.render());
+                assert_eq!(
+                    rows.map(|rows| rows.to_string()),
+                    Ok("20".into()),
+                    "{round}"
+                );
+                count.0 += 1;
+            }
+            Err(failure) => {
+                let message = failure.render();
+                assert!(round > 0, "{message}");
+                assert!(message.contains("cannot write b.xlsx"), "{message}");
+                assert_eq!(std::fs::read(&path).unwrap(), data);
+                count.1 += 1;
+            }
+        }
+    }
+    assert!(count.0 > 0 && count.1 > 0, "{count:?}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 #[test]
 fn a_damaged_file_does_not_end_the_program() {
-    let folder = std::env::temp_dir().join(format!("biggo-damaged-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
-    // `BIGGO_DAMAGED=20000` tries more of them than there is time for every day.
-    let rounds = std::env::var("BIGGO_DAMAGED").ok();
-    let rounds = rounds.map_or(300, |rounds| rounds.parse().expect("a number of files"));
-    for (read, refused) in read_damaged(&folder, rounds) {
+    let folder = folder("damaged");
+    for (read, refused) in read_damaged(&folder, rounds()) {
         // Both happen, or the damage is none, or is all there is.
         assert!(read > 0 && refused > 0, "{read} read, {refused} refused");
     }

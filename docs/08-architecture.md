@@ -40,21 +40,22 @@ bytecode ── VM ──► values (int, string, list, record, closure, ...)
 | Crate | Role | Approximate size |
 | --- | --- | --- |
 | `biggo-syntax` | spans, tokens, lexer, parser, AST, diagnostics, text forms of decimal/datetime | 5,400 lines |
-| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 14,300 |
-| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 7,100 |
-| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 19,600 |
+| `biggo-types` | name binding, type checking, schema inference, converting the AST to HIR | 14,400 |
+| `biggo-plan` | schema, column expressions, logical plan, optimizer, how a single value is read from text | 7,200 |
+| `biggo-exec` | engine: reading/writing files and databases, filter, aggregate, join, sort, window | 23,400 |
 | `biggo-eval` | bytecode compiler, VM, `Session` (including `import`) | 5,600 |
 | `biggo-fmt` | formatter | 1,000 |
 | `biggo-lsp` | language server | 900 |
 | `biggo-cli` | the `biggo` command: run, repl, check, test, build, ... | 1,900 |
 
-Dependencies go one way: `syntax` ← `plan` ← `types` ← `eval` → `exec`.
-`biggo-types` knows nothing about the engine (only the shape of a plan), and `biggo-exec` knows
-nothing about the language (it takes a plan in and returns Arrow batches). What both need for a
-single value, such as what counts as a date or what `like` matches, is in `biggo-plan`. The main
-external dependencies are `arrow` / `parquet` (data format and compute kernels), `rayon` (thread
-pool), `rusqlite` (bundled SQLite), `postgres`, `mysql` and `rustls` (database servers), `calamine`
-and `rust_xlsxwriter` (Excel), `flate2` and `zstd` (packed files), `memmap2`, `hashbrown`.
+Dependencies go one way: `syntax` ← `plan` ← `types` ← `eval` → `exec`. `biggo-types` knows nothing
+about the engine (only the shape of a plan), and `biggo-exec` knows nothing about the language (it
+takes a plan in and returns Arrow batches). What both need for a single value, such as what counts
+as a date or what `like` matches, is in `biggo-plan`. The main external dependencies are `arrow` /
+`parquet` (data format and compute kernels), `rayon` (thread pool), `rusqlite` (bundled SQLite),
+`postgres`, `mysql` and `rustls` (database servers), `calamine` and `rust_xlsxwriter` (Excel), with
+`zip` and `quick-xml` for a workbook that is changed, `flate2` and `zstd` (packed files), `memmap2`,
+`hashbrown`.
 
 ## Front end: from text to AST
 
@@ -244,20 +245,23 @@ it pulls as many batches as there are cores, processes them at the same time, an
 **in the original order**. Before each such round it looks whether somebody has pressed Ctrl-C
 (`stop.rs`).
 
-**Scan** (`scan.rs`): a file is split into "pieces" that can be decoded independently. CSV (`csv.rs`)
-and JSON (`json.rs`) are cut every 2 MiB at the end of a row. In CSV, whether a line break is inside a
-quoted value depends on all the text before it, so the text is looked at in blocks, several at once,
-for each state that a block can start in. A row of JSON ends before a line that begins with a brace, and
-in one array of objects the commas between them are found by going through the text on one core. Pieces
-are decoded as many at a time as there are cores, and the scan's filter runs inside the piece. The size
-of a piece is fixed and does not depend on the number of cores, so that the batches that flow out are the
-same on every machine. In a piece the fields are found first, and then each wanted column is read from
-top to bottom. Every source reads a text as `biggo_plan::read` says, so that a value which is written the
-same is read the same from a CSV file, a workbook or a database. Where the call names another form for
-numbers or dates, a `Spelling` (`biggo-plan/src/spelling.rs`) reads the texts instead, in all of the
-sources that take one. A value that cannot be read is a `Fault`: it ends the piece, or, with
-`on_error = "null"`, it is null, and the piece counts it. What there is to say of a whole query is kept
-in the `Notes` of its plan, which the command prints when the program has ended.
+**Scan** (`scan.rs`): a file is split into "pieces" that can be decoded independently. CSV
+(`csv.rs`) and JSON (`json.rs`) are cut every 2 MiB at the end of a row. In CSV, whether a line
+break is inside a quoted value depends on all the text before it, so the text is looked at in
+blocks, several at once, for each state that a block can start in. A row of JSON ends before a line
+that begins with a brace. In a list of objects, `cuts.rs` finds the commas between them, looking at
+blocks in the same way. Pieces are decoded as many at a time as there are cores, and the scan's
+filter runs inside the piece. The size of a piece is fixed and does not depend on the number of
+cores, so that the batches that flow out are the same on every machine. In a piece the fields are
+found first, and then each wanted column is read from top to bottom. Of an object of a JSON file,
+`wanted.rs` takes the fields and the paths that a row type names, in one pass over its text, and
+steps over the rest. When a field is missing, `outline.rs` says what the file has instead. Every
+source reads a text as `biggo_plan::read` says, so that a value which is written the same is read
+the same from a CSV file, a workbook or a database. Where the call names another form for numbers or
+dates, a `Spelling` (`biggo-plan/src/spelling.rs`) reads the texts instead, in all of the sources
+that take one. A value that cannot be read is a `Fault`: it ends the piece, or, with
+`on_error = "null"`, it is null, and the piece counts it. What there is to say of a whole query is
+kept in the `Notes` of its plan, which the command prints when the program has ended.
 
 A packed file (`packed.rs`) has to be unpacked from its start to its end. One core does that and cuts what
 comes out at the same places as if it were a file, so that the batches are the same. The pieces are decoded
@@ -279,6 +283,12 @@ a damaged file, and `guard.rs` makes an error of that.
 are added to a file are gathered in a file beside it too, and copied to its end when all of them are there;
 if that fails, the file is cut back to the length it had. CSV and JSON text (`write.rs`) is made of one
 batch on each core, and written in the order of the batches.
+
+A workbook that is there already is changed as little as can be (`workbook.rs`). The new sheet is
+first written as a workbook of its own. Then the parts of the old one are copied into the new file
+byte by byte, but for the sheet that is replaced and the few parts that have to know of it: the list
+of the sheets, the texts and the styles that they share. In those, `markup.rs` changes only the
+places that say something else, so that what biggo knows nothing of is still there.
 
 **Keys** (`keys.rs`), by which rows are grouped or joined, have one of three forms: a number or a date
 is a word of 8 bytes, a single text is its bytes, and anything else is encoded as bytes in Arrow's row
@@ -382,7 +392,7 @@ branches are evaluated and then one is selected, which is faster.
 | optimizer | `biggo-eval/tests/pipelines.rs` | pipelines made at random give what the same pipelines give with `collect` after every step, and never an error that those do not |
 | sources | `biggo-eval/tests/sources.rs` | the same text or number is read the same from CSV, JSON, Parquet, Excel and SQLite, as each type |
 | many tables | `biggo-cli/tests/tpch.rs` | the 22 queries of `bench/tpch`, on 1 and on 7 threads, have the recorded answers; `bench/tpch/check.py` compares those with DuckDB |
-| damaged files | `biggo-eval/tests/damaged.rs` | files of every format with a part of them changed, cut out or doubled give rows or an error, never a crash |
+| damaged files | `biggo-eval/tests/damaged.rs` | files of every format with a part of them changed, cut out or doubled give rows or an error, never a crash; a sheet is written into a damaged workbook, or the file stays as it was |
 | formatter | `biggo-fmt/tests` | formatting does not change the meaning, and formatting again gives the same result, for every example file |
 | docs | `biggo-cli/tests/docs.rs` | every program in the docs runs, and the output shown matches the real output |
 | consistency | `biggo-types/tests/in_sync.rs` | every built-in function is in the editor grammar and in the reference |
@@ -403,6 +413,7 @@ the new behavior is correct.
 **CI** (`.github/workflows/ci.yml`) runs all tests for every pull request and every change of `main`, on
 Linux, macOS and Windows, with the newest stable Rust, whose lints may be newer than yours. It also
 
+- compares 20,000 random pipelines, and reads and writes 5,000 damaged files of each kind;
 - reads and writes a real PostgreSQL and a real MySQL server. The tests for that do nothing unless
   `BIGGO_TEST_POSTGRES` and `BIGGO_TEST_MYSQL` hold the address of one;
 - looks for known holes in the libraries that `Cargo.lock` names (`cargo deny check advisories`), once a

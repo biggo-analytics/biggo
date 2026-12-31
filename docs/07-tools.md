@@ -439,7 +439,7 @@ what is in a file.
 | File | What is looked at |
 | --- | --- |
 | `.csv`, `.tsv`, `.txt`, also with `.gz` or `.zst` after it | The header and the first 10,000 rows. The delimiter is found among `,` `;` tab and `\|` |
-| `.json`, `.jsonl`, `.ndjson`, also with `.gz` or `.zst` after it | The first 10,000 objects, of lines or of one array |
+| `.json`, `.jsonl`, `.ndjson`, also with `.gz` or `.zst` after it | The first 10,000 objects, of lines, of one array, or of the list in the one object that the file is. A list to look at can be named after the file, as in `biggo infer orders.jsonl items` |
 | `.parquet` | The schema in the file, which is exact |
 | `.xlsx`, `.xlsm`, `.xlsb`, `.xls`, `.ods` | The first sheet, or the one named after the file, as in `biggo infer book.xlsx Targets`; the other sheets are listed in a comment |
 | `.db`, `.sqlite`, `.sqlite3` | The declared columns of the table named after the file, as in `biggo infer shop.db orders` |
@@ -462,12 +462,16 @@ How a column of a text file gets its type:
   taken for missing values, and the call has them in `nulls`. That option goes for every column, so
   a comment names the columns of other texts that have them too. A country `NA` among other
   countries does not count as a missing value.
+- The fields of an object inside another become columns, named by the way to them: ``
+  `customer.name`: string ``. A list is a `string` that holds its text, and so is an object with
+  more than 100 different fields, whose names are values more likely than not.
 - A name that is not a plain word is written in backticks: `` `Order ID`: int ``.
 - What is printed is always one type and one `let`, whatever the names in the file are.
 
 Comments above the type say what there is to know besides: that a column has no name or the name of
-another, that a JSON field holds a list, which forms the call names, and for a column that stays text
-although its values stand for something else, the function that reads them:
+another, that a JSON field holds a list and how to
+[make rows of it](04-tables.md#explode-one-row--many-rows), which forms the call names, and for a
+column that stays text although its values stand for something else, the function that reads them:
 
 ```text
 $ biggo infer orders.csv

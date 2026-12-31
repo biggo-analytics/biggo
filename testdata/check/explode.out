@@ -1,0 +1,71 @@
+error: `explode` takes a column and, optionally, the text that separates its parts, or `json = true` if it holds JSON lists
+ --> check/explode.bgo:4:1
+  |
+4 | orders |> explode()
+  | ^^^^^^^^^^^^^^^^^^^
+
+error: `explode` splits a column of strings, but `id` is int
+ --> check/explode.bgo:5:19
+  |
+5 | orders |> explode(id)
+  |                   ^^
+
+error: the table has no column `tag`; did you mean `tags`?
+ --> check/explode.bgo:6:19
+  |
+6 | orders |> explode(tag)
+  |                   ^^^
+
+error: `explode` splits a column of strings, but `id` is int
+ --> check/explode.bgo:7:19
+  |
+7 | orders |> explode(id, json = true)
+  |                   ^^
+
+error: the separator must be written as a string, not empty
+ --> check/explode.bgo:8:25
+  |
+8 | orders |> explode(tags, "")
+  |                         ^^
+
+error: `explode` has no argument `sep`; it takes `json`
+ --> check/explode.bgo:9:25
+  |
+9 | orders |> explode(tags, sep = ",")
+  |                         ^^^
+
+error: `json` is written out as `true` or `false`, since it decides the type of the column
+  --> check/explode.bgo:10:32
+   |
+10 | orders |> explode(tags, json = 1)
+   |                                ^
+
+error: `json` is written out as `true` or `false`, since it decides the type of the column
+  --> check/explode.bgo:12:32
+   |
+12 | orders |> explode(tags, json = json)
+   |                                ^^^^
+
+error: with `json = true` the column holds JSON lists, whose items need no other text between them
+  --> check/explode.bgo:13:25
+   |
+13 | orders |> explode(tags, ",", json = true)
+   |                         ^^^
+
+error: positional arguments must come before named arguments
+  --> check/explode.bgo:14:32
+   |
+14 | orders |> explode(json = true, tags)
+   |                                ^^^^
+
+error: `explode` takes a column and, optionally, the text that separates its parts, or `json = true` if it holds JSON lists
+  --> check/explode.bgo:15:1
+   |
+15 | orders |> explode(tags, ",", ";")
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: expected string, found string?
+  --> check/explode.bgo:18:20
+   |
+18 | let item: string = to_rows(orders |> explode(items, json = true))[0].items
+   |                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

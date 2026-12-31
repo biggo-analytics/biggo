@@ -4,19 +4,20 @@ use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, AsArray, RecordBatch, UInt32Array};
+use arrow::array::{ArrayBuilder, ArrayRef, AsArray, RecordBatch, UInt32Array};
 use arrow::compute::{
     SortColumn, SortOptions, concat_batches, filter_record_batch, lexsort_to_indices, take,
 };
+use arrow::datatypes::SchemaRef;
 use arrow::row::{RowConverter, SortField};
-use biggo_plan::{BinaryOp, Expr, ExprKind, Schema, SortKey};
+use biggo_plan::{BinaryOp, Expr, ExprKind, Parts, Schema, SortKey};
 use rayon::prelude::*;
 
 use crate::convert::batch as make_batch;
 use crate::expr::eval_array;
 use crate::held::Held;
 use crate::scan::BATCH_ROWS;
-use crate::{BatchIter, Error, Result, in_order, stop};
+use crate::{BatchIter, Error, Result, in_order, json_get, stop};
 
 /// What an operator hands on, one thing at a time.
 pub type Stream<T> = Box<dyn Iterator<Item = Result<T>> + Send>;
@@ -412,42 +413,60 @@ pub fn unpivot(input: BatchIter, columns: Vec<Arc<str>>, schema: Arc<Schema>) ->
     })
 }
 
-/// Splits the strings of `column` at `separator` and gives one row per piece, with the
-/// spaces around a piece removed. A null stays a single row.
-pub fn explode(input: BatchIter, column: Arc<str>, separator: Arc<str>) -> BatchIter {
-    /// A batch, and the pieces of its strings.
+/// Takes the strings of `column` apart and gives one row per part. The spaces around a part are
+/// removed, unless it is the item of a JSON list. A null stays a single row, and so does a list
+/// with nothing in it.
+pub fn explode(input: BatchIter, column: Arc<str>, parts: Parts) -> BatchIter {
+    /// A batch, and the parts of its strings.
     struct Split {
         batch: RecordBatch,
-        /// The row that each piece is of.
+        /// The row that each part is of.
         rows: UInt32Array,
-        pieces: ArrayRef,
+        parts: ArrayRef,
         /// The column that they stand in for.
         position: usize,
+        /// Of the batches that are made.
+        schema: SchemaRef,
     }
     let split = parallel(input, move |batch: RecordBatch| {
         let position = batch.schema().index_of(&column)?;
         let strings = batch.column(position).as_string::<i32>();
         let mut rows = Vec::new();
-        let mut pieces = arrow::array::StringBuilder::new();
+        let mut found = arrow::array::StringBuilder::new();
         for (row, string) in strings.iter().enumerate() {
-            match string {
-                Some(string) => {
-                    for piece in string.split(&*separator) {
-                        rows.push(row as u32);
-                        pieces.append_value(piece.trim());
+            let before = found.len();
+            match (string, &parts) {
+                (None, _) => {}
+                (Some(string), Parts::Between(separator)) => {
+                    for part in string.split(&**separator) {
+                        found.append_value(part.trim());
                     }
                 }
-                None => {
-                    rows.push(row as u32);
-                    pieces.append_null();
+                (Some(string), Parts::Json) => {
+                    let items = json_get::items(string);
+                    let items = items.map_err(|what| {
+                        Error::new(format!("`explode` of `{column}` as JSON: {what}"))
+                    })?;
+                    items.into_iter().for_each(|item| found.append_option(item));
                 }
             }
+            if found.len() == before {
+                found.append_null();
+            }
+            rows.extend(std::iter::repeat_n(row as u32, found.len() - before));
+        }
+        let mut schema = batch.schema();
+        if parts == Parts::Json {
+            let mut fields = schema.fields().to_vec();
+            fields[position] = Arc::new(schema.field(position).clone().with_nullable(true));
+            schema = Arc::new(arrow::datatypes::Schema::new(fields));
         }
         Ok(Split {
             batch,
             rows: UInt32Array::from(rows),
-            pieces: Arc::new(pieces.finish()),
+            parts: Arc::new(found.finish()),
             position,
+            schema,
         })
     });
     let ranges = ranges(split, |split| split.rows.len());
@@ -455,11 +474,11 @@ pub fn explode(input: BatchIter, column: Arc<str>, separator: Arc<str>) -> Batch
         let rows = split.rows.slice(range.start, range.len());
         let columns = split.batch.columns().iter().enumerate();
         let columns = columns.map(|(index, column)| match index == split.position {
-            true => Ok(split.pieces.slice(range.start, range.len())),
+            true => Ok(split.parts.slice(range.start, range.len())),
             false => Ok(take(column, &rows, None)?),
         });
         let columns = columns.collect::<Result<Vec<_>>>()?;
-        Ok(RecordBatch::try_new(split.batch.schema(), columns)?)
+        Ok(RecordBatch::try_new(split.schema.clone(), columns)?)
     })
 }
 
@@ -589,7 +608,7 @@ mod tests {
         let batch = RecordBatch::try_from_iter(columns).unwrap();
         let exploded = || {
             let input: BatchIter = Box::new(std::iter::once(Ok(batch.clone())));
-            explode(input, "t".into(), ",".into())
+            explode(input, "t".into(), Parts::Between(",".into()))
         };
         assert_eq!(sizes(exploded()), [BATCH_ROWS, 4]);
         let last = exploded().last().unwrap().unwrap();

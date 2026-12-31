@@ -384,6 +384,7 @@ dependencies = [
  "mysql",
  "parquet",
  "postgres",
+ "quick-xml",
  "rayon",
  "regex",
  "rusqlite",
@@ -392,9 +393,11 @@ dependencies = [
  "rustls-native-certs",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio-postgres-rustls",
  "unicode-width",
  "webpki-roots",
+ "zip",
  "zstd",
 ]
 

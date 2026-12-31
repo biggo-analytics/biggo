@@ -38,6 +38,17 @@ What is new in each version, and what a program that was written for the one bef
   `write_sql` adds the rows to what is there: all of them, or none.
 - [Standard input and output](docs/05-data-sources.md#standard-input-and-standard-output):
   `read_csv<T>("-")` and `write_csv(t, "-")`, so that a program can stand between others.
+- [Objects and lists inside a JSON file](docs/05-data-sources.md#objects-and-lists-inside-them): the
+  name of a column can be the path to its value, as in `customer.name`, and
+  `read_json<Item>(path, rows = "items")` makes a row of each object in a list. That is also how the
+  answer of a web service is read, which is one object with the rows in one of its lists.
+  [`biggo infer`](docs/07-tools.md#biggo-infer) writes the paths, and the list, into the type and
+  the call.
+- [`explode(tags, json = true)`](docs/04-tables.md#explode-one-row--many-rows) makes a row of each
+  item of a JSON list that stands in a column.
+- [`write_excel(t, path, sheet = "Report")`](docs/05-data-sources.md#excel) puts a sheet into a
+  workbook that is there already, or replaces the one of that name. The other sheets stay as they
+  are, with their formulas, charts and colours.
 - [`exists`, `list_files`, `read_text` and `write_text`](docs/05-data-sources.md#files-as-values) work with
   files as values.
 - `parse_number` reads an amount whose currency stands outside of its parentheses: `(1,200.00) €`.
@@ -82,6 +93,9 @@ What is new in each version, and what a program that was written for the one bef
 - `%y` with `era = "buddhist"` reads two digits as a year from 2500 to 2599: `69` is 2569, which is 2026.
 - `print(0.00005)` shows `0.00005`, as a table and `to_string` do. It used to show `5e-5`.
 - `write_csv` and `write_json` work on all cores, and write a large table more than twice as fast.
+- `read_json` finds the objects of a large file that is one array on all cores, and reads it faster.
+- An object or a list in a JSON file is read as its text by a column that is a `string`. It used to
+  stop the program.
 - `biggo infer` names the few values of a column that do not fit its type, and their place.
 
 ### Repaired

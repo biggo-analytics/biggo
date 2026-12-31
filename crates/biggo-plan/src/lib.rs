@@ -24,7 +24,7 @@ pub use expr::{
 pub use optimize::{Fold, optimize};
 pub use path::{JsonPath, Step};
 pub use plan::{
-    AsOf, Format, Join, JoinColumn, JoinKind, Memory, Notes, Plan, Scan, TableOp, schema_of,
+    AsOf, Format, Join, JoinColumn, JoinKind, Memory, Notes, Parts, Plan, Scan, TableOp, schema_of,
 };
 pub use ranges::Ranges;
 pub use schema::{ColType, DataType, Field, Scalar, Schema, describe_schema, histogram_schema};

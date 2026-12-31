@@ -10,7 +10,7 @@ use crate::dates::{Era, Pattern};
 use crate::expr::{AggCall, Expr, Origin, SortKey, WindowCall};
 use crate::schema::{ColType, Field, Scalar, Schema};
 use crate::zone::Zone;
-use crate::{Name, Quoted, shown_path, source, text};
+use crate::{JsonPath, Name, Quoted, shown_path, source, text};
 
 /// A query: a tree of relational operators, each producing a table from its inputs. Plans are
 /// immutable and shared, so one table value can feed several pipelines.
@@ -79,12 +79,21 @@ pub enum Plan {
         value: Arc<str>,
         schema: Arc<Schema>,
     },
-    /// Splits the string in `column` at `separator` and gives one row per piece.
+    /// Takes the string in `column` apart and gives one row per part.
     Explode {
         input: Arc<Plan>,
         column: Arc<str>,
-        separator: Arc<str>,
+        parts: Parts,
     },
+}
+
+/// How a string holds several values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parts {
+    /// With this text between them.
+    Between(Arc<str>),
+    /// As the items of a JSON list, which can be null.
+    Json,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,8 +294,12 @@ impl Plan {
             Plan::Filter { input, .. }
             | Plan::Sort { input, .. }
             | Plan::Limit { input, .. }
-            | Plan::Group { input, .. }
-            | Plan::Explode { input, .. } => input.schema(),
+            | Plan::Group { input, .. } => input.schema(),
+            Plan::Explode {
+                input,
+                column,
+                parts,
+            } => parts.schema(&input.schema(), column),
             Plan::Project { schema, .. }
             | Plan::Aggregate { schema, .. }
             | Plan::Window { schema, .. }
@@ -391,8 +404,21 @@ pub enum TableOp {
     },
     Explode {
         column: Arc<str>,
-        separator: Arc<str>,
+        parts: Parts,
     },
+}
+
+impl Parts {
+    /// The columns of a table of which `column` was taken apart.
+    pub fn schema(&self, input: &Arc<Schema>, column: &str) -> Arc<Schema> {
+        let mut schema = input.clone();
+        if *self == Parts::Json {
+            let fields = Arc::make_mut(&mut schema).fields.iter_mut();
+            let parts = fields.filter(|field| *field.name == *column);
+            parts.for_each(|field| field.ty.nullable = true);
+        }
+        schema
+    }
 }
 
 impl TableOp {
@@ -477,6 +503,9 @@ impl TableOp {
                         }
                         ("sheet", Scalar::Str(name)) => read.sheet = Some(name.clone()),
                         ("range", Scalar::Str(cells)) => read.range = Some(cells.clone()),
+                        ("rows", Scalar::Str(path)) => {
+                            read.rows = Some(JsonPath::to_rows(path)?);
+                        }
                         ("zone", Scalar::Str(name)) => {
                             read.spelling.zone = Some(Zone::named(name)?);
                         }
@@ -655,10 +684,10 @@ impl TableOp {
                 value: value.clone(),
                 schema: schema.clone(),
             },
-            TableOp::Explode { column, separator } => Plan::Explode {
+            TableOp::Explode { column, parts } => Plan::Explode {
                 input: input(),
                 column: column.clone(),
-                separator: separator.clone(),
+                parts: parts.clone(),
             },
         })
     }
@@ -811,9 +840,13 @@ impl Plan {
                 write_list(f, columns, |f, column| write!(f, "{}", Name(column)))?;
                 write!(f, " into {}, {}", Name(name), Name(value))
             }
-            Plan::Explode {
-                column, separator, ..
-            } => write!(f, "Explode: {} at {}", Name(column), Quoted(separator)),
+            Plan::Explode { column, parts, .. } => {
+                write!(f, "Explode: {}", Name(column))?;
+                match parts {
+                    Parts::Between(separator) => write!(f, " at {}", Quoted(separator)),
+                    Parts::Json => f.write_str(" as JSON"),
+                }
+            }
         }
     }
 

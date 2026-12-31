@@ -64,7 +64,7 @@ error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `he
 15 | read_csv<Row>("a.csv", "b.csv")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `read_json` has no argument `header`; it takes decimal, date_format, datetime_format, era, zone, on_error, file_name
+error: `read_json` has no argument `header`; it takes rows, decimal, date_format, datetime_format, era, zone, on_error, file_name
   --> check/read_options.bgo:16:26
    |
 16 | read_json<Row>("a.json", header = false)
@@ -76,56 +76,80 @@ error: column `id` takes the file name, so it must be `string`, not `int`
 17 | read_json<Row>("a.json", file_name = "id")
    |                                      ^^^^
 
-error: `read_parquet` has no argument `skip`; it takes zone, file_name
-  --> check/read_options.bgo:18:32
+error: `rows` must be string, found int
+  --> check/read_options.bgo:18:33
    |
-18 | read_parquet<Row>("a.parquet", skip = 1)
+18 | read_json<Row>("a.json", rows = 1)
+   |                                 ^
+
+error: `rows` names a list inside the objects of a file, as in "data"
+  --> check/read_options.bgo:19:33
+   |
+19 | read_json<Row>("a.json", rows = "$")
+   |                                 ^^^
+
+error: `data..rows` is no path into a JSON value: a name is missing; a path looks like `user.name` or `items[0].price`
+  --> check/read_options.bgo:20:33
+   |
+20 | read_json<Row>("a.json", rows = "data..rows")
+   |                                 ^^^^^^^^^^^^
+
+error: `read_csv` has no argument `rows`; it takes delimiter, encoding, header, skip, nulls, decimal, date_format, datetime_format, era, zone, on_error, file_name
+  --> check/read_options.bgo:21:24
+   |
+21 | read_csv<Row>("a.csv", rows = "data")
+   |                        ^^^^
+
+error: `read_parquet` has no argument `skip`; it takes zone, file_name
+  --> check/read_options.bgo:22:32
+   |
+22 | read_parquet<Row>("a.parquet", skip = 1)
    |                                ^^^^
 
 error: `read_parquet` takes the file path, and can take `zone` and `file_name` by name
-  --> check/read_options.bgo:19:1
+  --> check/read_options.bgo:23:1
    |
-19 | read_parquet<Row>()
+23 | read_parquet<Row>()
    | ^^^^^^^^^^^^^^^^^^^
 
 error: `read_sql` has no argument `file_name`; it takes zone
-  --> check/read_options.bgo:20:35
+  --> check/read_options.bgo:24:35
    |
-20 | read_sql<Row>("a.db", "select 1", file_name = "name")
+24 | read_sql<Row>("a.db", "select 1", file_name = "name")
    |                                   ^^^^^^^^^
 
 error: column `file` takes the file name, so the row type needs a column that is read from the file as well
-  --> check/read_options.bgo:21:49
+  --> check/read_options.bgo:25:49
    |
-21 | read_csv<{ file: string }>("a.csv", file_name = "file")
+25 | read_csv<{ file: string }>("a.csv", file_name = "file")
    |                                                 ^^^^^^
 
 error: `write_csv` has no argument `header`; it takes delimiter, encoding, append
-  --> check/read_options.bgo:22:45
+  --> check/read_options.bgo:26:45
    |
-22 | write_csv(from_rows([{ a: 1 }]), "out.csv", header = false)
+26 | write_csv(from_rows([{ a: 1 }]), "out.csv", header = false)
    |                                             ^^^^^^
 
 error: `env` takes the name of an environment variable
-  --> check/read_options.bgo:23:1
+  --> check/read_options.bgo:27:1
    |
-23 | env()
+27 | env()
    | ^^^^^
 
 error: the name of the variable must be string, found int
-  --> check/read_options.bgo:24:5
+  --> check/read_options.bgo:28:5
    |
-24 | env(1)
+28 | env(1)
    |     ^
 
 error: `env` takes the name of an environment variable
-  --> check/read_options.bgo:25:1
+  --> check/read_options.bgo:29:1
    |
-25 | env("A", "B")
+29 | env("A", "B")
    | ^^^^^^^^^^^^^
 
 error: expected string, found string?
-  --> check/read_options.bgo:26:20
+  --> check/read_options.bgo:30:20
    |
-26 | let home: string = env("HOME")
+30 | let home: string = env("HOME")
    |                    ^^^^^^^^^^^

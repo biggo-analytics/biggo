@@ -1,0 +1,3 @@
+{"id": 1, "customer": {"name": "Ann", "city": "Phuket"}, "items": [{"sku": "tea", "qty": 2}, {"sku": "cup", "qty": 1}]}
+{"id": 2, "customer": {"name": "Bo"}, "tags": ["gift", "new"], "items": [{"sku": "tea", "qty": 5}]}
+{"id": 3, "customer": {"name": "Cy", "city": "Krabi"}, "tags": [], "items": []}

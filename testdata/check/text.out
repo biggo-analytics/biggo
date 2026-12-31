@@ -232,7 +232,7 @@ error: `read_csv` takes the file path, and can take `delimiter`, `encoding`, `he
 43 | read_csv<Sale>("a.csv", "b.csv")
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-error: `read_json` has no argument `encoding`; it takes decimal, date_format, datetime_format, era, zone, on_error, file_name
+error: `read_json` has no argument `encoding`; it takes rows, decimal, date_format, datetime_format, era, zone, on_error, file_name
   --> check/text.bgo:44:31
    |
 44 | read_json<Sale>("sales.json", encoding = "tis-620")

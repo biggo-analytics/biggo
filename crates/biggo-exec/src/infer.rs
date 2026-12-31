@@ -15,18 +15,17 @@ use rayon::prelude::*;
 
 use crate::columns::{Column, Kind, declare, kind_of};
 use crate::csv::{Place, after_blank_lines, header_names, line_end, line_of, row_end};
-use crate::fields::shortened;
 use crate::guard::guarded;
-use crate::json::{OuterCommas, after_mark, array_items, starts_array};
+use crate::json::starts_array;
 use crate::packed::{Packing, Unpacked, not_packed};
 use crate::scan::{Text, matching};
 use crate::written::Style;
 use crate::{Error, Result, excel};
 
+mod json;
+
 /// The rows that the types of a text file are worked out from.
 pub const SAMPLE_ROWS: usize = 10_000;
-
-type Object = serde_json::Map<String, serde_json::Value>;
 
 /// The bytes of a JSON array that are looked through for its first items, and of a packed file
 /// that are unpacked at first.
@@ -49,7 +48,8 @@ pub struct Known {
     pub no_header: bool,
     /// For a CSV file or a workbook: the texts that stand for a missing value.
     pub nulls: Vec<String>,
-    /// For a database: the table. For a workbook: the sheet, when it is not the first.
+    /// For a database: the table. For a workbook: the sheet, when it is not the first. For a
+    /// JSON file: the way to the list that its rows are in, when they are in one.
     pub table: Option<String>,
 }
 
@@ -64,6 +64,8 @@ pub struct Guess {
     pub encoding: Option<&'static Encoding>,
     /// For a workbook: its other sheets, for a note on what else there is to read.
     pub sheets: Vec<String>,
+    /// For a JSON file: the way to the list that its rows are in, if they are in one.
+    pub rows: Option<String>,
     /// For a database: the query that reads the table.
     pub query: Option<String>,
     /// The zone to read times by that come with their offset from UTC, if there are any.
@@ -85,6 +87,7 @@ struct Look {
     delimiter: u8,
     encoding: Option<&'static Encoding>,
     sheets: Vec<String>,
+    rows: Option<String>,
     /// Whether all rows of the file were looked at.
     whole: bool,
     notes: Vec<String>,
@@ -282,120 +285,9 @@ fn look_at_csv(text: &[u8], shown: &str, known: &Known) -> Result<Look> {
         delimiter,
         encoding: marked.filter(|_| known.encoding.is_none()),
         sheets: Vec::new(),
+        rows: None,
         whole,
         notes: Vec::new(),
-    })
-}
-
-/// The first objects of a JSON file, and whether they are all of it.
-fn sample_objects(text: &[u8], shown: &str) -> Result<(Vec<Object>, bool)> {
-    let bad = |place: String, item: &[u8]| {
-        let start = String::from_utf8_lossy(&item[..item.len().min(400)]);
-        let start = start.trim_start().lines().next().unwrap_or("").to_string();
-        Error::new(format!(
-            "{shown}, {place}: every row must be one JSON object, but this one is {}",
-            shortened(start.trim_end())
-        ))
-    };
-    let mut objects = Vec::new();
-    let Some(items) = array_items(text, shown)? else {
-        // Objects one after the other, as a rule with a line for each.
-        let text = &text[after_mark(text)..];
-        let mut reader = serde_json::Deserializer::from_slice(text).into_iter::<Object>();
-        loop {
-            let start = reader.byte_offset();
-            match reader.next() {
-                None => return Ok((objects, true)),
-                Some(_) if objects.len() == SAMPLE_ROWS => return Ok((objects, false)),
-                Some(Ok(object)) => objects.push(object),
-                Some(Err(_)) => {
-                    let blank = text[start..]
-                        .iter()
-                        .take_while(|byte| byte.is_ascii_whitespace());
-                    let start = start + blank.count();
-                    return Err(bad(
-                        format!("line {}", line_of(text, start)),
-                        &text[start..],
-                    ));
-                }
-            }
-        }
-    };
-    let looked = &text[items.start..items.end.min(items.start + SAMPLE_BYTES)];
-    // What follows the last comma is a whole item only if the array was looked through to its
-    // end.
-    let whole = items.end - items.start == looked.len();
-    let last = whole.then_some(looked.len());
-    let mut start = 0;
-    for end in OuterCommas::of(looked).chain(last) {
-        let item = &looked[start..end];
-        start = end + 1;
-        if item.iter().all(u8::is_ascii_whitespace) && end == looked.len() {
-            break;
-        }
-        if objects.len() == SAMPLE_ROWS {
-            return Ok((objects, false));
-        }
-        let object = serde_json::from_slice(item);
-        let place = || format!("item {}", objects.len() + 1);
-        objects.push(object.map_err(|_| bad(place(), item))?);
-    }
-    Ok((objects, whole))
-}
-
-fn look_at_json(text: &[u8], shown: &str) -> Result<Look> {
-    let (objects, whole) = sample_objects(text, shown)?;
-    let mut columns: Vec<Column> = Vec::new();
-    let mut nested: Vec<String> = Vec::new();
-    for (rows, object) in objects.iter().enumerate() {
-        for (name, value) in object {
-            let at = match columns.iter().position(|column| column.name == *name) {
-                Some(at) => at,
-                None => {
-                    let mut column = Column::new(name.clone(), false);
-                    // The objects before this one do not have the field.
-                    column.missing = rows > 0;
-                    columns.push(column);
-                    columns.len() - 1
-                }
-            };
-            let column = &mut columns[at];
-            use serde_json::Value;
-            match value {
-                Value::Null => column.missing = true,
-                Value::Bool(_) => column.see_kind(DataType::Bool),
-                Value::Number(number) if number.is_i64() => column.see_kind(DataType::Int),
-                Value::Number(_) => column.see_kind(DataType::Float),
-                Value::String(text) => {
-                    column.see(text, kind_of_text(text), || format!("object {}", rows + 1))
-                }
-                Value::Array(_) | Value::Object(_) => {
-                    if !nested.contains(name) {
-                        nested.push(name.clone());
-                    }
-                }
-            }
-        }
-        for column in &mut columns {
-            if !object.contains_key(&column.name) {
-                column.missing = true;
-            }
-        }
-    }
-    let mut notes = Vec::new();
-    columns.retain(|column| !nested.contains(&column.name));
-    for name in nested {
-        notes.push(format!(
-            "`{name}` holds lists or objects, which a column cannot, and is left out"
-        ));
-    }
-    Ok(Look {
-        columns,
-        delimiter: b',',
-        encoding: None,
-        sheets: Vec::new(),
-        whole,
-        notes,
     })
 }
 
@@ -468,6 +360,7 @@ fn look_at_parquet(path: &Path, shown: &str) -> Result<Look> {
         delimiter: b',',
         encoding: None,
         sheets: Vec::new(),
+        rows: None,
         whole: true,
         notes,
     })
@@ -597,6 +490,7 @@ fn infer_sqlite(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
         delimiter: b',',
         encoding: None,
         sheets: Vec::new(),
+        rows: None,
         query: Some(query),
         spelling: Spelling::default(),
         nulls: Vec::new(),
@@ -662,6 +556,7 @@ fn look_at_excel(path: &Path, shown: &str, known: &Known) -> Result<Look> {
         delimiter: b',',
         encoding: None,
         sheets,
+        rows: None,
         whole: next.is_none(),
         notes: Vec::new(),
     })
@@ -693,7 +588,7 @@ pub fn format_of(path: &Path) -> Option<Format> {
 fn look(path: &Path, shown: &str, format: Format, known: &Known) -> Result<Look> {
     guarded(shown, || match format {
         Format::Csv => of_text(path, shown, |text, shown| look_at_csv(text, shown, known)),
-        Format::Json => of_text(path, shown, look_at_json),
+        Format::Json => of_text(path, shown, |text, shown| json::look_at(text, shown, known)),
         Format::Parquet => look_at_parquet(path, shown),
         Format::Excel => look_at_excel(path, shown, known),
         Format::Sqlite | Format::Postgres | Format::Mysql => {
@@ -742,6 +637,18 @@ fn together(files: &[(PathBuf, String)], looks: Vec<Look>, format: Format) -> Re
             return Err(Error::new(format!(
                 "one call cannot read all of the files: {first} and {shown} are not in the same \
                  encoding"
+            )));
+        }
+        if look.rows != all.rows {
+            let place = |rows: &Option<String>| match rows {
+                Some(rows) => format!("in the list `{rows}`"),
+                None => "in no list".to_string(),
+            };
+            return Err(Error::new(format!(
+                "one call cannot read all of the files: the rows of {first} are {}, and those of \
+                 {shown} are {}",
+                place(&all.rows),
+                place(&look.rows)
             )));
         }
         look.name_places(shown);
@@ -846,6 +753,7 @@ pub fn infer(path: &Path, shown: &str, known: &Known) -> Result<Guess> {
             delimiter: look.delimiter,
             encoding: look.encoding,
             sheets: look.sheets,
+            rows: look.rows,
             query: None,
             nulls: declared.nulls,
             sampled: (!look.whole).then_some(SAMPLE_ROWS),

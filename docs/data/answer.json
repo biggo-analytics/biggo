@@ -1,0 +1,7 @@
+{
+  "page": 1,
+  "data": [
+    {"id": 1, "city": "Phuket"},
+    {"id": 3, "city": "Krabi"}
+  ]
+}
