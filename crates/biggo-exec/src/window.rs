@@ -11,7 +11,7 @@ use arrow::array::{
     UInt32Array,
 };
 use arrow::compute::kernels::cmp::distinct;
-use arrow::compute::{SortOptions, cast, filter_record_batch, take};
+use arrow::compute::{SortOptions, cast, concat, filter_record_batch, take};
 use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
 use arrow::row::{RowConverter, Rows, SortField};
 use biggo_plan::dates::DAY;
@@ -947,6 +947,49 @@ pub fn first_of_each(
     ))
 }
 
+/// Large windows may have fewer functions than workers. Split only where a
+/// new partition starts, so every frame, peer group and running sum is intact.
+/// Each slice still maps to the original input rows. String results keep one
+/// layout to preserve the array size checks of the original calculation.
+fn sections(
+    sorted: &UInt32Array,
+    new_partition: &[bool],
+    order_changes: &[bool],
+    times: Vec<i64>,
+    workers: usize,
+) -> Vec<(UInt32Array, Layout)> {
+    let rows = sorted.len();
+    let target = rows.div_ceil(workers.max(1)).max(32_768);
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while rows - start > target {
+        let next = start + target;
+        let Some(offset) = new_partition[next..].iter().position(|&starts| starts) else {
+            break;
+        };
+        let end = next + offset;
+        ranges.push(start..end);
+        start = end;
+    }
+    if ranges.is_empty() {
+        return vec![(sorted.clone(), layout(new_partition, order_changes, times))];
+    }
+    ranges.push(start..rows);
+    ranges
+        .into_par_iter()
+        .map(|range| {
+            let sorted = sorted.slice(range.start, range.len());
+            let times = if times.is_empty() {
+                Vec::new()
+            } else {
+                times[range.clone()].to_vec()
+            };
+            let layout = layout(&new_partition[range.clone()], &order_changes[range], times);
+            (sorted, layout)
+        })
+        .collect()
+}
+
 /// A column for each function, with a value for each of the rows that `held` has.
 fn functions(
     held: &mut Held,
@@ -992,7 +1035,13 @@ fn functions(
         }
         _ => Vec::new(),
     };
-    let layout = layout(&new_partition, &order_changes, times);
+    let workers =
+        if partition.is_empty() || funcs.iter().any(|(_, call)| call.ty.dtype == DataType::Str) {
+            1
+        } else {
+            rayon::current_num_threads().div_ceil(funcs.len().max(1))
+        };
+    let sections = sections(&sorted, &new_partition, &order_changes, times, workers);
 
     // `sorted[position]` is an input row; `positions[row]` is where that row sorted to.
     let mut positions = vec![0u32; rows];
@@ -1016,7 +1065,18 @@ fn functions(
     // The functions do not depend on each other: each is computed on a core of its own.
     let computed = funcs.par_iter().zip(&arguments);
     let computed = computed.map(|((_, call), argument)| -> Result<ArrayRef> {
-        let computed = compute(call, argument.as_ref(), &sorted, &layout);
+        let part = |(sorted, layout): &(UInt32Array, Layout)| {
+            crate::stop::check()?;
+            compute(call, argument.as_ref(), sorted, layout)
+        };
+        let computed = if let [only] = &sections[..] {
+            part(only)
+        } else {
+            in_order(sections.par_iter().map(part).collect()).and_then(|arrays| {
+                let values = arrays.iter().map(|a| a.as_ref()).collect::<Vec<_>>();
+                Ok(concat(&values)?)
+            })
+        };
         let in_sorted_order = canonical(computed.map_err(|err| err.at(call.origin))?);
         let mut column = take(&in_sorted_order, &positions, None)?;
         if call.ty.dtype == DataType::Date && column.data_type() != &ArrowType::Date32 {
@@ -1025,4 +1085,50 @@ fn functions(
         Ok(column)
     });
     in_order(computed.collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use biggo_plan::ColType;
+
+    #[test]
+    fn large_window_sections_keep_partitions_and_time_peers_intact() {
+        let rows = 135_017;
+        let starts: Vec<_> = (0..rows).map(|i| i % 1009 == 0).collect();
+        let changes: Vec<_> = (0..rows).map(|i| i % 3 == 0).collect();
+        let times: Vec<_> = (0..rows).map(|i| (i / 3) as i64).collect();
+        let sorted = UInt32Array::from_iter_values((0..rows as u32).rev());
+        let argument: ArrayRef = Arc::new(Float64Array::from_iter(
+            (0..rows).map(|i| (i % 13 != 0).then_some(i as f64 / 3.0)),
+        ));
+        let whole = layout(&starts, &changes, times.clone());
+        let chunks = sections(&sorted, &starts, &changes, times, 4);
+        assert_eq!(chunks.len(), 4);
+        for func in [
+            WindowFn::Rank,
+            WindowFn::CumSum,
+            WindowFn::MovingAvg,
+            WindowFn::MovingStddev,
+        ] {
+            let call = WindowCall {
+                func,
+                arg: None,
+                reach: Reach::Time(Expr::literal(
+                    Scalar::Duration(9),
+                    ColType::required(DataType::Duration),
+                )),
+                ty: ColType::nullable(DataType::Float),
+                origin: Default::default(),
+            };
+            let full = compute(&call, Some(&argument), &sorted, &whole).unwrap();
+            let mut offset = 0;
+            for (order, layout) in &chunks {
+                let part = compute(&call, Some(&argument), order, layout).unwrap();
+                assert_eq!(part.as_ref(), full.slice(offset, part.len()).as_ref());
+                offset += part.len();
+            }
+            assert_eq!(offset, rows);
+        }
+    }
 }

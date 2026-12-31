@@ -478,6 +478,50 @@ impl Acc {
         }
     }
 
+    fn reduce_on_device(&mut self, values: &Int64Array) -> bool {
+        use crate::gpu::{Reduction, reduce};
+        match self {
+            Acc::SumInt { sums, seen } => {
+                let Some(total) = reduce(values, Reduction::Sum) else {
+                    return false;
+                };
+                sums[0] += total;
+                seen[0] = true;
+            }
+            Acc::ExactMean {
+                sums,
+                counts,
+                decimal: false,
+            } => {
+                let Some(total) = reduce(values, Reduction::Sum) else {
+                    return false;
+                };
+                sums[0] += total;
+                counts[0] += values.len() as u64;
+            }
+            Acc::ExtremeInt { best, seen, max } => {
+                let Some(value) =
+                    reduce(values, if *max { Reduction::Max } else { Reduction::Min })
+                else {
+                    return false;
+                };
+                let value = value as i64;
+                if !seen[0]
+                    || (if *max {
+                        value > best[0]
+                    } else {
+                        value < best[0]
+                    })
+                {
+                    best[0] = value;
+                    seen[0] = true;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Adds the rows of a batch. `groups` gives the group of each row, and `values` the
     /// argument of the aggregate for each row, if it has one.
     pub fn update(
@@ -494,6 +538,15 @@ impl Acc {
             groups.iter().for_each(|&group| counts[group as usize] += 1);
             return Ok(());
         };
+        // A single group has no scatter or inter-group dependencies. Preserve
+        // wide integer accumulation and keep ordered floating point work on CPU.
+        if count == 1
+            && values.len() == groups.len()
+            && let Some(ints) = values.as_any().downcast_ref::<Int64Array>()
+            && self.reduce_on_device(ints)
+        {
+            return Ok(());
+        }
         match self {
             Acc::Count(counts) => {
                 for (row, &group) in groups.iter().enumerate() {
@@ -840,13 +893,14 @@ impl Acc {
         Ok(())
     }
 
-    /// Adds the state of `other`, which covers later rows. Group `g` of `other` is group
-    /// `mapping[g]` here, unless that is `SKIP`, which leaves the group out.
-    fn merge(&mut self, other: &Acc, mapping: &[u32], count: usize) -> Result<()> {
+    /// Adds the selected groups of `other`, which covers later rows. The mapping
+    /// contains just the pairs (source group, destination group) for this partition.
+    fn merge(&mut self, other: &Acc, mapping: &[(u32, u32)], count: usize) -> Result<()> {
         self.resize(count);
         let pairs = || {
-            let kept = mapping.iter().enumerate().filter(|(_, to)| **to != SKIP);
-            kept.map(|(from, to)| (from, *to as usize))
+            mapping
+                .iter()
+                .map(|&(from, to)| (from as usize, to as usize))
         };
         match (self, other) {
             (Acc::Count(counts), Acc::Count(other)) => {
@@ -1451,25 +1505,22 @@ impl State {
         }
     }
 
-    /// Merges in the groups of `other` that `wanted` selects. `other` covers rows that come
-    /// after this state's rows. Returns the ids, in `other`, of the groups that are new here.
-    fn merge(&mut self, other: &State, wanted: impl Fn(u32) -> bool) -> Result<Vec<u32>> {
+    /// Merges in `ids` from `other`, which covers rows that come after this state's
+    /// rows. Returns the ids, in `other`, of the groups that are new here.
+    fn merge(&mut self, other: &State, ids: impl Iterator<Item = u32>) -> Result<Vec<u32>> {
         let mut added = Vec::new();
-        let mapping: Vec<u32> = match self.format {
-            Some(_) => (0..other.groups.len() as u32)
+        let mapping: Vec<(u32, u32)> = match self.format {
+            Some(_) => ids
                 .map(|id| {
-                    if !wanted(id) {
-                        return SKIP;
-                    }
                     let known = self.groups.len();
                     let group = self.groups.number_of(&other.groups, id);
                     if group as usize == known {
                         added.push(id);
                     }
-                    group
+                    (id, group)
                 })
                 .collect(),
-            None => vec![0],
+            None => vec![(0, 0)],
         };
         let count = self.count();
         for ((acc, origin), (other, _)) in self.accs.iter_mut().zip(&other.accs) {
@@ -1516,7 +1567,7 @@ fn update(
             Some(parts) => level.number_parts(columns, parts)?,
         });
     }
-    for (index, (_, call)) in aggs.iter().enumerate() {
+    let arguments = |call: &AggCall| -> Result<_> {
         let values = match &call.arg {
             Some(arg) => Some(eval_array(arg, batch)?),
             None => None,
@@ -1525,21 +1576,43 @@ fn update(
             Some(second) if call.func.extra() == Extra::Column => Some(eval_array(second, batch)?),
             _ => None,
         };
-        for (level, groups) in levels.iter_mut().zip(&groups) {
-            let count = level.count();
-            let (acc, origin) = &mut level.accs[index];
-            let updated = match (&values, &second) {
-                (Some(first), Some(second)) => acc.update_pair(first, second, groups, count),
-                _ => acc.update(values.as_ref(), groups, count),
-            };
-            traced(updated, *origin)?;
+        Ok((values, second))
+    };
+    let apply = |(acc, origin): &mut (Acc, Origin),
+                 groups: &[u32],
+                 count,
+                 (values, second): &(Option<ArrayRef>, Option<ArrayRef>)| {
+        let updated = match (values, second) {
+            (Some(first), Some(second)) => acc.update_pair(first, second, groups, count),
+            _ => acc.update(values.as_ref(), groups, count),
+        };
+        traced(updated, *origin)
+    };
+    // For a short input or the last few runs, there may be fewer runs than
+    // workers. Independent aggregates can share the immutable group numbers.
+    if let [level] = levels
+        && aggs.len() > 1
+        && batch.num_rows() >= 8192
+        && rayon::current_num_threads() > 1
+    {
+        let count = level.count();
+        let updates = level
+            .accs
+            .par_iter_mut()
+            .zip(aggs)
+            .map(|(acc, (_, call))| apply(acc, &groups[0], count, &arguments(call)?));
+        in_order(updates.collect())?;
+    } else {
+        for (index, (_, call)) in aggs.iter().enumerate() {
+            let values = arguments(call)?;
+            for (level, groups) in levels.iter_mut().zip(&groups) {
+                let count = level.count();
+                apply(&mut level.accs[index], groups, count, &values)?;
+            }
         }
     }
     Ok(())
 }
-
-/// Marks a group that a merge leaves out.
-const SKIP: u32 = u32::MAX;
 
 /// How many consecutive batches one core aggregates into a partial result.
 const RUN: usize = 4;
@@ -1621,7 +1694,7 @@ fn merged(
     }
     let mut total = new_state()?;
     for run in runs {
-        total.merge(run, |_| true)?;
+        total.merge(run, 0..run.groups.len() as u32)?;
     }
     Ok(slices(total.finish(aggs, schema)?))
 }
@@ -1638,24 +1711,33 @@ fn merge_partitioned(
     schema: &Schema,
 ) -> Result<BatchIter> {
     let hasher = DefaultHashBuilder::default();
-    let part_of: Vec<Vec<u32>> = runs
+    // Bucket each group's id once. A worker visits only its own ids, including
+    // during each aggregate's merge. Pushing in source order preserves first/last.
+    let buckets: Vec<Vec<Vec<u32>>> = runs
         .par_iter()
         .map(|run| {
-            let ids = 0..run.groups.len() as u32;
-            let part = |id| (run.groups.hash(&hasher, id) >> 32) as usize % partitions;
-            ids.map(|id| part(id) as u32).collect()
+            let mut buckets = vec![Vec::new(); partitions];
+            for id in 0..run.groups.len() as u32 {
+                let part = (run.groups.hash(&hasher, id) >> 32) as usize % partitions;
+                buckets[part].push(id);
+            }
+            buckets
         })
         .collect();
 
     // For each part: its rows, and for each row where its group first appears, as the number
     // of the run and the group's id in that run.
-    let merged = (0..partitions as u32)
+    let merged = (0..partitions)
         .into_par_iter()
         .map(|part| -> Result<(RecordBatch, Vec<u64>)> {
             let mut total = new_state()?;
             let mut first_seen = Vec::new();
             for (index, run) in runs.iter().enumerate() {
-                let added = total.merge(run, |id| part_of[index][id as usize] == part)?;
+                let ids = &buckets[index][part];
+                if ids.is_empty() {
+                    continue;
+                }
+                let added = total.merge(run, ids.iter().copied())?;
                 first_seen.extend(added.iter().map(|id| (index as u64) << 32 | u64::from(*id)));
             }
             Ok((total.finish(aggs, schema)?, first_seen))
@@ -1673,4 +1755,70 @@ fn merge_partitioned(
     let rows = UInt32Array::from_iter_values(order.into_iter().map(|(_, row)| row));
     let parts = Held::of(merged.into_iter().map(|(batch, _)| batch).collect())?;
     Ok(parts.in_order_of(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use biggo_plan::Field;
+
+    #[test]
+    fn partitioned_merges_keep_group_order_and_float_boundaries() {
+        let int = ColType::required(DataType::Int);
+        let float = ColType::nullable(DataType::Float);
+        let input = Schema::new(vec![Field::new("id", int), Field::new("v", float)]);
+        let keys = [(Arc::<str>::from("id"), Expr::column("id", int))];
+        let mut fields = vec![Field::new("id", int)];
+        let aggs = [
+            ("first", AggFn::First),
+            ("last", AggFn::Last),
+            ("total", AggFn::Sum),
+        ]
+        .map(|(name, func)| {
+            fields.push(Field::new(name, float));
+            (
+                Arc::<str>::from(name),
+                AggCall {
+                    func,
+                    ty: float,
+                    arg: Some(Expr::column("v", float)),
+                    arg2: None,
+                    origin: Origin::default(),
+                },
+            )
+        });
+        let output = Schema::new(fields);
+        let batches: Vec<_> = (0..12)
+            .map(|batch| {
+                // Each key occurs once in each of three consecutive runs.
+                let rows = 13_750;
+                let values = [1e16, -1e16, 1.0];
+                let ids =
+                    Int64Array::from_iter_values((0..rows).map(|i| (batch * rows + i) % 55_000));
+                let values = Float64Array::from_iter(
+                    (0..rows).map(|i| (i % 19 != 0).then_some(values[batch as usize / RUN])),
+                );
+                make_batch(&input, vec![Arc::new(ids), Arc::new(values)], rows as usize).unwrap()
+            })
+            .collect();
+        let run = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let input = Box::new(batches.clone().into_iter().map(Ok));
+                aggregate(input, &keys, &aggs, false, &output)
+                    .unwrap()
+                    .collect::<Result<Vec<_>>>()
+                    .unwrap()
+            })
+        };
+        let expected = run(1);
+        assert_eq!(expected.iter().map(|b| b.num_rows()).sum::<usize>(), 55_000);
+        let totals = expected[0].column(3).as_primitive::<Float64Type>();
+        assert!(totals.is_null(0));
+        assert_eq!(totals.value(1), 1.0);
+        assert_eq!(run(4), expected);
+    }
 }

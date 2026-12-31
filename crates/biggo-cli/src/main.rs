@@ -1,13 +1,23 @@
 #[macro_use]
 mod out;
 
+mod analytics;
 mod build;
+mod cloud;
+mod dashboard;
+mod diagnose;
+mod doctor;
 mod help;
+mod incremental;
 mod infer;
+mod languages;
 mod options;
+mod partition;
+mod quality;
 mod repl;
 mod signals;
 mod test;
+mod transcode;
 
 use std::io::{self, BufReader, BufWriter, IsTerminal, Read, Write};
 use std::path::Path;
@@ -35,10 +45,25 @@ commands:
   build <file> [-o <out>]  make a standalone executable of a program
   lsp                      serve an editor over the Language Server Protocol
   parse <file>             print the syntax tree of a program
+  cloud <source> <dest>    copy between a file and S3, GCS or Azure Blob
+  incremental <dir> <state> <file.bgo>  process new and changed input files
+  partition <csv> <key> <dir>  split a CSV by column value
+  combine <dir> <out.csv>  combine a partitioned dataset
+  evolve <old> <new> <out>  combine CSV files with additive columns
+  validate <rules> <csv>   check data quality rules from a JSON file
+  text <op> <locale> <csv> <column> <out.csv>  transform or sort multilingual text
+  transcode <encoding> <input> <output>  decode a text file to UTF-8
+  stats <csv> <column>     summarize a numeric column and estimate quantiles
+  resample <csv> <time> <metric> <seconds>  aggregate fixed UTC time buckets
+  dashboard <csv> <html>   generate an interactive local report
+  profile <file> [<arg>...]  run a program and measure query resource use
+  lineage <file> [<arg>...]  show table sources and transformations as JSON Lines
+  doctor                   check the local execution environment
+  diagnose <path>...       check programs with error codes and hints as JSON Lines
   version                  print the version
 
 options, which stand before the file:
-  --threads <n>            run, explain, test: how many threads the queries use
+  --threads <n>            worker count for queries, tests, stats, resample, text, validate, evolve
   --timings                explain: run the program, and show the time and the rows of each step
   --filter <text>          test: run only the tests whose file or name has the text in it
   --jobs <n>               test: how many files run at the same time
@@ -73,7 +98,13 @@ fn report_panic(info: &std::panic::PanicHookInfo) {
 fn main() -> ExitCode {
     signals::watch();
     std::panic::set_hook(Box::new(report_panic));
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = std::env::args_os()
+        .skip(1)
+        .map(std::ffi::OsString::into_string);
+    let Ok(args) = args.collect::<Result<Vec<_>, _>>() else {
+        eprintln!("biggo: expected Unicode command arguments");
+        return ExitCode::from(2);
+    };
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let code = std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -106,6 +137,42 @@ fn command(args: &[&str]) -> u8 {
             print!("{USAGE}");
             0
         }
+        [
+            name @ ("stats" | "resample" | "text" | "transcode" | "dashboard" | "cloud"
+            | "incremental" | "partition" | "combine" | "evolve" | "validate"),
+            ref rest @ ..,
+        ] => {
+            let mut command_args = vec![name];
+            if matches!(name, "stats" | "resample" | "validate" | "evolve" | "text") {
+                let (options, paths) = match options::take(rest, &["--threads"], true) {
+                    Ok(taken) => taken,
+                    Err(message) => return misused(name, &message),
+                };
+                biggo_exec::start_workers(options.threads);
+                command_args.extend(paths);
+            } else {
+                command_args.extend_from_slice(rest);
+            }
+            let args = &command_args[..];
+            let rest = &args[1..];
+            let result = match name {
+                "text" => languages::command(rest),
+                "transcode" => transcode::command(rest),
+                "stats" | "resample" => analytics::command(args),
+                "dashboard" => dashboard::command(rest),
+                "cloud" => cloud::command(rest),
+                "incremental" => incremental::command(rest),
+                "partition" | "combine" => partition::command(args),
+                _ => quality::command(args),
+            };
+            match result {
+                Ok(()) => 0,
+                Err(message) => {
+                    eprintln!("biggo {name}: {message}");
+                    1
+                }
+            }
+        }
         ["infer", ref rest @ ..] => infer::command(rest),
         ["help", "--list"] => {
             print!("{}", help::list());
@@ -121,6 +188,10 @@ fn command(args: &[&str]) -> u8 {
                 1
             }
         },
+        ["help", code] if diagnose::advice(code).is_some() => {
+            println!("{code}  {}", diagnose::advice(code).unwrap());
+            0
+        }
         ["help", name] => match help::entry(name) {
             Some(entry) => {
                 print!("{entry}");
@@ -135,9 +206,14 @@ fn command(args: &[&str]) -> u8 {
                 1
             }
         },
-        [command @ ("run" | "explain"), ref rest @ ..] => {
+        ["doctor"] => doctor::run(),
+        ["doctor", ..] => misused("doctor", "takes no arguments"),
+        [
+            command @ ("run" | "profile" | "lineage" | "explain"),
+            ref rest @ ..,
+        ] => {
             let known: &[&str] = match command {
-                "run" => &["--threads"],
+                "run" | "profile" | "lineage" => &["--threads"],
                 _ => &["--threads", "--timings"],
             };
             let (options, rest) = match options::take(rest, known, true) {
@@ -147,10 +223,15 @@ fn command(args: &[&str]) -> u8 {
             set_threads(options.threads);
             let queries = match (command, options.timings) {
                 ("run", _) => Queries::Run,
+                ("profile", _) => {
+                    biggo_exec::enable_profile();
+                    Queries::Time
+                }
+                ("lineage", _) => Queries::Lineage,
                 (_, false) => Queries::Explain,
                 (_, true) => Queries::Time,
             };
-            match rest[..] {
+            let status = match rest[..] {
                 ["-e", code, ref rest @ ..] => {
                     let name = "<command line>";
                     run_source(name, code, Path::new(""), queries, &[], rest)
@@ -158,12 +239,18 @@ fn command(args: &[&str]) -> u8 {
                 ["-e"] => misused(command, "expected a program after `-e`"),
                 [path, ref rest @ ..] => run(path, queries, rest),
                 [] => misused(command, "expected a file"),
+            };
+            if command == "profile" && status == 0 {
+                println!("GPU: {}", biggo_exec::gpu::description(false));
             }
+            status
         }
         ["repl"] => repl::repl(),
+        ["diagnose"] => misused("diagnose", "expected at least one file"),
+        ["diagnose", ref paths @ ..] => check(paths, true, true),
         ["check", ref rest @ ..] => match options::take(rest, &["--format"], false) {
             Ok((_, paths)) if paths.is_empty() => misused("check", "expected at least one file"),
-            Ok((options, paths)) => check(&paths, options.json),
+            Ok((options, paths)) => check(&paths, options.json, false),
             Err(message) => misused("check", &message),
         },
         ["test", ref rest @ ..] => {
@@ -293,20 +380,20 @@ fn programs(command: &str, paths: &[&str]) -> Result<Vec<String>, u8> {
     Ok(files)
 }
 
-fn check(paths: &[&str], json: bool) -> u8 {
+fn check(paths: &[&str], json: bool, coded: bool) -> u8 {
     let files = match programs("check", paths) {
         Ok(files) => files,
         Err(code) => return code,
     };
-    let codes = files.iter().map(|file| check_file(file, json));
+    let codes = files.iter().map(|file| check_file(file, json, coded));
     codes.max().unwrap_or(0)
 }
 
-fn check_file(path: &str, json: bool) -> u8 {
+fn check_file(path: &str, json: bool, coded: bool) -> u8 {
     let source = match read_source(path) {
         Ok(source) => source,
         Err(message) if json => {
-            println!("{}", json!({ "file": shown(path), "message": message }));
+            diagnose::emit(json!({ "file": shown(path), "message": message }), coded);
             return 1;
         }
         Err(message) => {
@@ -320,7 +407,7 @@ fn check_file(path: &str, json: bool) -> u8 {
         Ok(_) => 0,
         Err(errors) => {
             match json {
-                true => report_as_json(&errors),
+                true => report_as_json(&errors, coded),
                 false => report(&errors),
             }
             1
@@ -331,7 +418,7 @@ fn check_file(path: &str, json: bool) -> u8 {
 /// Prints each error as an object on a line of its own, for another program to read. Lines and
 /// columns are counted from 1, columns in characters, as in the errors for people; the end is
 /// the first place that does not belong to the error.
-fn report_as_json(errors: &StaticErrors) {
+fn report_as_json(errors: &StaticErrors, coded: bool) {
     let file = SourceFile::new(&errors.name, &errors.source);
     for Diagnostic {
         span,
@@ -350,7 +437,7 @@ fn report_as_json(errors: &StaticErrors) {
             "message": message,
             "notes": notes,
         });
-        println!("{error}");
+        diagnose::emit(error, coded);
     }
 }
 

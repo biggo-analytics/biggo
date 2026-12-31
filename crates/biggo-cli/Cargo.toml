@@ -10,6 +10,13 @@ name = "biggo"
 path = "src/main.rs"
 
 [dependencies]
+rayon = "1.12"
+icu_collator = "2.4"
+icu_locale_core = "2.4"
+icu_casemap = "2.4"
+icu_segmenter = "2.4"
+icu_normalizer = "2.4"
+encoding_rs = "0.8"
 biggo-syntax.workspace = true
 biggo-types.workspace = true
 biggo-eval.workspace = true
@@ -18,11 +25,14 @@ biggo-plan.workspace = true
 biggo-fmt.workspace = true
 biggo-lsp.workspace = true
 rustyline = { version = "18.0.1", default-features = false, features = ["with-file-history"] }
+serde = "1"
 serde_json = { version = "1", features = ["preserve_order"] }
 terminal_size = "0.4"
-
-[dev-dependencies]
+csv = "1"
+memchr = "2"
 regex = "1.13.1"
+sha2 = "0.11"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

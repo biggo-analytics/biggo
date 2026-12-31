@@ -65,6 +65,8 @@ impl Spelling {
         let Some(mark) = self.decimal else {
             return read(text);
         };
+        let digits = read::ascii_digits(text);
+        let text = digits.as_ref();
         let room = &mut [0; SHORT];
         let plain = match mark {
             '.' => Some(text),
@@ -165,6 +167,8 @@ mod tests {
     fn numbers_are_read_exactly_with_either_mark() {
         let comma = with(',');
         assert_eq!(comma.float("1234,5"), Ok(1234.5));
+        assert_eq!(comma.float("๑.๒๓๔,๕"), Ok(1234.5));
+        assert_eq!(comma.float("๑.๒"), Err(Unread::Form));
         assert_eq!(comma.float("-0,1"), Ok(-0.1));
         assert_eq!(comma.float("1.234,5"), Ok(1234.5));
         assert_eq!(comma.float("1.234.567"), Ok(1_234_567.0));

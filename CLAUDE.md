@@ -13,8 +13,8 @@ file has the commands, the overall shape, and what that page leaves out.
 
 ```sh
 cargo run -q -p biggo-cli -- run FILE.bgo        # likewise check, explain, parse, fmt; run -e 'print(1 + 1)'
-cargo test --no-fail-fast -- --skip survives_    # everything but the two slow robustness tests
-cargo test --no-fail-fast                        # everything, as CI runs it
+cargo test --locked --workspace --no-fail-fast -- --skip survives_broken_input --skip survives_mangled_programs
+cargo test --locked --workspace --no-fail-fast  # include both slow robustness tests
 cargo clippy --workspace --all-targets -- -D warnings   # CI has the newest stable Rust, and its lints
 cargo fmt --all --check
 python3 editors/vscode/sync-builtins.py          # after adding a built-in name; CI fails if it changes a file
@@ -25,11 +25,11 @@ One test, or one kind of test:
 ```sh
 cargo test -p biggo-eval --test golden run_snapshots     # testdata/run/*.bgo
 cargo test -p biggo-eval --test golden check_snapshots   # testdata/check/*.bgo
-cargo test -p biggo-cli --test docs                      # the programs in README.md and docs/*.md
+cargo test -p biggo-cli --test docs                      # the programs in README.md, docs/*.md and docs/workflows/*.md
 cargo test -p biggo-cli --test cli fmt_rewrites          # one test by name
 ```
 
-- The two `survives_*` tests rerun every example program with each prefix and each deleted
+- The `survives_broken_input` and `survives_mangled_programs` tests rerun every example program with each prefix and each deleted
   character. Run them after a change to the lexer, parser, checker or VM. Their time grows with the
   square of a program's length, so keep programs in `testdata/` short. And no function there may
   double a list as it calls itself: with one character missing it never ends, and takes all the

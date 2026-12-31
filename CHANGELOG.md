@@ -2,6 +2,44 @@
 
 What is new in each version, and what a program that was written for the one before may need.
 
+## 1.0.0
+
+Biggo 1.0.0 brings together milestones 0.5 through 1.0 under the
+[1.x compatibility policy](docs/13-compatibility.md). No new global functions or keywords
+are reserved. The archives include [sample reports](docs/12-workflows.md), a
+[Thai guide](docs/workflows/thai.md) and the Python and R adapters.
+
+### Upgrading from 0.4.0
+
+Run `biggo version` and `biggo doctor` after installation. Check inferred schemas for
+multilingual inputs. Use explicit string fields for codes with leading zeros or local digits.
+Use [the compute guide](docs/workflows/compute.md) to check GPU dispatch on your system.
+Biggo can run entirely on the CPU. Disk spilling and database prefilters are opt-in.
+
+### Changes
+
+- **0.5** adds an opt-in per-operator memory budget, stable external sorting and partitioned
+  execution. Selected numeric joins build their indexes in parallel. Parquet scans can keep
+  string dictionaries during filtering.
+- **0.6** uses row-count bounds to plan joins, shares identical completed file scans inside one
+  query and supports opt-in PostgreSQL and SQLite filters. Keep input files fixed during a query.
+- **0.7** adds `incremental`, `partition`, `combine`, `evolve`, `validate` and `cloud`. The cloud
+  command uses separately configured rclone remotes.
+- **0.8** adds `stats`, `resample`, `dashboard`, `profile`, `lineage`, `doctor` and CSV adapters
+  for Python and R. Profiling runs the program, including writes.
+- **0.9** adds `diagnose` and code lookup without changing the JSON format of `check`. It also
+  adds differential and performance checks, tests handling of malformed input and validates
+  complete embedded programs before replacing an existing build.
+- **1.0** fixes the set of reserved names for the 1.x line. A CLI argument that cannot be decoded
+  as Unicode now gives a usage error.
+- The same source line adds parallel CSV conversion and validation, grouped aggregation
+  and window optimizations, exact GPU integer predicates and reductions through wgpu,
+  and native process counters on macOS and Windows.
+- `text` and `transcode` add ICU4X operations and strict conversion of legacy text to UTF-8.
+  Typed input now recognizes Unicode decimal digits, Thai month and weekday names and
+  Thai booleans. Inference can classify these values differently. Declare numeric-looking
+  identifiers as strings to preserve their original spelling.
+
 ## 0.4.0
 
 31 December 2026.

@@ -110,6 +110,8 @@ pub enum Queries {
     /// write one. A query whose result the program goes on with still runs, since what comes
     /// next depends on it.
     Explain,
+    /// Report how tables are produced and where they would be written.
+    Lineage,
     /// They all run, and how long each step took is printed instead of the tables.
     Time,
 }
@@ -798,7 +800,9 @@ impl<W: Write> Vm<W> {
     /// In explain mode this is a query whose result the program goes on with, which has to run
     /// then too. Its plan is printed first.
     fn before_query(&mut self, frame: &Frame, plan: &Arc<Plan>) -> Result<()> {
-        if self.queries == Queries::Explain {
+        if self.queries == Queries::Lineage {
+            self.write(frame, &crate::lineage::report(plan, "evaluate", None))?;
+        } else if self.queries == Queries::Explain {
             let text = explanation(plan);
             self.write(frame, &text)?;
         }
@@ -983,6 +987,14 @@ impl<W: Write> Vm<W> {
         let path = |index: usize| frame.proto.module.dir.join(&*text(index));
         match builtin {
             Builtin::Print | Builtin::Echo | Builtin::PrintWith => {
+                if self.queries == Queries::Lineage {
+                    for value in &args {
+                        if let Value::Table(plan) = value {
+                            self.write(frame, &crate::lineage::report(plan, "print", None))?;
+                        }
+                    }
+                    return Ok(Value::Unit);
+                }
                 // How many rows and how many decimals to show comes first, when the call says it.
                 let (shown, digits, args) = match (builtin, &args[..]) {
                     (Builtin::PrintWith, [rows, digits, values @ ..]) => {
@@ -1032,7 +1044,11 @@ impl<W: Write> Vm<W> {
                 Ok(Value::Unit)
             }
             Builtin::Explain => {
-                let text = explanation(&table(0));
+                let text = if self.queries == Queries::Lineage {
+                    crate::lineage::report(&table(0), "explain", None)
+                } else {
+                    explanation(&table(0))
+                };
                 self.write(frame, &text)?;
                 Ok(Value::Unit)
             }
@@ -1044,6 +1060,19 @@ impl<W: Write> Vm<W> {
             | Builtin::WriteHtml
             | Builtin::WriteSqlite => {
                 let (plan, path) = (table(0), path(1));
+                if self.queries == Queries::Lineage {
+                    let sink = match builtin {
+                        Builtin::WriteCsv => "write_csv",
+                        Builtin::WriteParquet => "write_parquet",
+                        Builtin::WriteJson => "write_json",
+                        Builtin::WriteExcel => "write_excel",
+                        Builtin::WriteMarkdown => "write_markdown",
+                        Builtin::WriteHtml => "write_html",
+                        _ => "write_sql",
+                    };
+                    self.write(frame, &crate::lineage::report(&plan, sink, Some(&text(1))))?;
+                    return Ok(Value::Unit);
+                }
                 if self.queries == Queries::Explain {
                     let text = explanation(&plan);
                     self.write(frame, &text)?;
@@ -1110,7 +1139,7 @@ impl<W: Write> Vm<W> {
                 }
             }
             Builtin::WriteText => {
-                if self.queries == Queries::Explain {
+                if matches!(self.queries, Queries::Explain | Queries::Lineage) {
                     return Ok(Value::Unit);
                 }
                 let (written, shown) = (text(0), text(1));
@@ -1223,6 +1252,10 @@ impl<W: Write> Vm<W> {
             }
             Builtin::AssertUnique | Builtin::AssertNoNulls => {
                 let found = table(1);
+                if self.queries == Queries::Lineage {
+                    self.write(frame, &crate::lineage::report(&found, "validate", None))?;
+                    return Ok(args[0].clone());
+                }
                 if self.queries == Queries::Explain {
                     let text = explanation(&found);
                     self.write(frame, &text)?;
@@ -1361,7 +1394,7 @@ impl<W: Write> Vm<W> {
             Builtin::AssertEq => {
                 if let (Value::Table(left), Value::Table(right)) = (&args[0], &args[1]) {
                     // In explain mode, a query runs only for what the program does next.
-                    if self.queries != Queries::Explain {
+                    if !matches!(self.queries, Queries::Explain | Queries::Lineage) {
                         self.same_tables(frame, left, right)?;
                     }
                     return Ok(Value::Unit);

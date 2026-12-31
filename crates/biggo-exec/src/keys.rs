@@ -94,6 +94,14 @@ impl Format {
 }
 
 impl Keys {
+    /// A word for each row of a fixed-width join key, and which of them are valid.
+    pub fn words(&self) -> (&ScalarBuffer<u64>, Option<&NullBuffer>) {
+        let Form::Words(words) = &self.form else {
+            unreachable!("only joins on one word use a partitioned table");
+        };
+        (words, self.nulls.as_ref())
+    }
+
     fn is_null(&self, row: usize) -> bool {
         self.nulls.as_ref().is_some_and(|nulls| nulls.is_null(row))
     }

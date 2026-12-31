@@ -1,8 +1,37 @@
 # Performance
 
-This page reports the measured speed of biggo, how it was measured, how it compares with DuckDB,
-Polars and CPython, where it is fast, where it is still slow, and why. All numbers were actually
-measured on 30 December 2026 and can be reproduced with the scripts in [`bench/`](../bench).
+## Measuring Biggo 1.0.0
+
+Run the release build on the target machine. Check the output before drawing conclusions
+from timings. These commands use the source checkout and Python 3.
+
+```sh
+cargo build --release --locked -p biggo-cli
+target/release/biggo doctor
+python3 bench/parallel.py target/release/biggo --threads 4 --gpu auto
+```
+
+The [parallel benchmark](../bench/parallel.py) compares one worker with the selected
+worker count on generated data. It reports median wall time, including process startup.
+The integer workload also compares CPU execution and the selected GPU mode. Check the
+dispatch count to see whether a GPU actually ran work. Driver initialization, compilation
+and data transfer can dominate smaller queries. A software Vulkan adapter can verify the
+kernels but cannot establish physical GPU throughput.
+
+- [Compute settings](workflows/compute.md) cover CPU worker counts, GPU eligibility,
+  fallback and platform requirements.
+- [Profiling](workflows/profile.md) explains the time, memory and I/O measurements.
+  It runs the program, including its writes. Counter definitions vary between operating systems.
+- [Regression checks](workflows/performance.md) compare two builds on one runner and
+  validate generated queries against DuckDB. Record the OS, hardware, data size, settings
+  and results for both builds.
+
+## Historical measurements
+
+The tables below record the **0.3.0** benchmarks from 30 December 2026, with separate
+comparisons for 0.2.0 and 0.4.0. They describe one machine and those versions of the
+engine. The scripts in [`bench/`](../bench) can run the workloads again on a new build.
+The historical tables use the best observed time. The newer comparison scripts use medians.
 
 ## Summary
 
@@ -197,8 +226,8 @@ At size 1, which is 6 million lines of orders in Parquet files:
   efficiency cores, which are much slower, and other programs were competing for cores during the
   measurements. On an idle machine where every core is a performance core, this number should be
   better, but that was not measured.
-- The parts that are still single-threaded are the final merge of an aggregate with few groups, and
-  building the hash table of a join.
+- The measured version built join indexes and merged small aggregations on one thread.
+  Biggo 1.0.0 can build eligible numeric and date join indexes in parallel.
 
 Set the number of threads with `--threads n`, or with the variable `RAYON_NUM_THREADS=n`.
 
@@ -249,9 +278,8 @@ keystroke.
 3. **The optimizer**: filters are applied while the file is being decoded, parts of a Parquet file
    that a filter rules out are not read, unused columns are not converted, `sort` + `take` becomes a
    top-n, and `take` stops the file read.
-4. **Every stage runs in parallel**: files are cut into chunks that are decoded on separate cores,
-   filter/project handle several batches at once, aggregates are split into runs and then merged,
-   and sorting uses every core.
+4. **Parallel work.** Workers decode independent chunks, filter and project several batches
+   at once, aggregate small runs of batches and sort large inputs in parallel.
 5. **No unnecessary copies**: files are mapped into memory, batches are passed along by reference
    count, and selecting columns does not copy data.
 6. **A single executable that starts fast**: there is no runtime to start, so it takes 7 ms from
@@ -293,48 +321,50 @@ too: 114 MB in 0.12 seconds, instead of 0.23.
 
 ## Slow spots and limitations
 
-- **Parquet is 2.7–2.9 times slower than DuckDB and Polars** (q5): the file has each text once, in a
-  dictionary, and biggo writes it out for every row before it groups or compares.
-- **Many groups** (q2) is 1.9 times slower than Polars, and **many sums at once** (q6) 1.5 times.
-- **JSON is 1.9 times slower than DuckDB** (q8).
-- **Joins of large tables** take 2 to 3 times as long as in DuckDB, as TPC-H shows: the hash table of
-  a join is built on a single thread, and the rows of the other side are not thinned out while they
-  are read.
-- **SQLite is read on a single thread, one value at a time** (q11), and biggo's filters are not
-  passed into the SQL.
-- **Everything is in memory**: a full-table `sort`, `window`, one side of a `join`, and a `group` with
-  many groups must hold all their data in RAM. There is no spill to disk yet. Data larger than RAM
-  works only for streaming queries (filter, compute, grouping with few groups).
-- **The optimizer is rule-based**: it has no statistics about the data and does not reorder joins.
-- **The VM has no JIT**: code that loops over a list one row at a time is hundreds of times slower
-  than table operations.
+The historical comparison identified several workloads worth measuring again.
+
+| Workload | Earlier observation | What to check in 1.0.0 |
+| --- | --- | --- |
+| Parquet (q5) | 2.7–2.9 times slower than DuckDB and Polars | Selected string filters retain dictionary codes. Grouping can still materialize strings. |
+| Grouping (q2, q6) | 1.9 and 1.5 times slower than Polars | Key distribution, number of groups and width of the aggregate list affect how well workers share the load. |
+| JSON (q8) | 1.9 times slower than DuckDB | Compare decoding with the same data in columnar form. |
+| Multi-table joins | TPC-H took roughly twice as long as DuckDB overall | Check join sizes, eligibility for parallel index builds and time spent in repeated scans. |
+| SQLite (q11) | Rows were read on one thread before filtering | A selected filter may move into the SQL with explicit opt-in. Reading the returned rows is still serial. |
+
+The 1.0.0 engine can [spill selected operations to disk](12-workflows.md). The
+threshold is per operator. The largest partition, hash tables and scratch space must
+still fit in memory. Skewed keys can concentrate work in one partition. The optimizer
+uses rules and row-count bounds and preserves the specified join order. The bytecode
+VM interprets ordinary code.
 
 ## Writing fast programs
 
-- **Read from Parquet** if you need to read the same file more than once: convert it once with
-  `write_parquet(read_csv<T>(...), "x.parquet")`, and every read after that is 2 or more times
-  faster.
-- **Keep the work in tables.** Do not call `to_rows` and then loop with `map` over large data:
-  `derive` + `agg` do the same work hundreds of times faster.
-- **Make a list with `map` and `filter`**, not with a `fold` that adds one element after another:
-  `xs + [x]` copies the list each time. A map can grow by `put` in a `fold`, which does not copy it.
-- **`collect` a table that you reuse.** A table is a plan: use it twice and the file is read twice.
-  `collect` keeps every column, so `select` the ones that you need first.
-- **A small table can stand on either side of a `join`**, if it has at most 131,072 rows. Of two
-  larger ones, put the smaller on the right.
-- **Filter in SQL** when reading from SQLite: biggo's `where` runs after the rows have already been
-  read out.
-- **Use `float` when you do not need precision to the cent**, and `decimal` when you do:
-  `decimal` is slower at multiplication and division, but on CSV the difference is barely visible.
-- **Otherwise you do not need to `select` for speed.** The optimizer already removes unused columns,
-  and for the same reason you do not need to move `where` up to the start of the pipeline.
-- See what the engine does with `biggo explain file.bgo`, and
-  [where the time goes](07-tools.md#where-the-time-goes) with `biggo explain --timings file.bgo`.
+- For repeated scans of a large CSV, measure the cost of converting it to Parquet once
+  and reading the smaller set of projected columns in later queries.
+- Keep calculations on tables with `derive` and `agg` when possible. Converting a large
+  table to rows for a loop adds allocation and VM work.
+- Prefer `map` and `filter` when constructing lists. In a `fold`, `xs + [x]` copies
+  the list on every step.
+- Biggo can reuse a complete, identical file scan within a query. To materialize a table
+  for several separate queries, select the necessary columns before `collect`. Budget
+  memory for the full result.
+- When the output order and join kind allow, put the smaller of two large tables on the
+  right. A small left input can also reduce the amount of data held during a join.
+- When filtering database rows, specify the condition in SQL or check whether a supported
+  [pushdown setting](12-workflows.md) applies. Preserve the ordering required by your query.
+- Use `decimal` when a fixed number of decimal places matters. Use `float` when binary
+  floating-point precision fits the calculation.
+- Inspect the optimized plan with `biggo explain file.bgo`. For a timed run, use
+  [`biggo explain --timings file.bgo`](07-tools.md#where-the-time-goes).
 
 ## Reproducing the results
 
+For a historical comparison, use the relevant source revision and the versions listed
+under [Machine and method](#machine-and-method). The commands below regenerate benchmark
+files under `bench/data`. Use a clean benchmark directory.
+
 ```sh
-cargo build --release
+cargo build --release --locked -p biggo-cli
 
 python3 bench/gen.py 5000000                    # sales.csv, products.csv
 target/release/biggo run bench/to_parquet.bgo

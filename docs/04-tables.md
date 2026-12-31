@@ -740,9 +740,9 @@ Rules of `join`:
 - The keys on both sides must have the same type (for `int` and `float`, convert one side first)
 - A non-key column with the same name in both tables is a compile error: `rename` or `drop` it on one side first
 - The type of the result reflects `how`: in a left join, every right-side column becomes `T?`
-- The right table is held in memory, and the left one is read past it, so a table that is much larger
+- By default, the right table is held in memory, and the left one is read past it, so a table that is much larger
   than the other is best on the left. When the left one has few rows, the engine reads the right one
-  past it instead, whatever its size
+  past it instead. See [disk-backed joins](12-workflows.md) for larger inputs
 
 ### A join that must not repeat rows
 

@@ -15,6 +15,7 @@ mod excel;
 mod expects;
 mod expr;
 mod fields;
+pub mod gpu;
 mod guard;
 mod held;
 mod histogram;
@@ -30,13 +31,16 @@ mod math;
 mod ops;
 mod outline;
 mod packed;
+mod partition;
 mod parts;
 mod print;
+mod replay;
 mod report;
 mod row_groups;
 mod rows;
 mod scan;
 mod shared;
+mod spill;
 mod stdin;
 mod stop;
 mod text;
@@ -58,7 +62,7 @@ pub use report::{to_html, to_markdown, write_html, write_markdown};
 pub use scan::{list_files, read_text};
 pub use stdin::take_stdin;
 pub use stop::{go_on, stop, stopped};
-pub use timings::{Timings, timed};
+pub use timings::{Timings, enable_profile, timed};
 pub use write::{
     Unwritten, add_csv, add_json, csv_to, json_to, text_to, write_csv, write_json, write_text,
 };
@@ -211,12 +215,16 @@ pub type BatchIter = Box<dyn Iterator<Item = Result<RecordBatch>> + Send>;
 /// stops early saves the work for the rest; sorts, joins, and aggregations do their work
 /// before the first row.
 pub fn execute(plan: &Plan) -> Result<BatchIter> {
-    timings::step(plan, || start(plan))
+    run(plan, &replay::Cache::new(plan))
 }
 
-fn start(plan: &Plan) -> Result<BatchIter> {
+fn run(plan: &Plan, cache: &Arc<replay::Cache>) -> Result<BatchIter> {
+    timings::step(plan, || start(plan, cache))
+}
+
+fn start(plan: &Plan, cache: &Arc<replay::Cache>) -> Result<BatchIter> {
     Ok(match plan {
-        Plan::Scan(scan) => scan::scan(scan)?,
+        Plan::Scan(scan) => cache.read(scan)?,
         Plan::Memory(memory) => {
             let batches = memory.data.downcast_ref::<Vec<RecordBatch>>();
             let batches =
@@ -225,8 +233,10 @@ fn start(plan: &Plan) -> Result<BatchIter> {
         }
         Plan::Filter { input, predicate } => {
             let rows = match &**input {
-                Plan::Window { .. } => timings::step(input, || run_window(input, Some(predicate)))?,
-                _ => execute(input)?,
+                Plan::Window { .. } => {
+                    timings::step(input, || run_window(input, Some(predicate), cache))?
+                }
+                _ => run(input, cache)?,
             };
             ops::filter(rows, predicate.clone())
         }
@@ -234,11 +244,11 @@ fn start(plan: &Plan) -> Result<BatchIter> {
             input,
             columns,
             schema,
-        } => ops::project(execute(input)?, columns.clone(), schema.clone()),
+        } => ops::project(run(input, cache)?, columns.clone(), schema.clone()),
         Plan::Sort { input, keys, fetch } => {
-            ops::sort(execute(input)?, keys, *fetch, &input.schema())?
+            ops::sort(run(input, cache)?, keys, *fetch, &input.schema())?
         }
-        Plan::Limit { input, skip, fetch } => ops::limit(execute(input)?, *skip, *fetch),
+        Plan::Limit { input, skip, fetch } => ops::limit(run(input, cache)?, *skip, *fetch),
         Plan::Group { .. } => {
             return Err(Error::new(
                 "a grouped table has no rows of its own; call `agg` on it",
@@ -250,15 +260,18 @@ fn start(plan: &Plan) -> Result<BatchIter> {
             aggs,
             totals,
             schema,
-        } => aggregate::aggregate(execute(input)?, keys, aggs, *totals, schema)?,
-        Plan::Join(join) => join::join(execute(&join.left)?, execute(&join.right)?, join)?,
-        Plan::Window { .. } => run_window(plan, None)?,
+        } => partition::grouped(run(input, cache)?, keys, aggs, *totals, schema)?,
+        Plan::Join(join) => {
+            partition::joined(run(&join.left, cache)?, run(&join.right, cache)?, join)?
+        }
+        Plan::Window { .. } => run_window(plan, None, cache)?,
         // Each input is run when the rows of those before it are used up, so that only one
         // of them is in memory at a time.
         Plan::Union { inputs } => {
+            let cache = cache.clone();
             let inputs = inputs.clone().into_iter();
-            Box::new(inputs.flat_map(|input| {
-                execute(&input).unwrap_or_else(|err| Box::new(std::iter::once(Err(err))))
+            Box::new(inputs.flat_map(move |input| {
+                run(&input, &cache).unwrap_or_else(|err| Box::new(std::iter::once(Err(err))))
             }))
         }
         Plan::Unpivot {
@@ -266,17 +279,21 @@ fn start(plan: &Plan) -> Result<BatchIter> {
             columns,
             schema,
             ..
-        } => ops::unpivot(execute(input)?, columns.clone(), schema.clone()),
+        } => ops::unpivot(run(input, cache)?, columns.clone(), schema.clone()),
         Plan::Explode {
             input,
             column,
             parts,
-        } => ops::explode(execute(input)?, column.clone(), parts.clone()),
+        } => ops::explode(run(input, cache)?, column.clone(), parts.clone()),
     })
 }
 
 /// Runs a window operation, of whose rows only those that pass `condition` are wanted.
-fn run_window(plan: &Plan, condition: Option<&Expr>) -> Result<BatchIter> {
+fn run_window(
+    plan: &Plan,
+    condition: Option<&Expr>,
+    cache: &Arc<replay::Cache>,
+) -> Result<BatchIter> {
     let Plan::Window {
         input,
         partition,
@@ -292,11 +309,11 @@ fn run_window(plan: &Plan, condition: Option<&Expr>) -> Result<BatchIter> {
         order: order.clone(),
     };
     let input_schema = input.schema();
-    let mut rows = execute(input)?;
+    let mut rows = run(input, cache)?;
     if let Some(condition) = condition {
         rows = window::first_of_each(rows, &over, funcs, condition)?;
     }
-    window::window(rows, &over, funcs, &input_schema, schema)
+    partition::windowed(rows, &over, funcs, &input_schema, schema)
 }
 
 /// Rewrites `plan` into a cheaper equivalent.

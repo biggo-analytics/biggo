@@ -292,6 +292,43 @@ impl Drop for ScanIter {
     }
 }
 
+/// A producer may have to inflate a compressed stream or open another file to
+/// prepare each piece. Start decoding earlier pieces while it is doing that.
+/// Each job owns one slot, so results and errors retain their source order and
+/// the number of resident pieces never exceeds the existing read-ahead bound.
+fn decode_group(pieces: &mut Pieces, width: usize) -> Vec<(Batches, Result<()>)> {
+    fn decode(piece: Piece) -> (Batches, Result<()>) {
+        let mut batches = Batches::default();
+        let done = piece(&mut batches);
+        (batches, done)
+    }
+    let Some(first) = pieces.next() else {
+        return Vec::new();
+    };
+    if width == 1 {
+        return vec![decode(first)];
+    }
+    let mut slots: Vec<_> = (0..width).map(|_| (Batches::default(), Ok(()))).collect();
+    let count = rayon::scope(|scope| {
+        let mut count = 0;
+        let source = std::iter::once(first).chain(pieces);
+        for (slot, piece) in slots.iter_mut().zip(source) {
+            count += 1;
+            if count == width {
+                *slot = decode(piece);
+            } else {
+                scope.spawn(move |_| *slot = decode(piece));
+            }
+            if stop::stopped() {
+                break;
+            }
+        }
+        count
+    });
+    slots.truncate(count);
+    slots
+}
+
 impl Iterator for ScanIter {
     type Item = Result<RecordBatch>;
 
@@ -322,21 +359,12 @@ impl Iterator for ScanIter {
                 self.pieces = Box::new(std::iter::empty());
                 return Some(Err(err));
             }
-            let group: Vec<Piece> = self.pieces.by_ref().take(self.group).collect();
-            if group.is_empty() {
+            let decoded = decode_group(&mut self.pieces, self.group);
+            if decoded.is_empty() {
                 self.whole = true;
                 return None;
             }
             self.group = rayon::current_num_threads();
-            // Several pieces are decoded at once, but the reader sees them one after the
-            // other: a piece that fails stops the scan only when the reader gets to it,
-            // however many cores were decoding ahead.
-            let decode = |piece: Piece| {
-                let mut batches = Batches::default();
-                let done = piece(&mut batches);
-                (batches, done)
-            };
-            let decoded: Vec<(Batches, Result<()>)> = group.into_par_iter().map(decode).collect();
             for (batches, done) in decoded {
                 if batches.lost.count > 0 {
                     self.ready.push_back(Ready::Lost(batches.lost));
@@ -504,7 +532,7 @@ impl Shape {
     /// Reads the values of `cells`. At one that cannot be read it stops after the rows before
     /// that one, and returns the row, which column it is in, and what it is. Of the values that
     /// are null because they cannot be read, `told` says what a message does.
-    pub(crate) fn rows<T: Texts, N: Notation>(
+    pub(crate) fn rows<T: Texts + Sync, N: Notation + Sync>(
         &self,
         cells: &Cells<T>,
         notation: &N,
@@ -518,7 +546,48 @@ impl Shape {
             nulls,
         } = cells;
         for start in (0..count).step_by(BATCH_ROWS) {
+            stop::check()?;
             let mut rows = start..(start + BATCH_ROWS).min(count);
+            // One piece can occupy the entire scan, especially with a limit or
+            // a server cursor. Let idle workers convert its columns too. Retain
+            // the serial path for small batches and for exact error positions.
+            if rows.len() >= 4096 && places.len() >= 2 && rayon::current_num_threads() > 1 {
+                let decoded: std::result::Result<Vec<_>, Bad> = self
+                    .read
+                    .fields
+                    .par_iter()
+                    .zip(places)
+                    .map(|(field, &place)| {
+                        let mut unread = Lost::default();
+                        let lost = self.lenient.then_some(&mut unread);
+                        let array =
+                            column(texts, rows.clone(), place, field, nulls, notation, lost)?;
+                        Ok((array, unread))
+                    })
+                    .collect();
+                if let Ok(decoded) = decoded {
+                    let mut first: Option<(usize, usize, Fault)> = None;
+                    let mut count = 0;
+                    let columns = decoded
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (array, unread))| {
+                            count += unread.count;
+                            if let Some((row, fault)) = unread.first
+                                && first.as_ref().is_none_or(|(before, ..)| row < *before)
+                            {
+                                first = Some((row, index, fault));
+                            }
+                            array
+                        })
+                        .collect();
+                    batches.push(self.finish(columns, rows.len())?);
+                    if let Some((row, index, fault)) = first {
+                        batches.lost.add(count, || told(row, index, fault));
+                    }
+                    continue;
+                }
+            }
             let mut wrong = None;
             let mut columns: Vec<ArrayRef> = Vec::with_capacity(places.len());
             let (mut lost, mut first): (usize, Option<(usize, usize, Fault)>) = (0, None);
@@ -630,7 +699,17 @@ impl Shape {
             schema.push(Field::new("", ColType::required(DataType::Int)));
             columns.push(Arc::new(Int64Array::from_iter_values(0..rows as i64)));
         }
-        let mut batch = make_batch(&Schema::new(schema), columns, rows)?;
+        // A Parquet predicate on encoded text needs the physical types until the filter
+        // has been applied. Only columns that reach the output need to be expanded.
+        let encoded = columns
+            .iter()
+            .any(|column| matches!(column.data_type(), ArrowType::Dictionary(..)));
+        let mut batch = if encoded {
+            let names = schema.iter().map(|field| &*field.name);
+            RecordBatch::try_from_iter(names.zip(columns))?
+        } else {
+            make_batch(&Schema::new(schema), columns, rows)?
+        };
         // Which rows of the batch are wanted. To take them out of every column costs more than
         // a cheap condition for all rows, so it is put off for as long as it can be: at best
         // it is done once, for the columns that are still needed.
@@ -648,6 +727,9 @@ impl Shape {
                 Some(wanted) => and_kleene(&wanted, &keep)?,
                 None => keep,
             });
+        }
+        if encoded && let Some(keep) = wanted.take() {
+            batch = filter_record_batch(&batch, &keep)?;
         }
         Ok((batch, wanted))
     }
@@ -681,7 +763,15 @@ impl Shape {
                 None => new_null_array(&arrow_type(field.ty.dtype), rows),
             }
         });
-        make_batch(&self.output, columns.collect(), rows)
+        let columns = columns.map(|column| match column.data_type() {
+            ArrowType::Dictionary(..) => arrow::compute::cast(&column, &ArrowType::Utf8),
+            _ => Ok(column),
+        });
+        make_batch(
+            &self.output,
+            columns.collect::<std::result::Result<_, _>>()?,
+            rows,
+        )
     }
 
     /// Where each column that is read stands among those named `available`.
@@ -1084,6 +1174,61 @@ fn sql_value(
     })
 }
 
+/// Push only the first filter of a plain table scan. A value of another
+/// storage class (including NULL) still has to go through Biggo's conversions,
+/// even in a row that fails the filter. The original filter runs again there.
+/// The row number preserves downstream batch boundaries for floating sums.
+fn sqlite_filter(query: &str, shape: &Shape) -> Option<(String, i64)> {
+    use biggo_plan::{BinaryOp, ExprKind};
+
+    let mut words = query.trim().trim_end_matches(';').split_ascii_whitespace();
+    for word in ["select", "*", "from"] {
+        if !words.next()?.eq_ignore_ascii_case(word) {
+            return None;
+        }
+    }
+    let table = words.next()?;
+    if words.next().is_some()
+        || !table
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        || shape
+            .read
+            .fields
+            .iter()
+            .any(|field| field.ty.dtype != DataType::Int)
+    {
+        return None;
+    }
+    let ExprKind::Binary(op, left, right) = &shape.filters.first()?.kind else {
+        return None;
+    };
+    let name = left.as_column()?;
+    let ExprKind::Literal(Scalar::Int(value)) = &right.kind else {
+        return None;
+    };
+    let op = match op {
+        BinaryOp::Eq => "=",
+        BinaryOp::Ne => "<>",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        _ => return None,
+    };
+    let table = crate::sql_name(table);
+    let column = crate::sql_name(name);
+    // Unary + removes affinity rules. Compare integer storage with a bound integer.
+    let mut sql = format!(
+        "SELECT * FROM (SELECT *, row_number() OVER () FROM {table}) WHERE +{column} {op} ?1"
+    );
+    for field in &shape.read.fields {
+        let column = crate::sql_name(&field.name);
+        sql.push_str(&format!(" OR typeof({column}) <> 'integer'"));
+    }
+    Some((sql, *value))
+}
+
 /// The rows of a query on a SQLite database, read by one piece.
 fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
     let Some(query) = scan.query.clone() else {
@@ -1098,10 +1243,24 @@ fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let connection = rusqlite::Connection::open_with_flags(&path, flags).map_err(fail)?;
         let mut statement = connection.prepare(&query).map_err(fail)?;
-        let names = statement.column_names().map(String::from);
-        let places = shape.places(&names.collect::<Vec<_>>())?;
+        let names = statement
+            .column_names()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let places = shape.places(&names)?;
+        let mut parameter = None;
+        if std::env::var_os("BIGGO_SQLITE_PUSHDOWN").is_some_and(|v| v == "1")
+            && let Some((sql, value)) = sqlite_filter(&query, &shape)
+            && let Ok(filtered) = connection.prepare(&sql)
+        {
+            statement = filtered;
+            parameter = Some(value);
+        }
         let mut gathered = Gathered::new(&shape);
-        let mut rows = statement.query([]).map_err(fail)?;
+        let mut rows = statement
+            .query(rusqlite::params_from_iter(parameter))
+            .map_err(fail)?;
+        let mut group = 0;
         while gathered.wants_more() {
             let row = match rows.next() {
                 Ok(Some(row)) => row,
@@ -1111,6 +1270,14 @@ fn sqlite_pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
                     return Err(fail(err));
                 }
             };
+            if parameter.is_some() {
+                let ordinal: i64 = row.get(names.len()).map_err(fail)?;
+                let next = (ordinal - 1) / BATCH_ROWS as i64;
+                if group != next {
+                    gathered.flush(batches)?;
+                    group = next;
+                }
+            }
             gathered.row(batches, |index, field| {
                 let value = row.get_ref(places[index]).map_err(fail)?;
                 sql_value(value, field, shape.zone).map_err(|fault| {
@@ -1136,6 +1303,90 @@ mod tests {
         TimestampNanosecondArray, UInt64Array,
     };
     use arrow::datatypes::Int32Type;
+
+    #[test]
+    fn parallel_column_conversion_preserves_the_first_bad_cell() {
+        struct Input;
+        impl Texts for Input {
+            fn text(&self, row: usize, column: usize) -> Option<&str> {
+                Some(match (row, column) {
+                    (6012, 0) | (5170, 1) | (5170, 2) => "bad",
+                    _ => "๑๒๓",
+                })
+            }
+        }
+        let run = |threads, lenient| {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let fields =
+                    ["x", "y", "z"].map(|name| Field::new(name, ColType::nullable(DataType::Int)));
+                let mut shape = Shape::plain("file", fields.to_vec());
+                shape.lenient = lenient;
+                let cells = Cells {
+                    texts: &Input,
+                    count: 7000,
+                    places: &[0, 1, 2],
+                    nulls: Nulls::None,
+                };
+                let mut batches = Batches::default();
+                let bad = shape
+                    .rows(
+                        &cells,
+                        &Plainly { zone: None },
+                        &mut batches,
+                        |row, field, _| format!("{row},{field}"),
+                    )
+                    .unwrap();
+                let note = batches.lost.note(true);
+                let error = bad.map(|(row, field, _)| (row, field));
+                (batches.list, note, error)
+            })
+        };
+        let strict = run(4, false);
+        assert_eq!(strict, run(1, false));
+        assert_eq!(strict.2, Some((5170, 1)));
+        assert_eq!(strict.0[0].num_rows(), 5170);
+        let lenient = run(4, true);
+        assert_eq!(lenient, run(1, true));
+        let note = lenient.1.unwrap();
+        assert!(note.contains("3 values") && note.ends_with("5170,1"));
+        assert_eq!(lenient.0[0].num_rows(), 7000);
+    }
+
+    #[test]
+    fn sqlite_filter_keeps_dynamic_values_and_ordinals() {
+        use biggo_plan::{BinaryOp, ExprKind};
+        let int = ColType::required(DataType::Int);
+        let mut shape = Shape::plain("db", vec![Field::new("n", int), Field::new("v", int)]);
+        shape.filters.push(Expr::new(
+            ExprKind::Binary(
+                BinaryOp::Ge,
+                Box::new(Expr::column("n", int)),
+                Box::new(Expr::literal(Scalar::Int(3), int)),
+            ),
+            ColType::required(DataType::Bool),
+        ));
+        for q in [
+            "select * from t order by n",
+            "select * from t; drop table t",
+            "select n from t",
+        ] {
+            assert!(sqlite_filter(q, &shape).is_none());
+        }
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch("create table t(n, v); insert into t values (1, 2), (3, 1), ('4', 1), (0, 'bad'), (NULL, 2), (2, 2);").unwrap();
+        let (sql, parameter) = sqlite_filter("SELECT * FROM t;", &shape).unwrap();
+        let mut query = db.prepare(&sql).unwrap();
+        let ordinals = query
+            .query_map([parameter], |row| row.get::<_, i64>(2))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(ordinals, [2, 3, 4, 5]);
+    }
 
     /// The values of a column of a typed file, read as `dtype` by the clocks of `zone`, or
     /// what a message says of the first that cannot be read.

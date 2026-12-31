@@ -41,21 +41,27 @@ fn payload() -> &'static [u8] {
 /// The program embedded in this executable, if there is one: the name and the source of the
 /// file to run, then of the files it imports.
 pub fn embedded() -> Option<Vec<(&'static str, &'static str)>> {
-    let payload = payload();
-    let length = u64::from_le_bytes(payload[MAGIC.len()..HEADER].try_into().ok()?) as usize;
+    embedded_files(payload())
+}
+
+fn embedded_files(payload: &[u8]) -> Option<Vec<(&str, &str)>> {
+    let length = usize::try_from(u64::from_le_bytes(
+        payload.get(MAGIC.len()..HEADER)?.try_into().ok()?,
+    ))
+    .ok()?;
     if length == 0 {
         return None;
     }
-    let mut rest = payload.get(HEADER..HEADER + length)?;
-    let mut text = || {
+    let mut rest = payload.get(HEADER..HEADER.checked_add(length)?)?;
+    fn text<'a>(rest: &mut &'a [u8]) -> Option<&'a str> {
         let (length, after) = rest.split_first_chunk::<4>()?;
         let (text, after) = after.split_at_checked(u32::from_le_bytes(*length) as usize)?;
-        rest = after;
+        *rest = after;
         std::str::from_utf8(text).ok()
-    };
+    }
     let mut files = Vec::new();
-    while let Some(name) = text() {
-        files.push((name, text()?));
+    while !rest.is_empty() {
+        files.push((text(&mut rest)?, text(&mut rest)?));
     }
     (!files.is_empty()).then_some(files)
 }
@@ -76,12 +82,9 @@ fn path_from(base: &Path, path: &Path) -> PathBuf {
 /// like it, or none, is something else.
 fn block_of(executable: &[u8]) -> Option<usize> {
     let marker = &payload()[..MAGIC.len()];
-    let mut places = executable
-        .windows(MAGIC.len())
-        .enumerate()
-        .filter(|(_, bytes)| *bytes == marker);
+    let mut places = memchr::memmem::find_iter(executable, marker);
     match (places.next(), places.next()) {
-        (Some((start, _)), None) if executable.len() - start >= CAPACITY => Some(start),
+        (Some(start), None) if executable.len() - start >= CAPACITY => Some(start),
         _ => None,
     }
 }
@@ -89,7 +92,8 @@ fn block_of(executable: &[u8]) -> Option<usize> {
 /// Whether the file at `path` is an executable that `build` made: one that holds a program.
 fn is_built(path: &str) -> bool {
     std::fs::read(path).is_ok_and(|file| {
-        block_of(&file).is_some_and(|start| file[start + MAGIC.len()..start + HEADER] != [0; 8])
+        block_of(&file)
+            .is_some_and(|start| embedded_files(&file[start..start + CAPACITY]).is_some())
     })
 }
 
@@ -181,6 +185,8 @@ pub fn build(path: &str, output: Option<&str>) -> Result<(), String> {
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
     let program = Path::new(output).file_name().unwrap_or_default();
     write_file(&target, |mut file, path| -> Result<(), String> {
+        #[cfg(not(unix))]
+        let _ = path;
         file.write_all(&executable).map_err(|err| err.to_string())?;
         // macOS refuses to run an executable whose contents no longer match its signature.
         #[cfg(target_os = "macos")]
@@ -204,4 +210,26 @@ pub fn build(path: &str, output: Option<&str>) -> Result<(), String> {
         Ok(())
     })
     .map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn require_complete_file_pairs_and_bounded_length() {
+        let mut bytes = vec![0; HEADER];
+        bytes[MAGIC.len()..HEADER].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert!(embedded_files(&bytes).is_none());
+        let name = b"main.bgo";
+        bytes.extend((name.len() as u32).to_le_bytes());
+        bytes.extend(name);
+        bytes.extend(0u32.to_le_bytes());
+        let length = (bytes.len() - HEADER) as u64;
+        bytes[MAGIC.len()..HEADER].copy_from_slice(&length.to_le_bytes());
+        assert_eq!(embedded_files(&bytes).unwrap(), vec![("main.bgo", "")]);
+        bytes.push(0);
+        bytes[MAGIC.len()..HEADER].copy_from_slice(&(length + 1).to_le_bytes());
+        assert!(embedded_files(&bytes).is_none());
+    }
 }

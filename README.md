@@ -3,15 +3,16 @@
 biggo is a programming language for data analytics, with a compiler and an engine written in Rust.
 A program reads data in as tables, transforms them with pipelines, and prints or writes the result.
 Everything is type-checked before the program runs, including the name and type of every column,
-and queries run on a columnar engine that uses every core of the machine.
+and the columnar engine can distribute work across CPU cores.
 
-**Status:** version 0.4.0. It works as documented, but the language can still change. Its tests
-run on macOS, Linux and Windows; it has been used by hand on macOS (Apple Silicon) only. See the
-[known limitations](#known-limitations) and the [roadmap](ROADMAP.md).
+The [Biggo 1.0.0 workflow guide](docs/12-workflows.md)
+covers disk-backed execution, file processing, data quality, statistics, dashboards and profiling.
+See [CPU and GPU execution](docs/workflows/compute.md), [multilingual text](docs/workflows/languages.md)
+and [ข้อมูลภาษาไทย](docs/workflows/thai.md) for the hardware settings and language examples.
+See the [compatibility policy](docs/13-compatibility.md) and [known limitations](#known-limitations).
 
-This page and the [documentation](docs) describe the code in this repository. Where that is ahead of the
-latest release, [CHANGELOG.md](CHANGELOG.md) says what is different, under "Not released yet". The pages
-of a release are at its tag, such as [v0.4.0](https://github.com/biggo-analytics/biggo/tree/v0.4.0).
+Upgrading from 0.4.0? Read the [changes to type inference and execution](CHANGELOG.md#100).
+Run `biggo version` to check your installation and `biggo doctor` to see available resources.
 
 ```biggo
 type Sale = { date: date, region: string, product: string, qty: int, price: float? }
@@ -44,11 +45,12 @@ read_csv<Sale>("docs/data/sales.csv")
 - **No guessing about data.** A number that does not fit its column, a time with an offset from UTC and
   no word on how to read it, or a row that a `pivot` has no column for is not rounded, moved or left
   out. It stops the program, with a message that names the place and says what to write.
-- **Fast.** A query over a 5-million-row CSV file takes about 0.15 seconds on an 8-core laptop,
-  in the same range as DuckDB and Polars ([Performance](#performance) shows where it is ahead
-  and where it is behind). It computes column by column on Apache Arrow, has an optimizer, and
-  runs every stage in parallel.
-- **Reproducible results.** The result is identical bit for bit, however many threads are used.
+- **Parallel execution.** The optimizer plans columnar queries on Apache Arrow. Large scans,
+  joins, groups and windows can use multiple workers. Eligible integer comparisons and
+  aggregations can use a compatible GPU. Check the [compute guide](docs/workflows/compute.md)
+  for supported operations and how to verify that a kernel actually ran.
+- **Reproducible results.** Changing the thread count preserves the results for deterministic
+  programs with fixed, ordered inputs.
 - **A small but complete language.** Functions, also for values of any type or for any table,
   lambdas, `match`, records, maps, lists, `import`, `decimal` for money, `datetime` and `duration`
   for time, regular expressions, and program arguments.
@@ -82,12 +84,11 @@ brew tap biggo-analytics/biggo https://github.com/biggo-analytics/biggo
 brew install biggo-analytics/biggo/biggo
 ```
 
-To build it yourself, you need Rust (tested with 1.99 and with the newest stable version) and the
-system's C compiler:
+To build this release, use a current stable Rust toolchain and the system's C compiler.
 
 ```sh
-git clone https://github.com/biggo-analytics/biggo.git && cd biggo
-cargo build --release
+git clone --branch v1.0.0 https://github.com/biggo-analytics/biggo.git && cd biggo
+cargo build --locked --release -p biggo-cli
 cp target/release/biggo ~/.local/bin/      # or anywhere on your PATH
 ```
 
@@ -239,12 +240,22 @@ ok
 | `biggo help substring` | What a function, a keyword or an operator does; `biggo help --list` names them all |
 | `biggo lsp` | Language server for editors: errors as you type, completion, hover, go to definition, rename, the columns after each step of a pipeline, formatting |
 
+See [Tools](docs/07-tools.md) for all commands. To try a report in a source checkout or
+extracted release, put the binary on your PATH and run
+
+```sh
+biggo run --threads 4 docs/workflows/sales-th.bgo
+biggo profile docs/workflows/sales.bgo
+biggo lineage docs/workflows/sales.bgo
+biggo dashboard docs/workflows/sales-th.csv sales-th.html
+```
+
 The [VS Code extension](docs/07-tools.md#vs-code) is a file of each release.
 
 ## Performance
 
-5 million rows on an Apple M1 Pro with 8 cores, in seconds. biggo's times include process
-start-up; the others' do not.
+Historical results for **biggo 0.3.0** on an Apple M1 Pro with 8 cores and 5 million rows,
+measured on 30 December 2026 in seconds. Only biggo's measurements include process start-up.
 
 | Query | biggo | DuckDB 1.5.6 | Polars 2.0.0 |
 | --- | --- | --- | --- |
@@ -259,12 +270,9 @@ start-up; the others' do not.
 | Count distinct (CSV) | 0.15 | 0.28 | 0.18 |
 | Decimal sum (CSV) | 0.12 | 0.24 | 0.13 |
 
-These are the times of 0.3.0, measured on 30 December 2026; 0.4.0 takes as long. In the 22 queries of
-TPC-H, which join up to eight tables, biggo gives the same answers as DuckDB and takes about twice as
-long.
-
-The method, the detailed results, scaling with thread count, the speed of the VM, and the slow
-spots are in [Performance](docs/09-performance.md).
+To compare two builds of Biggo 1.x or check an upgrade, use the
+[regression and DuckDB checks](docs/workflows/performance.md). For thread scaling
+and device selection, see [CPU and GPU execution](docs/workflows/compute.md).
 
 ## Documentation
 
@@ -281,11 +289,14 @@ spots are in [Performance](docs/09-performance.md).
 | [Performance](docs/09-performance.md) | Benchmarks, method, limitations |
 | [Grammar](docs/10-grammar.md) | The formal grammar |
 | [Cookbook](docs/11-cookbook.md) | "How do I ...?": recipes, and SQL and pandas beside the biggo for the same thing |
+| [Workflows](docs/12-workflows.md) | Memory budgets, SQL options, incremental files, cloud transfers, analytics, Python and R |
+| [Compatibility](docs/13-compatibility.md) | The 1.x language and CLI policy, release checks and safe operations |
 | [Roadmap](ROADMAP.md) | What comes next |
 | [Changes](CHANGELOG.md) | What is new, and what programs written for an older version may need |
 
-Every example program in the documentation is run by `cargo test`, and the output shown is
-compared with the real output.
+`cargo test` checks annotated Biggo examples and their expected output, as well as both
+sales reports with one and four workers. See [release checks](docs/13-compatibility.md#before-tagging)
+for integrations that require additional software.
 
 ## Project layout
 
@@ -299,6 +310,7 @@ crates/
   biggo-fmt/      formatter
   biggo-lsp/      language server
   biggo-cli/      the biggo command
+bindings/         Python and R adapters
 ROADMAP.md        what comes next
 CHANGELOG.md      what is new in each version
 docs/             documentation and sample data
@@ -310,37 +322,41 @@ testdata/         sample programs and their expected output (golden files)
 ## Development
 
 ```sh
-cargo test                     # unit tests, golden files, documentation, CLI
-BIGGO_BLESS=1 cargo test       # rewrite the expected output (then read the diff)
-cargo clippy --all-targets
-cargo fmt
+cargo test --locked --workspace --no-fail-fast
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 python3 bench/run.py           # benchmarks (build with --release and generate the data first)
 ```
 
 ## Known limitations
 
-- The data of a query that sorts a whole table, uses `window`, joins two large tables, or groups
-  into many groups has to fit in RAM (nothing spills to disk yet).
-- A `where` in biggo is not made part of the SQL that a database runs: filter a large table in
-  the query. Of the database servers, PostgreSQL, MySQL and MariaDB can be read and written.
+- [Disk spilling](docs/12-workflows.md) is opt-in. A batch, the largest hash partition and
+  working buffers must still fit in memory. The configured budget applies per operator.
+- PostgreSQL and SQLite can prefilter selected queries when enabled. For other filters, including
+  MySQL, put the restriction in the SQL if the server should do the work.
+- Cloud transfers require a configured rclone remote. Partitioning and the analysis commands
+  currently take CSV files.
 - There are no `for` or `while` loops (use `map`, `filter`, `fold`, `each`, or recursion), and a
   variable cannot be assigned a new value.
 - The VS Code extension is not in the Marketplace, and has to be installed from a file.
-- The tests run on macOS, Linux and Windows on every change. On Windows nothing more than the
-  tests has been tried.
+- Native CI covers Linux, macOS and Windows. GPU availability depends on the driver and
+  hardware. CPU execution is available on all three systems.
 
 ## Roadmap
 
-The goals, in the order in which they are worked on and with no dates. [ROADMAP.md](ROADMAP.md) lists
-every function and feature that is planned, with its priority.
+[ROADMAP.md](ROADMAP.md) tracks the implementation milestones and the remaining work.
 
 | Goal | Built | Still to come |
 | --- | --- | --- |
 | 0.2: the standard library | Math, safe conversion, dates, aggregates with totals, window functions, joins with the nearest row, checks of a table, sampling, lists, labels for codes and ranges, number formatting, strings with values in them; CI and prebuilt executables | |
-| 0.3: data in and out | `biggo infer`, Excel, many files by a pattern, PostgreSQL and MySQL, time zones, numbers and dates in the form a file has them, objects and lists inside JSON, packed files, appending, standard input and output, Markdown and HTML output | `where` as a part of the SQL |
+| 0.3: data in and out | `biggo infer`, Excel, many files by a pattern, PostgreSQL and MySQL, time zones, numbers and dates in the form a file has them, objects and lists inside JSON, packed files, appending, standard input and output, Markdown and HTML output | Additional SQL predicates |
 | 0.4: a language with more reuse | Functions of the program on columns, over any table that has the columns they name, and for values of any type; defaults for parameters; a name for an imported file; a `match` with ranges, records and conditions; comments that an editor shows | |
-| 0.5: a faster engine, and data larger than memory | Readers of its own for CSV and JSON, faster keys for `group` and `join`, results made a batch at a time | Queries that run as pipelines, a parallel `join`, a memory limit, spilling to disk |
-| 1.0: stable | | A frozen language, fuzzing, random queries compared with DuckDB |
+| 0.5 | Disk-backed sort and partitioning, parallel numeric joins, filtering dictionary-encoded Parquet | Whole-process memory accounting |
+| 0.6 | Join size estimates, query-local scan reuse, selected SQL filters | File statistics and join reordering |
+| 0.7 | Incremental processing, CSV evolution and partitions, cloud transfers, validation | Direct range reads from object stores |
+| 0.8 | Profile, lineage, doctor, statistics, resampling, dashboards, Python and R | More input formats for the analysis commands |
+| 0.9 | Benchmark checks, randomized comparisons with DuckDB, diagnostic categories | More precise compiler-generated error codes |
+| 1.0 | Reserved name baseline and compatibility policy | Complete the release checklist on every supported platform |
 
 Found a bug, want to propose a feature, or to change something?
 [CONTRIBUTING.md](CONTRIBUTING.md) says how.

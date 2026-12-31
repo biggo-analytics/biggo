@@ -20,7 +20,10 @@ impl Folder {
     fn write(&self, name: &str, text: &str) {
         let path = self.0.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, text).unwrap();
+        // A running language server must see a complete save, including on a busy machine.
+        let next = path.with_extension("bgo.tmp");
+        std::fs::write(&next, text).unwrap();
+        std::fs::rename(next, path).unwrap();
     }
 
     fn uri(&self, name: &str) -> String {

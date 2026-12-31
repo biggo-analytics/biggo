@@ -2,7 +2,7 @@
   "name": "biggo",
   "displayName": "biggo",
   "description": "Syntax highlighting, errors as you type, completion, the columns at each step of a pipeline, go to definition, rename, and formatting for the biggo data language.",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "publisher": "biggo",
   "license": "MIT",
   "repository": {

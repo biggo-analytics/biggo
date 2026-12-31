@@ -329,6 +329,22 @@ pub fn sort(
     fetch: Option<usize>,
     schema: &Schema,
 ) -> Result<BatchIter> {
+    let budget = crate::spill::limit()?;
+    if let Some(budget) = budget
+        && !keys.is_empty()
+        && fetch.is_none_or(|rows| rows > MOST_BEST)
+    {
+        return crate::spill::sort(input, keys, fetch, schema, budget);
+    }
+    sort_in_memory(input, keys, fetch, schema)
+}
+
+pub(crate) fn sort_in_memory(
+    input: BatchIter,
+    keys: &[SortKey],
+    fetch: Option<usize>,
+    schema: &Schema,
+) -> Result<BatchIter> {
     let mut held = match fetch {
         Some(fetch) if fetch <= MOST_BEST => best(input, keys, fetch, schema)?,
         _ => Held::new(input, schema)?,

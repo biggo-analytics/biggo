@@ -162,6 +162,9 @@ pub(crate) fn shown_row(names: &[Arc<str>], row: &RecordBatch) -> Option<String>
 }
 
 fn evaluate(expr: &Expr, batch: &RecordBatch) -> Result<Col> {
+    if let Some(flags) = crate::gpu::evaluate(expr, batch) {
+        return Ok(Col::Array(Arc::new(flags)));
+    }
     match &expr.kind {
         ExprKind::Column(name) => match batch.column_by_name(name) {
             Some(column) => Ok(Col::Array(column.clone())),

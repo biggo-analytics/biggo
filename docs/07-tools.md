@@ -1,6 +1,8 @@
 # Tools
 
-Everything is in a single executable named `biggo`: the runner, the checker, the REPL, the
+See [Workflows](12-workflows.md) for the data commands, diagnostics and optional dependencies.
+
+The `biggo` executable includes the runner, the checker, the REPL, the
 formatter, the test runner, the executable builder, and the language server for editors.
 
 ```text
@@ -20,10 +22,25 @@ commands:
   build <file> [-o <out>]  make a standalone executable of a program
   lsp                      serve an editor over the Language Server Protocol
   parse <file>             print the syntax tree of a program
+  cloud <source> <dest>    copy between a file and S3, GCS or Azure Blob
+  incremental <dir> <state> <file.bgo>  process new and changed input files
+  partition <csv> <key> <dir>  split a CSV by column value
+  combine <dir> <out.csv>  combine a partitioned dataset
+  evolve <old> <new> <out>  combine CSV files with additive columns
+  validate <rules> <csv>   check data quality rules from a JSON file
+  text <op> <locale> <csv> <column> <out.csv>  transform or sort multilingual text
+  transcode <encoding> <input> <output>  decode a text file to UTF-8
+  stats <csv> <column>     summarize a numeric column and estimate quantiles
+  resample <csv> <time> <metric> <seconds>  aggregate fixed UTC time buckets
+  dashboard <csv> <html>   generate an interactive local report
+  profile <file> [<arg>...]  run a program and measure query resource use
+  lineage <file> [<arg>...]  show table sources and transformations as JSON Lines
+  doctor                   check the local execution environment
+  diagnose <path>...       check programs with error codes and hints as JSON Lines
   version                  print the version
 
 options, which stand before the file:
-  --threads <n>            run, explain, test: how many threads the queries use
+  --threads <n>            worker count for queries, tests, stats, resample, text, validate, evolve
   --timings                explain: run the program, and show the time and the rows of each step
   --filter <text>          test: run only the tests whose file or name has the text in it
   --jobs <n>               test: how many files run at the same time
@@ -247,7 +264,7 @@ would be done once.
 
 ```text
 $ biggo repl
-biggo 0.4.0 (:help for commands, Ctrl-D to exit)
+biggo 1.0.0 (:help for commands, Ctrl-D to exit)
 >> type Sale = { region: string, qty: int }
 >> let sales = read_csv<Sale>("docs/data/sales.csv")
 >> sales |> group(region) |> agg(units = sum(qty))

@@ -1,6 +1,6 @@
 name: Release
 
-# Pushing a tag such as v0.2.0 builds biggo for each system and attaches the archives to a
+# Pushing a tag such as v1.0.0 builds biggo for each system and attaches the archives to a
 # GitHub release of that name.
 on:
   push:
@@ -57,7 +57,12 @@ jobs:
           # The names carry no version, so one address always gives the latest release.
           name="biggo-${{ matrix.target }}"
           mkdir "$name"
-          cp README.md LICENSE "$name/"
+          cp README.md LICENSE CHANGELOG.md ROADMAP.md CONTRIBUTING.md "$name/"
+          mkdir -p "$name/bindings/python" "$name/bindings/R" "$name/docs"
+          cp bindings/python/biggo.py "$name/bindings/python/"
+          cp bindings/R/biggo.R "$name/bindings/R/"
+          cp docs/*.md "$name/docs/"
+          cp -R docs/data docs/design docs/lib docs/workflows "$name/docs/"
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp "target/${{ matrix.target }}/release/biggo.exe" "$name/"
             7z a "$name.zip" "$name" > /dev/null
@@ -65,6 +70,38 @@ jobs:
             cp "target/${{ matrix.target }}/release/biggo" "$name/"
             tar -czf "$name.tar.gz" "$name"
           fi
+      - name: Verify the packaged examples and standalone executable
+        shell: bash
+        run: |
+          name="biggo-${{ matrix.target }}"
+          mkdir unpacked
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z x "$name.zip" -ounpacked > /dev/null
+            suffix=.exe
+          else
+            tar -xzf "$name.tar.gz" -C unpacked
+            suffix=
+          fi
+          cd "unpacked/$name"
+          test -s bindings/python/biggo.py
+          test -s bindings/R/biggo.R
+          test -s docs/workflows/sales-th.csv
+          test -s docs/data/sales.csv
+          # An Arm Mac can build the Intel archive without having Rosetta installed.
+          if [ "$name" = biggo-x86_64-apple-darwin ] && [ "$RUNNER_ARCH" = ARM64 ]; then
+            file ./biggo | grep -q x86_64
+            exit 0
+          fi
+          cli="./biggo$suffix"
+          test "$("$cli" version)" = "biggo ${GITHUB_REF_NAME#v}"
+          "$cli" run --threads 1 docs/workflows/sales-th.bgo > expected.txt
+          "$cli" run --threads 4 docs/workflows/sales-th.bgo > actual.txt
+          test -s expected.txt
+          cmp expected.txt actual.txt
+          "$cli" run docs/workflows/sales.bgo > expected.txt
+          "$cli" build docs/workflows/sales.bgo -o "docs/workflows/report$suffix"
+          (cd docs/workflows && "./report$suffix") > actual.txt
+          cmp expected.txt actual.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: biggo-${{ matrix.target }}

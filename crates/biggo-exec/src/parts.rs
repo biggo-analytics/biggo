@@ -7,13 +7,14 @@ use std::sync::Arc;
 
 use arrow::array::{ArrayRef, BooleanArray, BooleanBufferBuilder, Int64Array};
 use arrow::compute::FilterBuilder;
-use biggo_plan::{Field, Scan};
+use arrow::datatypes::{DataType as ArrowType, Schema as ArrowSchema};
+use biggo_plan::{BinaryOp, DataType, ExprKind, Field, Scan};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
     RowSelector,
 };
-use parquet::basic::Type;
+use parquet::basic::{Encoding, Type};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::RowGroupMetaData;
 
@@ -52,6 +53,7 @@ fn pieces_of(path: &Path, shape: &Arc<Shape>) -> Result<Pieces> {
     let available: Vec<String> = fields.map(|field| field.name().clone()).collect();
     shape.places(&available)?;
     let wanted = row_groups::wanted(&metadata, shape);
+    let metadata = dictionaries(metadata, shape);
     let row_groups = (0..wanted.len()).filter(move |&row_group| wanted[row_group]);
     let shape = shape.clone();
     let pieces = row_groups.flat_map(move |row_group| {
@@ -76,6 +78,75 @@ fn pieces_of(path: &Path, shape: &Arc<Shape>) -> Result<Pieces> {
         })
     });
     Ok(Box::new(pieces))
+}
+
+/// Arrow compares a dictionary with a constant by comparing each distinct value once,
+/// then looking up the result by key. Other string operations want ordinary UTF-8 columns.
+/// A column not used by a filter can also stay encoded while we select the passing rows.
+fn keep_codes(shape: &Shape, field: &Field) -> bool {
+    use BinaryOp::{Eq, Ge, Gt, Le, Lt, Ne};
+    if shape.filters.is_empty() || field.ty.dtype != DataType::Str {
+        return false;
+    }
+    shape.filters.iter().all(|filter| {
+        if !filter.reads_any(|name| name == &*field.name) {
+            return true;
+        }
+        let ExprKind::Binary(Eq | Ge | Gt | Le | Lt | Ne, left, right) = &filter.kind else {
+            return false;
+        };
+        let pair = |column: &biggo_plan::Expr, value: &biggo_plan::Expr| {
+            column.as_column() == Some(&field.name) && matches!(value.kind, ExprKind::Literal(_))
+        };
+        pair(left, right) || pair(right, left)
+    })
+}
+
+/// Request dictionary arrays for string chunks that already use dictionary encoding.
+/// Choosing the scan schema once avoids parsing the file footer again for every part.
+fn dictionaries(metadata: ArrowReaderMetadata, shape: &Shape) -> ArrowReaderMetadata {
+    if shape.filters.is_empty() {
+        return metadata;
+    }
+    let mut fields = metadata.schema().fields().to_vec();
+    let mut changed = false;
+    for field in &mut fields {
+        if field.data_type() != &ArrowType::Utf8
+            || !shape
+                .read
+                .field(field.name())
+                .is_some_and(|f| keep_codes(shape, f))
+        {
+            continue;
+        }
+        let file = metadata.metadata();
+        let columns = file.file_metadata().schema_descr().columns();
+        let Some(index) = columns
+            .iter()
+            .position(|column| matches!(column.path().parts(), [name] if name == field.name()))
+        else {
+            continue;
+        };
+        if file.row_groups().iter().all(|group| {
+            let column = group.column(index);
+            column.dictionary_page_offset().is_some()
+                && column.page_encoding_stats_mask().is_none_or(|mask| {
+                    mask.is_only(Encoding::PLAIN_DICTIONARY)
+                        || mask.is_only(Encoding::RLE_DICTIONARY)
+                })
+        }) {
+            let codes =
+                ArrowType::Dictionary(Box::new(ArrowType::Int32), Box::new(ArrowType::Utf8));
+            *field = Arc::new(field.as_ref().clone().with_data_type(codes));
+            changed = true;
+        }
+    }
+    if !changed {
+        return metadata;
+    }
+    let schema = ArrowSchema::new_with_metadata(fields, metadata.schema().metadata().clone());
+    let options = ArrowReaderOptions::new().with_schema(Arc::new(schema));
+    ArrowReaderMetadata::try_new(metadata.metadata().clone(), options).unwrap_or(metadata)
 }
 
 fn unreadable(file: &str) -> impl Fn(ParquetError) -> Error {
@@ -243,7 +314,7 @@ impl Part {
     }
 
     /// The columns `fields` of the rows that are selected, in batches of `length` rows. They
-    /// have the types that the program declared.
+    /// have their declared types, except that a string may still be dictionary encoded.
     fn read<'a>(
         &'a self,
         fields: &'a [&Field],
@@ -274,6 +345,12 @@ impl Part {
                 let column = batch.column_by_name(name);
                 let column =
                     column.ok_or_else(|| Error::new(format!("{file} has no column `{name}`")))?;
+                if let ArrowType::Dictionary(_, values) = column.data_type()
+                    && **values == ArrowType::Utf8
+                    && keep_codes(shape, field)
+                {
+                    return Ok(column.clone());
+                }
                 let values = declared(column, field, shape.zone).map_err(|fault| {
                     Error::new(format!("{file}: {}", fault.message(field, "column")))
                 })?;
@@ -341,6 +418,7 @@ mod tests {
         let shape = Arc::new(shape);
         let source = Shared::open(path, "x.parquet").unwrap();
         let metadata = ArrowReaderMetadata::load(&source, ArrowReaderOptions::new()).unwrap();
+        let metadata = dictionaries(metadata, &shape);
         let mut batches = Batches::default();
         for start in (0..ROWS).step_by(length) {
             let part = Part {
@@ -372,6 +450,102 @@ mod tests {
         let ids = batches.iter().map(|batch| batch.column(1));
         ids.flat_map(|ids| ids.as_primitive::<Int64Type>().values().to_vec())
             .collect()
+    }
+
+    #[test]
+    fn filter_encoded_text_before_turning_the_surviving_codes_into_strings() {
+        let path = file("dictionary", None);
+        let ty = ColType::required(DataType::Str);
+        let field = Field::new("name", ty);
+        let mut shape = Shape::plain("x.parquet", vec![field.clone()]);
+        let filter = |op| {
+            Expr::new(
+                ExprKind::Binary(
+                    op,
+                    Box::new(Expr::column("name", ty)),
+                    Box::new(Expr::literal(Scalar::Str("n123".into()), ty)),
+                ),
+                ColType::required(DataType::Bool),
+            )
+        };
+        shape.filters = vec![filter(BinaryOp::Eq)];
+        let source = Shared::open(&path, "x.parquet").unwrap();
+        let metadata = ArrowReaderMetadata::load(&source, ArrowReaderOptions::new()).unwrap();
+        let metadata = dictionaries(metadata, &shape);
+        let part = Part {
+            source,
+            shape: Arc::new(shape),
+            metadata,
+            row_group: 0,
+            start: 0,
+            rows: ROWS,
+        };
+        let fields = [&field];
+        let (columns, rows) = part
+            .read(&fields, part.all(), BATCH_ROWS)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(columns[0].data_type(), ArrowType::Dictionary(..)));
+        let (kept, places) = part.shape.passing(&fields, columns, rows).unwrap();
+        assert!(matches!(kept[0].data_type(), ArrowType::Dictionary(..)));
+        assert_eq!(places.values()[0], 123);
+        let mut batches = Batches::default();
+        part.decode(&mut batches).unwrap();
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            (123..ROWS).step_by(1000).count()
+        );
+        for batch in batches.iter() {
+            let names = batch.column(0).as_string::<i32>();
+            assert!(names.iter().all(|name| name == Some("n123")));
+        }
+        for op in [BinaryOp::Eq, BinaryOp::Ge, BinaryOp::Ne] {
+            let (batches, done) = read(&path, &[filter(op)], BATCH_ROWS);
+            done.unwrap();
+            let expected = (0..ROWS as i64).filter(|row| {
+                let name = format!("n{}", row % 1000);
+                match op {
+                    BinaryOp::Eq => name == "n123",
+                    BinaryOp::Ge => name.as_str() >= "n123",
+                    _ => name != "n123",
+                }
+            });
+            assert_eq!(ids(&batches), expected.collect::<Vec<_>>());
+        }
+        drop(part);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn null_dictionary_keys_and_fallback_for_string_operations() {
+        use arrow::array::DictionaryArray;
+        use arrow::datatypes::Int32Type;
+        let ty = ColType::nullable(DataType::Str);
+        let field = Field::new("name", ty);
+        let mut shape = Shape::plain("x.parquet", vec![field.clone()]);
+        let words: DictionaryArray<Int32Type> =
+            [Some("north"), None, Some("south")].into_iter().collect();
+        let where_name = |op| {
+            Expr::new(
+                ExprKind::Binary(
+                    op,
+                    Box::new(Expr::literal(Scalar::Str("north".into()), ty)),
+                    Box::new(Expr::column("name", ty)),
+                ),
+                ColType::nullable(DataType::Bool),
+            )
+        };
+        shape.filters = vec![where_name(BinaryOp::Ne)];
+        assert!(keep_codes(&shape, &field));
+        let result = shape.finish(vec![Arc::new(words)], 3).unwrap();
+        assert_eq!(
+            result.column(0).as_string::<i32>(),
+            &StringArray::from(vec!["south"])
+        );
+        shape.filters.push(where_name(BinaryOp::Add));
+        assert!(!keep_codes(&shape, &field));
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! batches of the left input look up their partners there, several batches at a time. Where only
 //! the nearest of the right rows with a key is wanted, they are held in order, to search in.
 
+use std::hash::BuildHasher;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,8 @@ use arrow::array::{
 use arrow::buffer::{NullBuffer, ScalarBuffer};
 use arrow::compute::{cast, filter_record_batch, take};
 use arrow::datatypes::{DataType as ArrowType, Decimal128Type, Float64Type, Int64Type};
-use biggo_plan::{BinaryOp, Expr, Join, JoinColumn, JoinKind};
+use biggo_plan::{BinaryOp, Expr, Join, JoinColumn, JoinKind, Plan};
+use hashbrown::{DefaultHashBuilder, HashTable};
 use rayon::prelude::*;
 
 use crate::convert::{arrow_type, batch as make_batch};
@@ -21,7 +23,7 @@ use crate::held::{Held, Places};
 use crate::keys::{Format, Groups, Keys, NONE};
 use crate::ops::{Stream, par_map, parallel, ranges, slices};
 use crate::scan::BATCH_ROWS;
-use crate::{BatchIter, Error, Result};
+use crate::{BatchIter, Error, Result, in_order, stop};
 
 /// A left input with no more rows than this is read before the right one. Of the right rows,
 /// only those that have a partner are held then, which can be few of many.
@@ -47,10 +49,144 @@ fn keys_of_each(
     parallel(batches, move |batch| keys_of(&format, &join, left, &batch))
 }
 
+/// One table for small inputs, or one per hash partition for a large numeric join.
+enum Index {
+    Single(Groups),
+    Partitioned(Words),
+}
+
+impl Index {
+    fn find(&self, keys: &Keys) -> Vec<u32> {
+        match self {
+            Self::Single(groups) => groups.find(keys),
+            Self::Partitioned(index) => {
+                let (words, valid) = keys.words();
+                (0..words.len())
+                    .map(|row| {
+                        if valid.is_some_and(|valid| valid.is_null(row)) {
+                            NONE
+                        } else {
+                            index.find(words[row])
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Single(groups) => groups.is_empty(),
+            Self::Partitioned(index) => index.parts.iter().all(HashTable::is_empty),
+        }
+    }
+}
+
+/// The number of a key is the first right row with that key. Each partition can find
+/// those numbers on its own, without locking or renumbering after the build.
+struct Words {
+    words: ScalarBuffer<u64>,
+    hasher: DefaultHashBuilder,
+    parts: Vec<HashTable<u32>>,
+}
+
+impl Words {
+    fn build(keys: &Keys) -> Result<(Self, Option<ByKey>)> {
+        let (words, valid) = keys.words();
+        let hasher = DefaultHashBuilder::default();
+        let partitions = rayon::current_num_threads().next_power_of_two().min(64);
+        // Leave the low bits for the buckets within a partition.
+        let split = |(chunk, values): (usize, &[u64])| {
+            stop::check()?;
+            let mut parts = vec![Vec::new(); partitions];
+            for (i, &word) in values.iter().enumerate() {
+                let row = chunk * BATCH_ROWS + i;
+                if valid.is_none_or(|valid| valid.is_valid(row)) {
+                    let part = partition(hasher.hash_one(word), partitions);
+                    parts[part].push(row as u32);
+                }
+            }
+            Ok(parts)
+        };
+        let chunks = in_order(
+            words
+                .par_chunks(BATCH_ROWS)
+                .enumerate()
+                .map(split)
+                .collect(),
+        )?;
+        let hash = |row: &u32| hasher.hash_one(words[*row as usize]);
+        let build = |part: usize| {
+            let count: usize = chunks.iter().map(|chunk| chunk[part].len()).sum();
+            let mut table = HashTable::new();
+            for (i, chunk) in chunks.iter().enumerate() {
+                stop::check()?;
+                for &row in &chunk[part] {
+                    let same = |other: &u32| words[*other as usize] == words[row as usize];
+                    if table.find(hash(&row), same).is_none() {
+                        table.insert_unique(hash(&row), row, hash);
+                    }
+                }
+                // Avoid reserving one entry per row when a few keys occur very often.
+                if i == 0 && table.len() > chunk[part].len() / 2 {
+                    table.reserve(count - table.len(), hash);
+                }
+            }
+            Ok(table)
+        };
+        let parts = in_order((0..partitions).into_par_iter().map(build).collect())?;
+        drop(chunks);
+        let distinct: usize = parts.iter().map(HashTable::len).sum();
+        let index = Self {
+            words: words.clone(),
+            hasher,
+            parts,
+        };
+        let non_null = words.len() - valid.map_or(0, NullBuffer::null_count);
+        let by_key = if distinct == non_null {
+            None
+        } else {
+            // Revisit rows in input order to preserve the order of equal partners. Only
+            // first row numbers are used, so the other slots in `starts` stay empty.
+            let mut numbers = vec![NONE; words.len()];
+            let fill = |(chunk, numbers): (usize, &mut [u32])| {
+                stop::check()?;
+                for (i, number) in numbers.iter_mut().enumerate() {
+                    let row = chunk * BATCH_ROWS + i;
+                    if valid.is_none_or(|valid| valid.is_valid(row)) {
+                        *number = index.find(words[row]);
+                    }
+                }
+                Ok(())
+            };
+            in_order(
+                numbers
+                    .par_chunks_mut(BATCH_ROWS)
+                    .enumerate()
+                    .map(fill)
+                    .collect(),
+            )?;
+            Some(ByKey::new(&numbers, words.len()))
+        };
+        Ok((index, by_key))
+    }
+
+    fn find(&self, word: u64) -> u32 {
+        let hash = self.hasher.hash_one(word);
+        let part = &self.parts[partition(hash, self.parts.len())];
+        let same = |row: &u32| self.words[*row as usize] == word;
+        part.find(hash, same).copied().unwrap_or(NONE)
+    }
+}
+
+fn partition(hash: u64, count: usize) -> usize {
+    (hash >> 32) as usize & (count - 1)
+}
+
 /// The right side of a join, by key.
 struct Table {
     held: Held,
-    keys: Groups,
+    keys: Index,
     /// Not there when every row has a key of its own, whose number is then that of the row.
     by_key: Option<ByKey>,
     /// For a join with the nearest row, in place of `by_key`.
@@ -233,6 +369,24 @@ impl Nearest {
 impl Table {
     fn build(mut held: Held, format: &Arc<Format>, join: &Arc<Join>) -> Result<Table> {
         let rows = held.rows();
+        let flags = if join.kind == JoinKind::Full { rows } else { 0 };
+        let matched = || (0..flags).map(|_| AtomicBool::new(false)).collect();
+        if rows > SMALL
+            && rayon::current_num_threads() > 1
+            && matches!(**format, Format::Word(_))
+            && join.asof.is_none()
+        {
+            stop::check()?;
+            let keys = format.keys(&[held.eval(&join.on[0].1)?])?;
+            let (index, by_key) = Words::build(&keys)?;
+            return Ok(Table {
+                held,
+                keys: Index::Partitioned(index),
+                by_key,
+                nearest: None,
+                matched: matched(),
+            });
+        }
         let mut keys = Groups::new(format);
         let mut numbers = Vec::with_capacity(rows);
         for of_batch in keys_of_each(held.batches().to_vec(), format, join, false) {
@@ -252,13 +406,12 @@ impl Table {
         } else if keys.len() < rows {
             by_key = Some(ByKey::new(&numbers, keys.len()));
         }
-        let flags = if join.kind == JoinKind::Full { rows } else { 0 };
         Ok(Table {
             held,
-            keys,
+            keys: Index::Single(keys),
             by_key,
             nearest,
-            matched: (0..flags).map(|_| AtomicBool::new(false)).collect(),
+            matched: matched(),
         })
     }
 
@@ -496,8 +649,52 @@ fn few(mut input: BatchIter, most: usize) -> std::result::Result<Vec<RecordBatch
     Err(Box::new(batches.chain(std::iter::once(more)).chain(input)))
 }
 
+/// An upper bound from the plan alone. Do not open a source or evaluate a predicate to
+/// choose a join strategy. The bound affects how much to buffer, never which rows match.
+fn row_bound(plan: &Plan) -> Option<usize> {
+    match plan {
+        Plan::Memory(memory) => Some(memory.rows),
+        Plan::Scan(scan) => scan.limit,
+        Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Window { input, .. } => {
+            row_bound(input)
+        }
+        Plan::Sort { input, fetch, .. } => fetch.or_else(|| row_bound(input)),
+        Plan::Limit { input, skip, fetch } => {
+            fetch.or_else(|| row_bound(input).map(|rows| rows.saturating_sub(*skip)))
+        }
+        Plan::Aggregate { keys, .. } if keys.is_empty() => Some(1),
+        _ => None,
+    }
+}
+
+/// For a tiny build side it costs less to index it directly than to hold a sample of the
+/// probe side and build a second table. A zero bound still lets an empty left input stop
+/// before reading the right. Keep the usual evaluation order for fallible keys.
+fn sample_size(join: &Join) -> usize {
+    if join.asof.is_some() || join.on.iter().any(|(l, r)| l.can_fail() || r.can_fail()) {
+        return SMALL;
+    }
+    if row_bound(&join.right).is_some_and(|rows| rows <= BATCH_ROWS) {
+        return 0;
+    }
+    // Allow twice the usual prefilter if we know that the right side is at least eight
+    // times as large even at the upper bound on the left.
+    if let Plan::Memory(right) = &*join.right
+        && right.rows >= 16 * SMALL
+        && row_bound(&join.left).is_some_and(|rows| rows <= 2 * SMALL)
+    {
+        return 2 * SMALL;
+    }
+    if let Plan::Memory(left) = &*join.left
+        && left.rows > SMALL
+    {
+        return 0;
+    }
+    SMALL
+}
+
 pub fn join(left: BatchIter, right: BatchIter, join: &Join) -> Result<BatchIter> {
-    join_any(left, right, join, SMALL)
+    join_any(left, right, join, sample_size(join))
 }
 
 /// `join`, where `small` is the number of left rows that count as few.
@@ -506,12 +703,14 @@ fn join_any(left: BatchIter, right: BatchIter, join: &Join, small: usize) -> Res
         join.on.iter().map(|(_, right)| right.ty.dtype),
     )?);
     let join = Arc::new(join.clone());
-    let left = match few(left, small) {
-        Ok(batches) if join.kind != JoinKind::Full => {
-            return join_few(batches, right, join, format);
+    // A full join must retain every right row, even those with no partner.
+    let left = if join.kind == JoinKind::Full {
+        left
+    } else {
+        match few(left, small) {
+            Ok(batches) => return join_few(batches, right, join, format),
+            Err(input) => input,
         }
-        Ok(batches) => Box::new(batches.into_iter().map(Ok)),
-        Err(input) => input,
     };
     match join.kind {
         JoinKind::Semi | JoinKind::Anti => {
@@ -746,6 +945,112 @@ mod tests {
             let plan = Arc::new(biggo_plan::Plan::Join(join));
             let optimized = rows_of(execute(&optimize(&plan)).unwrap());
             assert!(optimized == expected, "{kind:?}, optimized");
+        }
+    }
+
+    #[test]
+    fn a_tiny_build_side_does_not_buffer_the_probe_input() {
+        let rows = [vec![Scalar::Int(1), Scalar::Int(2)]];
+        let left = table("l", &[DataType::Int], &rows);
+        let right = table("r", &[DataType::Int], &rows);
+        let key = |plan: &Plan| {
+            let schema = plan.schema();
+            let field = &schema.fields[0];
+            Expr::column(field.name.clone(), field.ty)
+        };
+        let mut plan = Join {
+            on: vec![(key(&left), key(&right))],
+            kind: JoinKind::Inner,
+            schema: left.schema(),
+            columns: left
+                .schema()
+                .fields
+                .iter()
+                .map(|f| (f.name.clone(), JoinColumn::Left(f.name.clone())))
+                .collect(),
+            left: left.clone(),
+            right: right.clone(),
+            asof: None,
+            once: None,
+        };
+        let first = execute(&left).unwrap();
+        let more = std::iter::once_with(|| panic!("the probe was read ahead"));
+        let probe = Box::new(first.chain(more));
+        let joined = join(probe, execute(&right).unwrap(), &plan).unwrap();
+        drop(joined);
+        // Plan statistics alone suffice to select the strategy, without allocating a
+        // large table or opening a file.
+        let Plan::Memory(memory) = &*right else {
+            unreachable!()
+        };
+        let mut data = memory.clone();
+        data.rows = 16 * SMALL;
+        let big = Arc::new(Plan::Memory(data));
+        plan.left = Arc::new(Plan::Limit {
+            input: big.clone(),
+            skip: 0,
+            fetch: Some(2 * SMALL),
+        });
+        plan.right = big.clone();
+        assert_eq!(sample_size(&plan), 2 * SMALL);
+        plan.right = Arc::new(Plan::Limit {
+            input: big.clone(),
+            skip: 0,
+            fetch: Some(10),
+        });
+        assert_eq!(sample_size(&plan), 0);
+        plan.left = big.clone();
+        plan.right = big;
+        assert_eq!(sample_size(&plan), 0);
+    }
+
+    #[test]
+    fn partitioned_keys_give_the_same_partners_in_right_row_order() {
+        use arrow::array::Int64Array;
+        let format = Format::new([DataType::Int]).unwrap();
+        let rows = SMALL + 57;
+        let probes: ArrayRef = Arc::new(Int64Array::from(vec![
+            None,
+            Some(0),
+            Some(13),
+            Some(7),
+            Some(-1),
+            Some(SMALL as i64),
+        ]));
+        let probes = format.keys(&[probes]).unwrap();
+        // Unique, repeated across batches, heavily skewed and all-null keys.
+        for period in [rows, BATCH_ROWS - 3, 7, 1, 0] {
+            let values =
+                (0..rows).map(|row| (period != 0 && row % 13 != 0).then(|| (row % period) as i64));
+            let column: ArrayRef = Arc::new(Int64Array::from_iter(values));
+            let keys = format.keys(&[column]).unwrap();
+            let mut single = Groups::new(&format);
+            let numbers = single.number_whole(&keys);
+            let by_key = ByKey::new(&numbers, single.len());
+            let partners = |ids: Vec<u32>, rows: Option<&ByKey>| -> Vec<Vec<u32>> {
+                ids.into_iter()
+                    .map(|id| match (id, rows) {
+                        (NONE, _) => vec![],
+                        (row, None) => vec![row],
+                        (key, Some(rows)) => rows.rows[rows.places(key)].to_vec(),
+                    })
+                    .collect()
+            };
+            let expected = partners(single.find(&probes), Some(&by_key));
+            for threads in [2, 5] {
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(threads)
+                    .build()
+                    .unwrap();
+                let (index, rows_by_key) = pool.install(|| Words::build(&keys)).unwrap();
+                let index = Index::Partitioned(index);
+                assert_eq!(index.is_empty(), period == 0);
+                assert_eq!(rows_by_key.is_none(), period == rows || period == 0);
+                assert_eq!(
+                    partners(index.find(&probes), rows_by_key.as_ref()),
+                    expected
+                );
+            }
         }
     }
 

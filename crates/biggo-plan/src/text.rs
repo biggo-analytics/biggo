@@ -389,7 +389,13 @@ pub fn nearest<'k>(name: &str, known: impl IntoIterator<Item = &'k str>) -> Opti
 
 /// The truth value that `text` spells out, in any letter case and with space around it.
 pub fn to_bool(text: &str) -> Option<bool> {
-    let text = text.trim();
+    let digits = crate::read::ascii_digits(text);
+    let text = digits.trim();
+    match text {
+        "จริง" | "ใช่" => return Some(true),
+        "เท็จ" | "ไม่ใช่" => return Some(false),
+        _ => {}
+    }
     let is = |words: &[&str]| words.iter().any(|word| text.eq_ignore_ascii_case(word));
     if is(&["true", "t", "yes", "y", "on", "1"]) {
         Some(true)
@@ -467,6 +473,8 @@ pub fn parse_number(text: &str, decimal: char) -> Option<f64> {
 
 /// The same number as `read` takes it: `-1234.5`, or `45e-2` for a percentage.
 pub fn plain_number(text: &str, decimal: char) -> Option<String> {
+    let digits = crate::read::ascii_digits(text);
+    let text = digits.as_ref();
     let (mut text, mut negative) = (text.trim(), false);
     let (mut signed, mut unit, mut percent) = (false, false, false);
     // What stands around the number, from the outside in, and each of it once.
@@ -657,12 +665,15 @@ mod tests {
             "0x10",
             "1/2",
             "2026-01-05",
-            "٣",
+            "Ⅲ",
         ];
         for text in bad {
             assert_eq!(parse_number(text, '.'), None, "{text}");
         }
+        assert_eq!(parse_number("๓", '.'), Some(3.0));
+        assert_eq!(parse_number("฿๑,๒๓๔.๕๐", '.'), Some(1234.5));
         let comma = [
+            ("१.२३४,५०", 1234.5),
             ("1.234,50", 1234.5),
             ("12,90", 12.9),
             ("7,5", 7.5),

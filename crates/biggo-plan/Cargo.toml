@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+icu_properties = "2.4"
 biggo-syntax.workspace = true
 chrono = "0.4.45"
 chrono-tz = { version = "0.10.4", default-features = false }

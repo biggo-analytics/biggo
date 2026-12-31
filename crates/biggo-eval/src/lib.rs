@@ -5,6 +5,7 @@ mod bytecode;
 mod compile;
 pub mod files;
 mod last_use;
+mod lineage;
 mod lists;
 mod scalars;
 mod value;

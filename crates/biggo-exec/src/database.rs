@@ -14,8 +14,9 @@ use arrow::csv::WriterBuilder;
 use arrow::datatypes::DataType as ArrowType;
 use biggo_plan::read::{self, Unread};
 use biggo_plan::source::Server;
-use biggo_plan::{DataType, Format, Plan, Scalar, Scan, Schema, Zone};
+use biggo_plan::{BinaryOp, DataType, Expr, ExprKind, Format, Plan, Scalar, Scan, Schema, Zone};
 use mysql::prelude::Queryable;
+use postgres::types::Type;
 
 use crate::connect::{self, mysql_reason, postgres_reason as reason};
 use crate::csv::Table;
@@ -43,6 +44,73 @@ fn postgres_zone(zone: Zone) -> String {
         // In a string, PostgreSQL would take a plus sign for west of Greenwich.
         Zone::Fixed(offset) => format!("INTERVAL '{offset}' HOUR TO MINUTE"),
     }
+}
+
+/// Only integers and booleans compare as they do here regardless of the server's
+/// collation, time zone and numeric precision. Never copy a literal string into SQL.
+fn postgres_condition(filter: &Expr) -> Option<String> {
+    let operand = |expr: &Expr| match &expr.kind {
+        ExprKind::Column(name) if matches!(expr.ty.dtype, DataType::Int | DataType::Bool) => {
+            Some(sql_name(name))
+        }
+        ExprKind::Literal(Scalar::Int(n)) => Some(format!("'{n}'::bigint")),
+        ExprKind::Literal(Scalar::Bool(value)) => Some(value.to_string()),
+        _ => None,
+    };
+    if filter.as_column().is_some() && filter.ty.dtype == DataType::Bool {
+        return operand(filter);
+    }
+    let ExprKind::Binary(op, left, right) = &filter.kind else {
+        return None;
+    };
+    let sql = match op {
+        BinaryOp::Eq => "=",
+        BinaryOp::Ne => "<>",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        _ => return None,
+    };
+    if left.as_column().is_some() == right.as_column().is_some() || left.ty.dtype != right.ty.dtype
+    {
+        return None;
+    }
+    Some(format!("{} {sql} {}", operand(left)?, operand(right)?))
+}
+
+/// The server may discard rows only if reading them cannot fail locally. Check the
+/// actual result type of every projected column, including those outside the predicate.
+/// Keep missing required values to let the ordinary reader report the same error.
+fn postgres_where(shape: &Shape, columns: &[(&str, &Type)]) -> Option<String> {
+    let tests: Vec<_> = shape.filters.iter().map_while(postgres_condition).collect();
+    if tests.is_empty() || shape.spelling.is_some() {
+        return None;
+    }
+    let mut alternatives = vec![format!("({})", tests.join(" AND "))];
+    for field in &shape.read.fields {
+        let mut matching = columns.iter().filter(|(name, _)| *name == &*field.name);
+        let (_, ty) = matching.next()?;
+        if matching.next().is_some()
+            || !matches!(
+                (field.ty.dtype, *ty),
+                (DataType::Int, &Type::INT2 | &Type::INT4 | &Type::INT8)
+                    | (DataType::Bool, &Type::BOOL)
+                    | (DataType::Str, &Type::TEXT | &Type::VARCHAR)
+            )
+        {
+            return None;
+        }
+        if !field.ty.nullable {
+            let name = sql_name(&field.name);
+            alternatives.push(format!("{name} IS NULL"));
+            if field.ty.dtype == DataType::Str {
+                // This text is reserved for CSV nulls even if sent as a literal.
+                alternatives.push(format!("{name} COLLATE \"C\" = '{NULL}'"));
+            }
+        }
+    }
+    Some(alternatives.join(" OR "))
 }
 
 pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
@@ -79,10 +147,23 @@ pub(crate) fn pieces(scan: &Scan, shape: &Arc<Shape>) -> Result<Pieces> {
             // no row.
             columns.push("1".to_string());
         }
-        let mut select = format!(
-            "SELECT {} FROM (\n{query}\n) AS biggo_source",
-            columns.join(", ")
-        );
+        let typed: Vec<_> = prepared
+            .columns()
+            .iter()
+            .map(|column| (column.name(), column.type_()))
+            .collect();
+        let mut source = format!("(\n{query}\n) AS biggo_source");
+        // Opt in because changing which rows cross the wire can affect batch
+        // boundaries, and SQL without ORDER BY does not guarantee row order.
+        if std::env::var("BIGGO_POSTGRES_PUSHDOWN").as_deref() == Ok("1")
+            && let Some(condition) = postgres_where(&shape, &typed)
+        {
+            // Keep the user's ordering, limits and expressions inside a separate
+            // subquery. OFFSET 0 prevents flattening its filters into the source.
+            // Biggo still checks every condition on the rows the server returns.
+            source = format!("(SELECT * FROM {source} OFFSET 0) AS filtered WHERE {condition}");
+        }
+        let mut select = format!("SELECT {} FROM {source}", columns.join(", "));
         if let Some(limit) = limit {
             select.push_str(&format!(" LIMIT {limit}"));
         }
@@ -408,6 +489,39 @@ pub fn write_server(plan: &Arc<Plan>, server: &Server, table: &str, adding: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn postgres_pushes_only_a_safe_prefix_and_keeps_missing_values() {
+        use biggo_plan::{ColType, Field};
+        let int = ColType::required(DataType::Int);
+        let boolean = ColType::nullable(DataType::Bool);
+        let field = Field::new("r\"ow", int);
+        let mut shape = Shape::plain("database", vec![field, Field::new("ok", boolean)]);
+        let column = Expr::column("r\"ow", int);
+        let value = Expr::literal(Scalar::Int(i64::MIN), int);
+        let compare = |op| {
+            Expr::new(
+                ExprKind::Binary(op, Box::new(value.clone()), Box::new(column.clone())),
+                boolean,
+            )
+        };
+        let actual = [("ok", &Type::BOOL), ("r\"ow", &Type::INT4)];
+        shape.filters = vec![compare(BinaryOp::Lt), Expr::column("ok", boolean)];
+        assert_eq!(
+            postgres_where(&shape, &actual).unwrap(),
+            "('-9223372036854775808'::bigint < \"r\"\"ow\" AND \"ok\") OR \"r\"\"ow\" IS NULL"
+        );
+        // A risky operation must run before any later condition that might hide an error.
+        shape.filters.insert(0, compare(BinaryOp::Rem));
+        assert!(postgres_where(&shape, &actual).is_none());
+        shape.filters.remove(0);
+        for bad in [
+            [("ok", &Type::TEXT), ("r\"ow", &Type::INT4)],
+            [("ok", &Type::BOOL), ("r\"ow", &Type::NUMERIC)],
+        ] {
+            assert!(postgres_where(&shape, &bad).is_none());
+        }
+    }
 
     #[test]
     fn a_text_cannot_end_its_literal() {

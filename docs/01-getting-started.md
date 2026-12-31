@@ -9,57 +9,74 @@ This page takes you from installing biggo to running your first program.
 
 ## Install
 
-On macOS and Linux:
+These pages describe **Biggo 1.0.0**. Run `biggo version` to check which version
+you have. The installer and Homebrew use published releases. To run this version
+from a source checkout, [build it yourself](#build-it-yourself).
+
+### Install a published release
+
+On macOS and Linux, the installer checks the archive against the checksums in
+the release and installs `biggo` in `~/.local/bin`. Add that folder to your
+`PATH` if your shell cannot find the command.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh | sh
 biggo version
 ```
 
-This puts the latest release in `~/.local/bin`, after checking it against the checksums of the release.
-If your shell then does not find `biggo`, add that folder to your `PATH`. `BIGGO_INSTALL` names another
-folder, and `BIGGO_VERSION` a certain release:
+Set `BIGGO_INSTALL` to select another directory. To pin a version, choose a
+tag with downloadable assets on the [releases page](https://github.com/biggo-analytics/biggo/releases).
+For example, to select the v1.0.0 tag and install in `~/bin`, use
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh \
-  | BIGGO_INSTALL="$HOME/bin" BIGGO_VERSION=v0.4.0 sh
+  | BIGGO_INSTALL="$HOME/bin" BIGGO_VERSION=v1.0.0 sh
 ```
 
-With [Homebrew](https://brew.sh), which then also brings later releases with `brew upgrade`:
+[Homebrew](https://brew.sh) users can also install from the project's tap.
 
 ```sh
 brew tap biggo-analytics/biggo https://github.com/biggo-analytics/biggo
 brew install biggo-analytics/biggo/biggo
 ```
 
-For Windows, download `biggo-x86_64-pc-windows-msvc.zip` from the
-[releases](https://github.com/biggo-analytics/biggo/releases), and put the `biggo.exe` in it into a folder
-of your `PATH`.
-
-biggo is a single executable. You do not need to install a database or any other library.
-
-These pages describe the code in the repository. Where that is ahead of the latest release,
-[Changes](../CHANGELOG.md) says what is different, under "Not released yet". To have that too,
-[build it yourself](#build-it-yourself). The pages of a release are at its tag, such as
-[v0.4.0](https://github.com/biggo-analytics/biggo/tree/v0.4.0/docs).
+On Windows x64, select `biggo-x86_64-pc-windows-msvc.zip` for your release,
+check its SHA-256 against `SHA256SUMS`, extract it and put the folder containing
+`biggo.exe` on your `PATH`. Keep the included `docs` and `bindings` directories
+if you want to use the sample data or the Python and R adapters.
 
 ### Build it yourself
 
-You need:
+Use a current stable [Rust toolchain](https://rustup.rs) with Rust 2024 support
+and a C compiler for bundled libraries such as SQLite. On macOS install the
+Xcode Command Line Tools. For a Windows MSVC build use the C++ build tools
+and Windows SDK.
 
-- A current version of Rust, which you can install from <https://rustup.rs> (the project uses edition 2024,
-  and is tested with Rust 1.99 and with the newest stable version)
-- The system C compiler (used to build the SQLite that is bundled with biggo). On macOS, this is the
-  Xcode Command Line Tools
+From the root of the source checkout run
 
 ```sh
-git clone https://github.com/biggo-analytics/biggo.git && cd biggo
-cargo build --release
-cp target/release/biggo ~/.local/bin/
+cargo build --release --locked -p biggo-cli
 ```
 
-Always use `--release` when you measure speed or use biggo for real work. A debug build is tens of
-times slower.
+On Linux and macOS the executable is `target/release/biggo`. On Windows it is
+`target\release\biggo.exe`. Put the release directory on your `PATH` or call
+the executable by its path. Use a release build for benchmarks.
+
+### Check your installation
+
+Run these commands from the source or extracted archive directory.
+
+```sh
+biggo version
+biggo doctor
+biggo run docs/workflows/sales.bgo
+```
+
+The sample prints sales by region. To try Thai column names and dates, run
+`biggo run docs/workflows/sales-th.bgo`. The CPU can run both examples on its
+own. [GPU execution](workflows/compute.md) uses a compatible system driver.
+[Cloud transfers](workflows/cloud.md) use a separately configured rclone remote.
+See [Changes](../CHANGELOG.md) for differences between releases.
 
 ## Your first program
 
@@ -171,7 +188,7 @@ and functions that you declare stay available until you exit:
 
 ```text
 $ biggo repl
-biggo 0.4.0 (:help for commands, Ctrl-D to exit)
+biggo 1.0.0 (:help for commands, Ctrl-D to exit)
 >> let x = 2
 >> x * 21
 42
@@ -224,6 +241,10 @@ step itself.
 | CSV, Excel, Parquet, JSON, SQLite, PostgreSQL, MySQL | [Data sources](05-data-sources.md) |
 | Every built-in function | [Built-in reference](06-builtins.md) |
 | `run`, `check`, `explain`, `test`, `fmt`, `infer`, `help`, `build`, and editors | [Tools](07-tools.md) |
+| Data quality, partitioned files, analytics, Python and R | [Workflows](12-workflows.md) |
+| Thai dates, Unicode digits and locale-aware text | [ภาษาไทย](workflows/thai.md) and [Multilingual text](workflows/languages.md) |
+| CPU and GPU selection, time, memory and I/O | [Parallel execution](workflows/compute.md) and [Profiling](workflows/profile.md) |
+| What can change within the 1.x series | [Compatibility](13-compatibility.md) |
 | How the compiler works | [Architecture](08-architecture.md) |
 | Benchmark results and how they are measured | [Performance](09-performance.md) |
 | The formal grammar | [Grammar](10-grammar.md) |

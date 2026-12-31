@@ -601,7 +601,7 @@ impl Table<'_> {
 
     /// Reads the first `count` rows, up to the first with a value that cannot be read. `start`
     /// says where in the text a row starts.
-    fn values<T: Texts>(
+    fn values<T: Texts + Sync>(
         &self,
         texts: &T,
         count: usize,

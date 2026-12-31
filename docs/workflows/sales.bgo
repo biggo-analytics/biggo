@@ -1,0 +1,9 @@
+// Run, profile, or inspect the lineage of this query without writing output files.
+type Sale = { date: date, region: string, product: string, qty: int, price: float? }
+
+read_csv<Sale>("../data/sales.csv")
+  |> where(qty > 0)
+  |> group(region)
+  |> agg(units = sum(qty), orders = count())
+  |> sort(desc(units), region)
+  |> print()

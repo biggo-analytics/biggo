@@ -40,7 +40,7 @@ Or pack it yourself, from this folder:
 ```sh
 npm ci
 npm run package
-code --install-extension biggo-0.1.0.vsix
+code --install-extension biggo-1.0.0.vsix
 ```
 
 ## Settings

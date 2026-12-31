@@ -19,6 +19,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # The workspace links Arrow and GPU backends into multiple integration tests.
+  # Omit debug symbols to keep runner disk usage down. Debug assertions stay enabled.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
 
 jobs:
   test:
@@ -34,6 +38,19 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Run the tests
         run: cargo test --locked --workspace --no-fail-fast
+
+      - name: Exercise rclone and the Python and R adapters
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends r-base-core rclone mesa-vulkan-drivers
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/biggo-vulkan"
+          mkdir -m 700 "$XDG_RUNTIME_DIR"
+          BIGGO_TEST_GPU=software cargo test --locked -p biggo-cli --test compute
+          cargo test --locked -p biggo-cli --bin biggo cloud:: -- --include-ignored
+          export BIGGO_BIN="$PWD/target/debug/biggo"
+          python3 bindings/python/test_biggo.py
+          Rscript --vanilla bindings/R/test.R
 
   # Many more of these than the tests above have time for on every system.
   random:

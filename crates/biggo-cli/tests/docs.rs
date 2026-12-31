@@ -1,4 +1,5 @@
-//! The documentation is tested. Every program in `README.md` and `docs/*.md` is run, and
+//! The documentation is tested. Every program in `README.md`, `docs/*.md` and
+//! `docs/workflows/*.md` is run, and
 //! where the documentation shows what a program prints, that is compared with what it does
 //! print. Set `BIGGO_BLESS=1` to write the real output into the documents instead.
 //!
@@ -198,8 +199,10 @@ fn check_document(path: &Path) -> (Vec<String>, String) {
 
 fn documents() -> Vec<PathBuf> {
     let mut paths = vec![Path::new(ROOT).join("README.md")];
-    let docs = fs::read_dir(Path::new(ROOT).join("docs")).unwrap();
-    paths.extend(docs.map(|entry| entry.unwrap().path()));
+    for folder in ["docs", "docs/workflows"] {
+        let docs = fs::read_dir(Path::new(ROOT).join(folder)).unwrap();
+        paths.extend(docs.map(|entry| entry.unwrap().path()));
+    }
     paths.retain(|path| path.extension().is_some_and(|ext| ext == "md") && path.is_file());
     paths.sort();
     paths

@@ -136,11 +136,14 @@ database. Spaces around it do not matter, except in a `string`.
 | `int` | `42`, `-7`, `+5`, `007` | `2.5`, `1,200`, a number outside the range of an `int` |
 | `float` | also `2.5`, `.5`, `1e3`, `inf`, `nan` | `1,200.50`, a number too large for a `float` |
 | `decimal` | the same numbers as `float`, but not `inf` or `nan` | more than 6 digits after the point: `0.1234567` |
-| `bool` | `true` `t` `yes` `y` `on` `1`, and `false` `f` `no` `n` `off` `0`, in any letter case | any other word or number |
+| `bool` | `true` `t` `yes` `y` `on` `1`, and `false` `f` `no` `n` `off` `0`, in any letter case and Thai `จริง` / `เท็จ` or `ใช่` / `ไม่ใช่` | any other word or number |
 | `date` | `2026-01-31`, `2026-1-31`, `20260131`, and a `datetime`, of which it is the day | `31/01/2026` |
 | `datetime` | `2026-01-31T18:30:00.25`, with a space for the `T`, without the fraction, or without the seconds; a date alone is 00:00 on that day | a time with an offset such as `+07:00`, unless [`zone`](#times-with-an-offset-from-utc) says how to read it |
 | `duration` | a number of seconds: `5400`, `0.25` | `01:30:00` |
 
+- Numbers, dates and times accept Unicode decimal digits. Read identifiers such as
+  `๐๐๑๒` as strings to preserve both the digits and the leading zeros.
+  See [Thai dates and numerals](workflows/thai.md).
 - Zeros after the sixth digit of a `decimal` may be there: `19.9900000` is 19.99. For numbers with
   more digits than a `decimal` holds, declare the column `float`, or `string` to keep the text.
 - Of a fraction of a second the first 6 digits are read.

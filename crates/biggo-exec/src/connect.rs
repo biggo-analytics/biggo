@@ -463,6 +463,7 @@ pub(crate) fn mysql(address: &str, shown: &str) -> Result<mysql::Conn> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
@@ -535,6 +536,7 @@ mod tests {
 
     /// A server that takes one connection and answers the first message with `answer`. What
     /// it gives at the end is everything that it was sent.
+    #[cfg(unix)]
     fn server(answer: &'static [u8]) -> (u16, thread::JoinHandle<Vec<u8>>) {
         let listener = TcpListener::bind("0.0.0.0:0").unwrap();
         let port = listener.local_addr().unwrap().port();

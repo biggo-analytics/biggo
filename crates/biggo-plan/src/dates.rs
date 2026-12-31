@@ -40,6 +40,45 @@ const MONTHS: [&str; 12] = [
     "December",
 ];
 
+const THAI_MONTHS: [&str; 12] = [
+    "มกราคม",
+    "กุมภาพันธ์",
+    "มีนาคม",
+    "เมษายน",
+    "พฤษภาคม",
+    "มิถุนายน",
+    "กรกฎาคม",
+    "สิงหาคม",
+    "กันยายน",
+    "ตุลาคม",
+    "พฤศจิกายน",
+    "ธันวาคม",
+];
+const THAI_SHORT_MONTHS: [&str; 12] = [
+    "ม.ค.",
+    "ก.พ.",
+    "มี.ค.",
+    "เม.ย.",
+    "พ.ค.",
+    "มิ.ย.",
+    "ก.ค.",
+    "ส.ค.",
+    "ก.ย.",
+    "ต.ค.",
+    "พ.ย.",
+    "ธ.ค.",
+];
+const THAI_WEEKDAYS: [&str; 7] = [
+    "วันจันทร์",
+    "วันอังคาร",
+    "วันพุธ",
+    "วันพฤหัสบดี",
+    "วันศุกร์",
+    "วันเสาร์",
+    "วันอาทิตย์",
+];
+const THAI_SHORT_WEEKDAYS: [&str; 7] = ["จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส.", "อา."];
+
 /// The names of the days of the week, Monday first.
 const WEEKDAYS: [&str; 7] = [
     "Monday",
@@ -375,10 +414,24 @@ fn steps(items: &[Item]) -> Option<Vec<Step>> {
     (years.count() == 1 && whole).then_some(steps)
 }
 
+/// Thai names replace only the corresponding field. A literal, even the
+/// name of a month, must still match as written in the pattern.
+fn thai_name(item: &Item) -> Option<(&'static [&'static str], bool)> {
+    match item {
+        Item::Fixed(Fixed::LongMonthName) => Some((&THAI_MONTHS, true)),
+        Item::Fixed(Fixed::ShortMonthName) => Some((&THAI_SHORT_MONTHS, true)),
+        Item::Fixed(Fixed::LongWeekdayName) => Some((&THAI_WEEKDAYS, false)),
+        Item::Fixed(Fixed::ShortWeekdayName) => Some((&THAI_SHORT_WEEKDAYS, false)),
+        _ => None,
+    }
+}
+
 /// A pattern for writing and reading dates, such as `%d/%m/%Y`.
 #[derive(Clone, Debug)]
 pub struct Pattern {
     items: Vec<Item<'static>>,
+    /// Positions that explicitly request a Thai name for output.
+    thai: Vec<usize>,
     era: Era,
     text: String,
     /// Whether it writes the same for all the moments of a day.
@@ -400,12 +453,40 @@ impl Pattern {
     /// Compiles a pattern. The error says what is wrong with it.
     pub fn new(text: &str, era: Era) -> Result<Pattern, String> {
         let wrong = || format!("`{text}` is not a date pattern; one looks like `%d/%m/%Y`");
-        let items = StrftimeItems::new(text)
-            .parse_to_owned()
-            .map_err(|_| wrong())?;
+        let mut items = Vec::new();
+        let mut thai = Vec::new();
+        let mut start = 0;
+        let mut chars = text.char_indices();
+        while let Some((at, ch)) = chars.next() {
+            // Consuming the next character here also skips escaped %%.
+            if ch != '%' || !matches!(chars.next(), Some((_, 'O'))) {
+                continue;
+            }
+            let fixed = match chars.next() {
+                Some((_, 'B')) => Fixed::LongMonthName,
+                Some((_, 'b')) => Fixed::ShortMonthName,
+                Some((_, 'A')) => Fixed::LongWeekdayName,
+                Some((_, 'a')) => Fixed::ShortWeekdayName,
+                _ => return Err(wrong()),
+            };
+            items.extend(
+                StrftimeItems::new(&text[start..at])
+                    .parse_to_owned()
+                    .map_err(|_| wrong())?,
+            );
+            thai.push(items.len());
+            items.push(Item::Fixed(fixed));
+            start = at + 3;
+        }
+        items.extend(
+            StrftimeItems::new(&text[start..])
+                .parse_to_owned()
+                .map_err(|_| wrong())?,
+        );
         let mut pattern = Pattern {
             steps: steps(&items),
             items,
+            thai,
             era,
             text: text.to_string(),
             whole_days: false,
@@ -471,7 +552,18 @@ impl Pattern {
 
     fn write(&self, moment: NaiveDateTime) -> Option<String> {
         let mut text = String::new();
-        for item in &self.items {
+        let mut thai = self.thai.iter().copied().peekable();
+        for (at, item) in self.items.iter().enumerate() {
+            if thai.next_if_eq(&at).is_some() {
+                let (names, month) = thai_name(item)?;
+                let index = if month {
+                    moment.month0()
+                } else {
+                    moment.weekday().num_days_from_monday()
+                };
+                text.push_str(names[index as usize]);
+                continue;
+            }
             // Years of another era are written here; the library writes everything else.
             let year = i64::from(moment.year()) + BUDDHIST;
             let shifted = match (self.era, item) {
@@ -501,8 +593,45 @@ impl Pattern {
     }
 
     fn parsed(&self, text: &str) -> Option<Parsed> {
+        let digits = crate::read::ascii_digits(text);
+        let text = digits.as_ref();
         let mut parsed = Parsed::new();
-        chrono::format::parse(&mut parsed, text, self.items.iter()).ok()?;
+        if text.is_ascii() && self.text.is_ascii() {
+            chrono::format::parse(&mut parsed, text, self.items.iter()).ok()?;
+        } else {
+            let mut rest = text;
+            for item in &self.items {
+                // A literal with digits must still read back after normalizing the input.
+                if let Item::OwnedLiteral(literal) = item {
+                    rest = rest.strip_prefix(crate::read::ascii_digits(literal).as_ref())?;
+                } else if let Some((names, month)) = thai_name(item)
+                    && let Some((index, after)) = names.iter().enumerate().find_map(|(i, name)| {
+                        rest.strip_prefix(name)
+                            .or_else(|| rest.strip_prefix(name.strip_prefix("วัน")?))
+                            .map(|after| (i, after))
+                    })
+                {
+                    if month {
+                        parsed.set_month(index as i64 + 1).ok()?;
+                    } else {
+                        parsed
+                            .set_weekday(chrono::Weekday::try_from(index as u8).ok()?)
+                            .ok()?;
+                    }
+                    rest = after;
+                } else {
+                    rest = chrono::format::parse_and_remainder(
+                        &mut parsed,
+                        rest,
+                        std::iter::once(item),
+                    )
+                    .ok()?;
+                }
+            }
+            if !rest.is_empty() {
+                return None;
+            }
+        }
         // The library takes `25` for the year 25. `%Y` is a year of four digits.
         let full = |item: &Item| matches!(item, Item::Numeric(Numeric::Year, _));
         if self.items.iter().any(full) {
@@ -523,7 +652,15 @@ impl Pattern {
                     (year, _) => year?,
                 };
                 let year = i64::from(year) - BUDDHIST;
-                NaiveDate::from_ymd_opt(i32::try_from(year).ok()?, parsed.month()?, parsed.day()?)
+                let date = NaiveDate::from_ymd_opt(
+                    i32::try_from(year).ok()?,
+                    parsed.month()?,
+                    parsed.day()?,
+                )?;
+                parsed
+                    .weekday()
+                    .is_none_or(|weekday| date.weekday() == weekday)
+                    .then_some(date)
             }
         }
     }
@@ -895,6 +1032,58 @@ mod tests {
         assert_eq!(short.parse_date("01/01/00"), Some(day("1957-01-01")));
         assert_eq!(Era::named("buddhist"), Ok(Era::Buddhist));
         assert!(Era::named("be").is_err());
+    }
+
+    #[test]
+    fn localized_calendar_names_and_digits() {
+        let full = Pattern::new("%A %d %B %Y", Era::Buddhist).unwrap();
+        let leap_day = day("2024-02-29");
+        assert_eq!(full.parse_date("วันพฤหัสบดี ๒๙ กุมภาพันธ์ ๒๕๖๗"), Some(leap_day));
+        assert_eq!(full.parse_date("Thursday 29 February 2567"), Some(leap_day));
+        assert_eq!(full.parse_date("วันศุกร์ ๒๙ กุมภาพันธ์ ๒๕๖๗"), None);
+        assert_eq!(full.parse_date("วันพฤหัสบดี ๒๙ กุมภาพันธ์ ๒๕๖๘"), None);
+        let short = Pattern::new("%a %d %b %Y %H:%M", Era::Buddhist).unwrap();
+        assert_eq!(
+            short.parse_datetime("พฤ. ๒๙ ก.พ. ๒๕๖๗ ๑๔:๕๐"),
+            Some(at("2024-02-29T14:50"))
+        );
+        assert_eq!(short.parse_datetime("พฤ. ๒๙ ก.พ. ๒๕๖๗ ๒๔:๕๐"), None);
+        let common = Pattern::new("%d %B %Y", Era::Common).unwrap();
+        assert_eq!(common.parse_date("๒๙ กุมภาพันธ์ ๒๐๒๔"), Some(leap_day));
+        assert_eq!(
+            common.format(at("2024-02-29T00:00")).unwrap(),
+            "29 February 2024"
+        );
+        let numeric = Pattern::new("%d/%m/%Y", Era::Buddhist).unwrap();
+        assert_eq!(numeric.parse_date("๒๙/๐๒/๒๕๖๗"), Some(leap_day));
+        assert_eq!(numeric.parse_date("๒๙/๐๒/๖๗"), None);
+        assert_eq!(numeric.parse_date("๒๙/๐๒/๒๕๖๘"), None);
+    }
+
+    #[test]
+    fn thai_names_are_explicit_on_output() {
+        let literal = Pattern::new("รุ่น๑ %d %B %Y", Era::Buddhist).unwrap();
+        assert_eq!(
+            literal.parse_date("รุ่น๑ ๒๙ กุมภาพันธ์ ๒๕๖๗"),
+            Some(day("2024-02-29"))
+        );
+        let full = Pattern::new("%OA %-d %OB พ.ศ. %Y %%OB", Era::Buddhist).unwrap();
+        let written = full.format(at("2024-02-29T00:00")).unwrap();
+        assert_eq!(written, "วันพฤหัสบดี 29 กุมภาพันธ์ พ.ศ. 2567 %OB");
+        assert_eq!(full.parse_date(&written), Some(day("2024-02-29")));
+        assert!(Pattern::new("%Od", Era::Common).is_err());
+        let short = Pattern::new("%Oa %d %Ob %y", Era::Buddhist).unwrap();
+        assert_eq!(
+            short.format(at("2024-02-29T00:00")).unwrap(),
+            "พฤ. 29 ก.พ. 67"
+        );
+        for month in 1..=12 {
+            let date = format!("2026-{month:02}-01");
+            for pattern in [&short, &full] {
+                let text = pattern.format(at(&format!("{date}T00:00"))).unwrap();
+                assert_eq!(pattern.parse_date(&text), Some(day(&date)), "{text}");
+            }
+        }
     }
 
     #[test]

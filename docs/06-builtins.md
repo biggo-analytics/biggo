@@ -393,7 +393,9 @@ A pattern is text in which each `%` code stands for a part of the date:
 - The codes are those of `strftime`. The full list is in the documentation of the
   [chrono library](https://docs.rs/chrono/latest/chrono/format/strftime/index.html), which biggo
   uses. Codes for a time zone are refused, because a `datetime` has none.
-- Names of months and days are in English.
+- Month and day names are printed in English by default. Use `%OB`, `%Ob`, `%OA` and
+  `%Oa` to print Thai names. The corresponding patterns accept both languages as input.
+  See the [Thai data guide](workflows/thai.md).
 - Reading is lenient about padding: `%d/%m/%Y` reads both `09/10/2026` and `9/10/2026`. It is
   strict about the year: `%Y` needs all four digits, so `31/12/25` does not become the year 25.
   `%y` reads two, 70 to 99 as 1970 to 1999 and 00 to 69 as 2000 to 2069; in the Buddhist era, 00 to
@@ -452,7 +454,8 @@ print(parse_number("1.234,50 €", decimal = ","), parse_number("12,90"), parse_
 
 - Texts are read by the rules that also hold [for files](05-data-sources.md#how-values-look-in-files).
   `to_bool` reads `true` / `false`, `t` / `f`, `yes` / `no`, `y` / `n`, `on` / `off` and `1` / `0`, in
-  any letter case and with spaces around them, and the ints 1 and 0.
+  any letter case and with spaces around them, and the ints 1 and 0. It also reads
+  `จริง` / `เท็จ` and `ใช่` / `ไม่ใช่`. Numeric conversions accept Unicode decimal digits.
 - A text with an offset from UTC, such as `"2026-01-05T09:30:00+07:00"`, needs a time zone:
   `to_datetime(s, "Asia/Bangkok")` is what the clocks of Bangkok show at that moment, and
   `to_date(s, "Asia/Bangkok")` the day that it is there.

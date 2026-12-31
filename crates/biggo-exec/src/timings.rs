@@ -3,7 +3,10 @@
 //! The steps pull rows from one another, so the time of a step has that of the steps below it in
 //! it. What is left without them is its own.
 
-use std::cell::RefCell;
+mod profile;
+
+use profile::{Profile, Usage};
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -31,6 +34,7 @@ struct Step {
 /// A query that is timed.
 struct Query {
     steps: Vec<Step>,
+    profile: Option<Profile>,
     threads: usize,
     began: Instant,
 }
@@ -57,6 +61,7 @@ impl Query {
         let mut steps = Vec::new();
         list(plan, 0, &mut steps);
         Query {
+            profile: PROFILE.get().then(|| Profile::new(steps.len())),
             steps,
             threads: rayon::current_num_threads(),
             began: Instant::now(),
@@ -75,7 +80,13 @@ impl Query {
 /// The step of a query that a thread works for.
 type Place = (Arc<Query>, usize);
 
+/// Include process counters in subsequent timed queries on this thread.
+pub fn enable_profile() {
+    PROFILE.set(true);
+}
+
 thread_local! {
+    static PROFILE: Cell<bool> = const { Cell::new(false) };
     /// The queries that began since this thread was asked to time them.
     static TIMED: RefCell<Option<Vec<Arc<Query>>>> = const { RefCell::new(None) };
     static AT: RefCell<Option<Place>> = const { RefCell::new(None) };
@@ -85,6 +96,7 @@ thread_local! {
 struct Work<'p> {
     place: &'p Place,
     before: Option<Place>,
+    counters: Option<Usage>,
     began: Instant,
 }
 
@@ -94,6 +106,7 @@ impl Work<'_> {
         Work {
             place,
             before,
+            counters: place.0.profile.as_ref().map(|_| Usage::read()),
             began: Instant::now(),
         }
     }
@@ -104,6 +117,9 @@ impl Drop for Work<'_> {
         let (query, place) = self.place;
         let time = self.began.elapsed().as_nanos() as u64;
         query.steps[*place].time.fetch_add(time, Relaxed);
+        if let (Some(profile), Some(counters)) = (&query.profile, self.counters) {
+            profile.add(*place, counters);
+        }
         AT.with_borrow_mut(|at| *at = self.before.take());
     }
 }
@@ -140,8 +156,9 @@ pub(crate) fn step(plan: &Plan, start: impl FnOnce() -> Result<BatchIter>) -> Re
             input.map(|&input| (query.clone(), input))
         }
         None => TIMED.with_borrow_mut(|timed| {
+            let timed = timed.as_mut()?;
             let query = Arc::new(Query::new(plan));
-            timed.as_mut()?.push(query.clone());
+            timed.push(query.clone());
             Some((query, 0))
         }),
     };
@@ -162,12 +179,25 @@ pub fn timed<T>(run: impl FnOnce() -> T) -> (T, Vec<Timings>) {
     let queries = TIMED.with_borrow_mut(|timed| std::mem::replace(timed, before));
     let queries = queries.unwrap_or_default();
     // What was done with the rows of a query lasts until the next one begins.
-    let ends = queries.iter().skip(1).map(|query| query.began);
-    let ends: Vec<Instant> = ends.chain([Instant::now()]).collect();
-    let timings = queries.into_iter().zip(ends).map(|(query, end)| Timings {
-        total: end - query.began,
-        query,
-    });
+    let last = (
+        Instant::now(),
+        queries
+            .last()
+            .and_then(|q| q.profile.as_ref().map(|_| Usage::read())),
+    );
+    let ends = queries
+        .iter()
+        .skip(1)
+        .map(|q| (q.began, q.profile.as_ref().map(|p| p.began)));
+    let ends: Vec<_> = ends.chain([last]).collect();
+    let timings = queries
+        .into_iter()
+        .zip(ends)
+        .map(|(query, (end, counters))| Timings {
+            total: end - query.began,
+            query,
+            counters,
+        });
     (result, timings.collect())
 }
 
@@ -175,6 +205,7 @@ pub fn timed<T>(run: impl FnOnce() -> T) -> (T, Vec<Timings>) {
 pub struct Timings {
     query: Arc<Query>,
     total: Duration,
+    counters: Option<Usage>,
 }
 
 /// A number with commas between its thousands.
@@ -225,9 +256,32 @@ impl fmt::Display for Timings {
         };
         writeln!(f, "ran in {} on {threads}:", millis(self.total))?;
         writeln!(f, "  {:>rows$}  {:>times$}", "rows", "time")?;
-        for (count, time, depth, text) in &lines {
+        let metrics = match (&query.profile, self.counters) {
+            (Some(profile), Some(end)) if Usage::SUPPORTED => {
+                Some(profile.lines(&query.steps, end))
+            }
+            _ => None,
+        };
+        for (i, (count, time, depth, text)) in lines.iter().enumerate() {
             let indent = depth * 2;
-            writeln!(f, "  {count:>rows$}  {time:>times$}  {:indent$}{text}", "")?;
+            write!(f, "  {count:>rows$}  {time:>times$}  {:indent$}{text}", "")?;
+            if let Some(metrics) = &metrics
+                && !time.is_empty()
+            {
+                write!(f, "  [{}]", metrics[i].label())?;
+            }
+            writeln!(f)?;
+        }
+        if metrics.is_some() {
+            writeln!(
+                f,
+                "Process CPU, I/O and wall time exclude inputs. Sampled process RSS includes inputs."
+            )?;
+        } else if query.profile.is_some() {
+            writeln!(
+                f,
+                "Process counters unavailable. CPU, I/O and sampled RSS require Linux, macOS or Windows."
+            )?;
         }
         Ok(())
     }
@@ -236,6 +290,44 @@ impl fmt::Display for Timings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiling_is_opt_in_and_reports_each_active_step() {
+        use biggo_plan::{ColType, DataType, Field, Scalar, Schema};
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "x",
+            ColType::required(DataType::Int),
+        )]));
+        let table = crate::from_rows(&schema, &[vec![Scalar::Int(1)]]).unwrap();
+        let plan = crate::count_plan(&Arc::new(table));
+        let run = || {
+            crate::execute(&plan)
+                .unwrap()
+                .collect::<Result<Vec<_>>>()
+                .unwrap()
+        };
+        let (_, ordinary) = timed(run);
+        assert!(!ordinary[0].to_string().contains("CPU"));
+        enable_profile();
+        let (_, queries) = timed(|| {
+            run();
+            run();
+        });
+        PROFILE.set(false);
+        assert_eq!(queries.len(), 2);
+        for query in queries {
+            let text = query.to_string();
+            assert!(text.contains("Aggregate"));
+            if Usage::SUPPORTED {
+                assert_eq!(text.matches("[CPU ").count(), 3);
+                assert_eq!(text.matches(" | RSS ").count(), 3);
+                assert_eq!(text.matches(" | read ").count(), 3);
+                assert_eq!(text.matches(" | write ").count(), 3);
+            } else {
+                assert!(text.contains("unavailable"));
+            }
+        }
+    }
 
     #[test]
     fn numbers_and_times_are_written_for_people() {

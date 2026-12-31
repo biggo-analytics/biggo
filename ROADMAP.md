@@ -1,15 +1,12 @@
 # biggo roadmap
 
-This document says what biggo can do today, lists everything it still needs, and gives the order
-in which that will be built.
+This roadmap describes Biggo **1.0.0**, the work leading up to it and proposals for
+future versions. See the [changelog](CHANGELOG.md), [workflow guide](docs/12-workflows.md)
+and [1.x compatibility policy](docs/13-compatibility.md).
 
-- The released version is **0.4.0**. What `main` has beyond it is in [CHANGELOG.md](CHANGELOG.md),
-  under "Not released yet". Until 1.0, the language and the commands can change without staying
-  compatible with earlier versions.
-- Work is listed in the order it will be done. There are **no dates**, and the order can change
-  with the problems people actually run into.
-- An item that is ticked is done. Every other item is something the code does **not** do today.
-  What exists is described in the [README](README.md) and in [docs](docs).
+- The milestones describe implementation order. See the
+  [release list](https://github.com/biggo-analytics/biggo/releases) for published tags.
+- Unchecked items include extensions to features that already work for a narrower set of inputs.
 - The names and signatures in the [catalog](#catalog) are proposals. They can change when the
   feature is built, and the documentation of the built feature is what counts.
 
@@ -38,34 +35,35 @@ in which that will be built.
 
 ## Where things stand
 
-Most of what was planned for 0.2, 0.3 and 0.4 is done, and the first parts of 0.5: in the catalog
-below, a line that starts with `[x]` is done, and a row of a table is still to do.
+The core language and the CLI have separate feature sets. A CSV workflow available as a command
+may still be listed below as a proposal for the language.
 
-| Area | What exists on `main` |
+| Area | Implemented in the 1.0.0 source |
 | --- | --- |
 | Language | Static typing throughout, functions, lambdas, `match`, lists, records, maps, `import`, functions of the program on columns, functions over any table that has the columns they name, functions for values of any type |
 | Types | `int` `float` `bool` `string` `date` `datetime` `duration` `decimal`, and a nullable form of each |
 | Library | About 260 built-in functions: math, safe conversion, dates and calendars, strings and regular expressions, aggregates, window functions, lists and maps |
 | Tables | `where` `select` `derive` `group` + `agg` `join` (7 kinds) `sort` `window` `pivot` `unpivot` `explode` `union` `intersect` `except` `distinct` `sample`, and statistics (`corr` `linreg` `describe` `histogram`) |
-| Data sources | CSV (any delimiter and encoding, titles, no header, texts for null, numbers and dates in another form), Excel, Parquet, JSON (lines or one array), SQLite, PostgreSQL, MySQL, many files by a pattern, files packed with gzip or Zstandard, standard input; `biggo infer` writes the row type of a file |
+| Data sources | CSV (configurable delimiter and encoding, titles, no header, texts for null, numbers and dates in another form), Excel, Parquet, JSON (lines or one array), SQLite, PostgreSQL, MySQL, many files by a pattern, files packed with gzip or Zstandard, standard input; `biggo infer` writes the row type of a file |
 | Output | `print`, Markdown and HTML, and a `write_` function for CSV, Excel, Parquet, JSON Lines, SQLite, PostgreSQL and MySQL; rows added to a file or a table; standard output |
-| Engine | Column-at-a-time execution on Apache Arrow, a rule-based optimizer, every stage in parallel, the same result and the same errors for any number of threads |
-| Tools | `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` (errors, hover, completion, definitions, renaming, the columns after each step, formatting), an extension for VS Code, and settings for Neovim and Helix |
-| Testing | About 430 automated tests. One runs the 180 example programs in the documentation and compares their output with what the documentation shows; 120 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, read damaged files, and put mistakes into programs; two read and write a real PostgreSQL and a real MySQL server in CI |
+| Engine | Arrow batches, rule-based optimization, parallel CPU execution and [GPU acceleration](docs/workflows/compute.md) for selected integer operations |
+| Data workflows | Incremental processing by file, CSV validation, additive schema evolution, partitioning and cloud transfers through rclone |
+| Analytics | Time buckets, descriptive statistics, approximate cardinality and quantiles, local HTML dashboards, Python and R adapters |
+| Languages | [Thai dates and numbers](docs/workflows/thai.md), Unicode decimal digits, transcoding, [word segmentation, normalization and locale-sensitive sorting](docs/workflows/languages.md) |
+| Tools | Runner, checker, REPL, formatter, test runner, standalone builds, language server, inference, profiling, diagnostics, lineage and environment checks |
+| Testing | Reference examples, golden files, 22 TPC-H queries, seeded mutations, damaged input, generated queries, CPU and shader comparisons and optional integration tests |
 
-The main limitations today, which the rest of the plan comes from:
+### Current limits
 
-- What a `sort`, a `window`, a `join`, or a `group` with many groups has to hold must fit in RAM.
-- Some work is slower than in other engines: reading Parquet is 2.7 times slower than DuckDB and 2.9
-  times slower than Polars, grouping into 1 million groups is 1.9 times slower than Polars, and
-  reading JSON is 2 times slower than DuckDB. The queries of TPC-H, with their joins of large
-  tables, take twice as long as in DuckDB (the numbers and the method are in
-  [docs/09-performance.md](docs/09-performance.md)).
-- A `where` in biggo is not made part of the SQL that a database runs, and SQL Server cannot
-  be read.
-- The tests run on macOS, Linux and Windows on every change, but on Windows nothing more than
-  the tests has been tried.
-- The VS Code extension is not in the Marketplace, and has to be installed from a file.
+- Spilling is opt-in. A single large key can dominate a partition, and some operations
+  still need all their rows in RAM.
+- SQL pushdown covers selected PostgreSQL and SQLite filters. SQL Server remains unsupported.
+- GPU use depends on eligible batches, an available adapter and its driver. The CPU handles
+  the other operations. Measure on your target machine with the
+  [performance guide](docs/09-performance.md).
+- CI targets Linux, macOS and Windows. Native tests, cross-target checks and physical GPU
+  measurements provide different evidence. Check job results for the relevant revision.
+- The VS Code extension can be installed from a VSIX file.
 
 ## Principles
 
@@ -77,10 +75,10 @@ No new work may break any of these. When two of them conflict, the one listed fi
 2. **Results are reproducible.** The same query on the same data gives the same result, bit for
    bit, for any number of threads.
 3. **Engine speed comes before convenience in writing the engine**, when the two pull apart.
-4. **The documentation is true.** Every example in it is run by `cargo test`, so a new feature
-   always arrives with documentation and tests.
-5. **One file does it all.** The runner, the formatter, the test runner and the language server
-   are one executable, with nothing else to install.
+4. **Examples are checked.** Add documentation and tests for new features. Keep the
+   executable reference examples in sync with their output.
+5. **One executable contains the core tools.** The runner, formatter, test runner and
+   language server share one binary. Optional integrations can require other software.
 
 ## Releases at a glance
 
@@ -89,23 +87,21 @@ No new work may break any of these. When two of them conflict, the one listed fi
 | 0.2 | **The standard library.** What an analyst expects a data tool to have built in | Catalog sections 1 to 7, plus CI and prebuilt binaries from section 11 | released |
 | 0.3 | **Data in and out.** Read data where it lives, and hand results on | Sections 8 and 9 | released |
 | 0.4 | **A language with more reuse.** Write logic once, use it on any table | Section 10 | released |
-| 0.5 | **A faster engine, and data larger than memory** | Section 12 | begun |
-| 1.0 | **Stable.** Programs keep working from one version to the next | Section 13 | not begun |
+| 0.5 | Memory and execution | IPC spill paths, parallel index build and Parquet filtering | implemented with limits |
+| 0.6 | Query planning | Adaptive join sampling, reuse of file scans, SQL filters | implemented with limits |
+| 0.7 | Data workflows | Cloud transfers, incremental files, validation, CSV evolution and partitions | implemented |
+| 0.8 | Analytics and diagnostics | Statistics, resampling, dashboard, profile, doctor, lineage, Python and R | implemented |
+| 0.9 | Reliability | Error categories, mutation and differential tests, benchmark CI | implemented |
+| 1.0 | Compatibility and execution | 1.x name baseline, parallel CPU and GPU paths, multilingual workflows | implemented in source |
 
-A release is made when everything in it that the catalog marks Must is there.
-
-Tooling (section 11) moves along with every release.
-
-The engine comes after the library and the language on purpose. Its speed is already in the range
-of DuckDB on most of the queries measured, while a missing function stops people on their first
-day.
+The [release criteria](docs/13-compatibility.md#before-tagging) cover compatibility,
+platform tests, integration checks, performance, security and packaging.
 
 ## Order of work
 
-Each package is built whole, in this order. A package is done when every function in it has a
-type rule, gives the same answer on a column as on a single value, handles null, has an entry in
-[docs/06-builtins.md](docs/06-builtins.md) with an example that runs, has its mistakes covered in
-`testdata/check`, and leaves the existing benchmarks no slower.
+The table records the order of implementation. For a language feature, check type rules,
+scalar and column behavior, null handling and diagnostics. Include an executable example
+in the [built-in reference](docs/06-builtins.md) and review the performance comparison.
 
 | # | Package | Catalog | Why here | Status |
 | --- | --- | --- | --- | --- |
@@ -121,13 +117,14 @@ type rule, gives the same answer on a column as on a single value, handles null,
 | 10 | Excel | [8](#8-getting-data-in-and-out) | Where most analysts' data is | done |
 | 11 | Output: more rows, Markdown, HTML | [9](#9-output-and-reports) | Results that go into a document or a message | done |
 | 12 | PostgreSQL and MySQL | [8](#8-getting-data-in-and-out) | Completes 0.3 | done |
-| 13 | User-defined functions on columns, tables with extra columns | [10](#10-language) | The largest limit of the language today | done |
+| 13 | User-defined functions on columns, tables with extra columns | [10](#10-language) | Enables reuse across tables with different schemas | done |
 | 14 | The rest of the language | [10](#10-language) | Completes 0.4 | done |
-| 15 | Engine speed and spilling to disk | [12](#12-engine) | Completes 0.5 | begun: everything ticked in the catalog. The new executor, the memory limit and spilling are not |
-| 16 | Stability | [13](#13-stability) | Completes 1.0 | not begun |
-
-A package marked done has everything in it that the catalog marks Must. Its section of the
-catalog may still hold rows marked Should or Later.
+| 15 | Engine speed and spilling to disk | [12](#12-engine) | Completes 0.5 | per-operator budget and spill paths implemented, whole-process accounting open |
+| 16 | Query planning | [12](#12-engine) | 0.6 | reuse and SQL filters for supported query shapes |
+| 17 | Data workflows | [8](#8-getting-data-in-and-out) | 0.7 | file workflows and cloud transfers |
+| 18 | Analytics and diagnostics | [11](#11-tooling) | 0.8 | CLI workflows and language adapters |
+| 19 | Reliability | [13](#13-stability) | 0.9 | diagnostic categories, generated queries and benchmark CI |
+| 20 | Compatibility, parallel execution and languages | [12](#12-engine), [13](#13-stability) | 1.0 | see the compatibility policy and current limits |
 
 ## Catalog
 
@@ -173,6 +170,8 @@ Exists: date and datetime literals, `year` `month` `day` `hour` `minute` `second
 
 - [x] `today` and `now`, the parts of a date (`weekday`, `week`, `quarter`, `day_of_year`, names),
       the first and last days of periods, and `time_bucket`
+- [x] Thai month and weekday names, Unicode decimal digits and Buddhist calendar
+      conversions. See [ข้อมูลภาษาไทย](docs/workflows/thai.md).
 - [x] Calendar arithmetic: `add_days`, `add_months`, `add_years`, and the `_between` functions
 - [x] `make_date`, `make_datetime`, `format_date`, `parse_date`, `parse_datetime` and the `try_`
       forms, with `era = "buddhist"` for Thai dates; `fiscal_year`, `to_unix`, `from_unix`
@@ -290,13 +289,16 @@ UTC, `on_error`, `exists`, `list_files`, `read_text` `write_text`, `args()`, `en
 
 | Feature | What it does | Priority |
 | --- | --- | --- |
-| pushdown of `where` | biggo's `where` becomes part of the SQL, so the database does that work. The columns and `take` already are for PostgreSQL, and `take` for MySQL. A `take` also ends the reading of a SQLite database, but its filter runs after the rows are read out | Should |
+| More pushdown of `where` | Extend the opt-in PostgreSQL and SQLite filters to more expressions and MySQL | Should |
 | SQL Server | Through `read_sql` | Later |
 | partitioned Parquet | Reading and writing a directory split by the values of a column | Later |
 | `https://` and S3 | Reading only the byte ranges of a Parquet file that the query uses | Later |
 | Arrow IPC (Feather) | Handing data to Python and R without converting it | Later |
 | nested columns | `list<T>` and records as columns. Today a column can only have a basic type | Later |
 
+- [x] File checkpoints and CSV partitioning, schema evolution and rule-based validation.
+      See [Data workflows](docs/12-workflows.md).
+- [x] Single-object transfers via [rclone](docs/workflows/cloud.md) for S3, GCS and Azure Blob.
 - [x] `biggo infer data.csv` prints the row type of a CSV, JSON, Parquet, Excel or SQLite source, or
       of all the files that a pattern matches, with the call that reads it, the texts that stand for a
       missing value, and the function that reads a column of dates or numbers written another way
@@ -369,22 +371,20 @@ inference for lambdas, functions for values of any type.
 
 ### 11. Tooling
 
-Exists: `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` `parse`, and a
-VS Code extension with a grammar.
+The [CLI reference](docs/07-tools.md) lists the available commands. The VS Code extension
+includes a grammar and uses the language server shipped with Biggo.
 
 | Feature | What it does | Priority |
 | --- | --- | --- |
 | the VS Code extension in the Marketplace and in Open VSX | Installed and kept up to date from within an editor. Both ask for an account of whoever publishes it | Must |
 | a web playground | The language compiled to WebAssembly, to try it without installing | Later |
 
-- [x] CI on GitHub Actions: the tests on Linux, macOS and Windows, the format check, clippy, a
-      PostgreSQL and a MySQL server that are read and written, and a look for known holes in the
-      libraries
-- [x] Prebuilt executables: a tag builds biggo for macOS, Linux and Windows and publishes them
-      with their checksums as a release, which `install.sh` and a Homebrew formula install
-- [x] The VS Code extension, tried in VS Code, and the settings for Neovim and Helix in
-      [docs/07-tools.md](docs/07-tools.md#other-editors), tried in those: the CI does so on every
-      change
+- [x] CI configuration for Linux, macOS and Windows, formatting, Clippy, database
+      integrations, dependency advisories and editor integration tests.
+- [x] Release workflow for Linux, macOS and Windows executables, checksums and a Homebrew formula.
+- [x] VS Code extension and [Neovim and Helix settings](docs/07-tools.md#other-editors).
+- [x] `profile`, `doctor`, `lineage` and `diagnose` for inspecting execution and debugging.
+- [x] `text`, `transcode`, `stats`, `resample`, `dashboard` and Python and R adapters.
 - [x] A [cookbook](docs/11-cookbook.md): "How do I ..." recipes, and tables that put SQL and pandas
       beside the biggo for the same thing
 - [x] A [contributing guide](CONTRIBUTING.md), and forms for issues
@@ -410,12 +410,14 @@ VS Code extension with a grammar.
 
 ### 12. Engine
 
-The methods chosen for this work, and the reasons for them, are set out in
-[docs/design/engine.md](docs/design/engine.md): push-based pipelines over morsels, partitioned
-aggregation and joins with typed keys, spilling to Arrow IPC files under one memory budget, and
-one connector interface for every data source.
+[Architecture](docs/08-architecture.md#execution-engine) describes how Biggo currently
+executes queries. The [engine design](docs/design/engine.md) records proposals for a
+different scheduler, a shared memory pool and a common connector interface.
 
-| Work | Today (5 million rows, M1 Pro) | Target |
+The comparison column below uses [historical measurements](docs/09-performance.md)
+from the 0.3.0 engine. Targets are goals for future measurements on comparable data.
+
+| Work | Historical comparison (5 million rows, M1 Pro) | Target |
 | --- | --- | --- |
 | Parquet: keep the dictionary of a text column, and filter and group by its numbers instead of by the text of every row | 2.7 times slower than DuckDB, 2.9 times slower than Polars | Within 1.5 times |
 | `group` with many groups: split the rows by the hash of their key first, so that a key is looked up once, instead of merging the partial results of all runs at the end | 1.9 times slower than Polars | Within 1.5 times |
@@ -433,13 +435,19 @@ one connector interface for every data source.
       filter are decoded first
 - [x] Results of a sort, a window or a join are made a batch at a time, from rows that are held once
 - [x] A `join` with few rows on the left holds only the rows of the right that have a partner
+- [x] Parallel index builds for eligible large numeric joins, parallel merge workers
+      for grouped aggregates and CPU workers shared across complete window partitions.
+- [x] Optional GPU paths for eligible integer predicates and single-group reductions,
+      with automatic CPU fallback.
+- [x] Dictionary-based filtering for selected Parquet string comparisons.
 - [ ] `join`: choose the smaller of two large sides
 - [ ] An optimizer that uses statistics: row counts and min/max from file metadata, to choose the
       order of joins
-- [ ] Data larger than RAM: an external `sort`, a `group` and a `join` that spill to disk past a
-      limit, and a setting for the memory limit
-- [ ] A table that is used more than once reads its file once, automatically (today you have to
-      call `collect` yourself)
+- [x] Stable external sort, partitioned keyed aggregation, eligible joins and partitioned windows
+      under a per-operator budget. See [supported shapes](docs/12-workflows.md).
+- [x] Identical completed file scans can be replayed in one query within a bounded cache.
+- [ ] Global reservations across concurrent operators and recursive splitting of oversized partitions.
+- [ ] Reuse across different projections and filters.
 - [ ] Files in another encoding than UTF-8 converted in pieces on all cores, instead of whole on
       one
 - [ ] SQLite: read in parallel by splitting the rowid range
@@ -447,8 +455,8 @@ one connector interface for every data source.
       (today both are errors)
 - [x] The 22 queries of TPC-H in [`bench/tpch`](bench/tpch): their answers are those of DuckDB, and
       a test compares them on every change
-- [ ] Wider benchmarks: data larger than RAM, measurements on Linux, and a run in CI to catch speed
-      regressions
+- [x] Linux performance CI compares base and head on five workloads.
+- [ ] Extend it with workloads larger than available RAM and measurements of peak memory.
 
 Everything here has to keep principle 2. Each fast path gets a test that confirms it gives the
 same result as the plain path for every value, as the parallel sort and the VM's scalar functions
@@ -456,17 +464,13 @@ already have.
 
 ### 13. Stability
 
-- [ ] Freeze the language: a program that passes `biggo check` in 1.0 must pass, and give the
-      same result, in every 1.x release
-- [ ] A rule for adding built-in functions after 1.0. Today a new built-in takes its name away
-      from every program that used it for a function of its own
-- [ ] A deprecation policy: anything to be removed gets a warning at least one release ahead
-- [ ] Fuzzing of the lexer, the parser and the type checker, and comparing the results of
-      randomly generated queries with DuckDB, to find wrong results (today random queries are
-      compared with themselves, one step at a time, and damaged files are read)
-- [ ] A security review of the parts that touch the outside world: database connections, file
-      paths, and the executables that `biggo build` produces
-- [ ] A code for each kind of error, with a page that explains the cause and the fix
+- [x] Define the [1.x compatibility and deprecation policy](docs/13-compatibility.md).
+- [x] Guard the global built-in and keyword sets against accidental additions and removals.
+- [x] Exercise the lexer, parser and checker with seeded mutations and compare generated queries
+      with DuckDB in CI.
+- [x] Add static diagnostic categories and recovery hints in `biggo diagnose`.
+- [ ] Extend diagnostic codes to individual compiler and runtime errors.
+- [ ] Complete independent platform and security review of release artifacts and connectors.
 
 ## Not planned for now
 

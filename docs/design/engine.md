@@ -1,15 +1,16 @@
 # Engine design: execution, large data, memory and data sources
 
-This document proposes the next generation of the execution engine (`crates/biggo-exec`), in four
-areas: in-memory and parallel execution, data larger than memory, memory management, and data
-sources. Its executor, its memory limit and its spilling are not built.
-[Built since](#built-since) lists what is, often in a simpler form than the one proposed here.
+This historical design covers parallel execution, data larger than memory, memory
+management and data sources. The proposed scheduler and memory pool describe a design
+target. For the 1.0.0 implementation, see [Built since](#built-since),
+[Architecture](../08-architecture.md#execution-engine) and [Workflows](../12-workflows.md).
 
 - **Today** describes the code at commit `561a4e3` (9 October 2026), from reading it.
   [Architecture](../08-architecture.md#execution-engine) describes the engine as it is now.
   "Observed" means that an existing binary was run to confirm a statement.
-- Timings are quoted from [docs/09-performance.md](../09-performance.md) (5 million rows, Apple M1
-  Pro, 8 October 2026). Every other figure about speed or size is an estimate, and says so.
+- The original proposal used October 2026 measurements on an Apple M1 Pro with 5 million
+  rows. The [performance guide](../09-performance.md) records a later historical comparison
+  and describes how to measure the current code. Treat design estimates as targets.
 - Each area has five parts: today, proposed, why this and not the alternatives, keeping results
   reproducible, how to test and measure it.
 - Out of scope: the bytecode VM, reordering of joins, running on several machines.
@@ -1103,8 +1104,27 @@ to 21 serve those packages and can move ahead of the others.
 
 ## Built since
 
-On 30 December 2026 the engine still pulls batches through `par_map`. Within that, these parts have
-been built. The steps are those of the table above.
+### Biggo 1.0.0
+
+The engine still pulls batches. Rayon workers share CPU work, preserving row and error
+order. The following changes extend the earlier implementation.
+
+| Area | Implementation and limits |
+| --- | --- |
+| CPU execution | Independent column conversion, partitioned group merges, eligible numeric join builds and window functions can share CPU work. Large windows can distribute complete partitions. |
+| GPU execution | wgpu runs selected integer predicates and single-group reductions, with CPU fallback. [Compute settings](../workflows/compute.md) list the hardware and batch requirements. |
+| Disk-backed operations | Arrow IPC runs support stable external sort. Keyed aggregates, eligible equality joins and partitioned windows can split input into 16 hash partitions. The largest partition must still fit. |
+| Memory | `BIGGO_MEMORY_LIMIT` is an opt-in threshold per supported operator. Whole-process reservations and the proposed default percentage remain design ideas. |
+| Planning | Row-count bounds guide join sampling. A bounded cache can replay identical complete file scans within a query. Selected Parquet string comparisons retain dictionary codes. |
+| Sources | PostgreSQL and SQLite accept selected predicates with explicit opt-in. The CLI stages individual S3, GCS and Azure Blob objects through rclone. Direct object-store range scans remain a proposal. |
+
+See [the workflow guide](../12-workflows.md) for the exact limits and [profiling](../workflows/profile.md)
+for the available measurements.
+
+### Earlier implementation, 30 December 2026
+
+The table below records the earlier state of the engine against the numbered proposal.
+Its open items refer to that snapshot.
 
 | Section (step) | Built | Not built, or different from the proposal |
 | --- | --- | --- |
@@ -1128,9 +1148,10 @@ instead of 47). It is not used. On Linux it has not been tried.
 
 ## Open questions
 
-Decisions that need the owner. Three have been settled by what was built: question 2 (all three
-changes were made), question 3 (a quote inside an unquoted field stays part of the text, and
-splitting is exact all the same), and question 11 (mapping stays, without the risk).
+These questions accompanied the historical proposal. For example, the implementation
+has since settled the CSV splitter and mapped-file questions. Biggo 1.0.0 also specifies
+a bounded replay cache in [the workflow guide](../12-workflows.md). The questions below
+are preserved for context.
 
 | # | Question | What depends on it |
 | --- | --- | --- |

@@ -1,0 +1,16 @@
+type รายการ = {
+  เมือง: string,
+  วันที่: date,
+  สินค้า: string,
+  จำนวน: int,
+  ราคา: decimal,
+  พร้อมส่ง: bool,
+}
+
+read_csv<รายการ>("sales-th.csv", date_format = "%d %b %Y", era = "buddhist", decimal = ".")
+  |> where(พร้อมส่ง)
+  |> group(เมือง)
+  |> agg(รวม = sum(จำนวน), ล่าสุด = max(วันที่))
+  |> sort(desc(รวม), เมือง)
+  |> select(เมือง, รวม, วันที่ = format_date(ล่าสุด, "%-d %OB %Y", era = "buddhist"))
+  |> print()

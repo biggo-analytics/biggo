@@ -3,9 +3,46 @@
 //! that a value that is written the same is read the same wherever it comes from. Space around
 //! a value is passed over.
 
+use std::borrow::Cow;
+use std::ops::RangeInclusive;
+use std::sync::LazyLock;
+
+use icu_properties::{CodePointMapData, props::GeneralCategory};
+
 use crate::scalar::DECIMAL_SCALE;
 use crate::zone::{self, Zone};
 use crate::{DataType, Date, Scalar, dates::DAY, text};
+
+/// Convert Unicode decimal digits to their ASCII equivalents. Decimal digit
+/// sets run from zero to nine in order. Consecutive sets, such as mathematical
+/// digits, can form a single range. Fractions, superscripts and Roman numerals
+/// are not decimal digits. Ordinary ASCII and unchanged text need no allocation.
+pub fn ascii_digits(text: &str) -> Cow<'_, str> {
+    static RANGES: LazyLock<Vec<RangeInclusive<u32>>> = LazyLock::new(|| {
+        CodePointMapData::<GeneralCategory>::new()
+            .iter_ranges_for_value(GeneralCategory::DecimalNumber)
+            .collect()
+    });
+    if text.is_ascii() {
+        return Cow::Borrowed(text);
+    }
+    let mut result = String::new();
+    let mut start = 0;
+    for (offset, ch) in text.char_indices().filter(|(_, ch)| !ch.is_ascii()) {
+        let value = u32::from(ch);
+        let index = RANGES.partition_point(|range| *range.end() < value);
+        if let Some(range) = RANGES.get(index).filter(|range| range.contains(&value)) {
+            result.push_str(&text[start..offset]);
+            result.push(char::from(b'0' + ((value - range.start()) % 10) as u8));
+            start = offset + ch.len_utf8();
+        }
+    }
+    if start == 0 {
+        return Cow::Borrowed(text);
+    }
+    result.push_str(&text[start..]);
+    Cow::Owned(result)
+}
 
 /// Why a text is not a value of the type that it is read as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,7 +138,8 @@ pub fn int(text: &str) -> Read<i64> {
         return Ok(if negative { -value } else { value });
     }
     use std::num::IntErrorKind::{NegOverflow, PosOverflow};
-    let text = text.trim();
+    let normalized = ascii_digits(text);
+    let text = normalized.trim();
     text.parse()
         .map_err(|err: std::num::ParseIntError| match err.kind() {
             PosOverflow | NegOverflow => Unread::Range,
@@ -136,7 +174,8 @@ pub fn float(text: &str) -> Read<f64> {
         let value = value as f64 / POWERS[after];
         return Ok(if negative { -value } else { value });
     }
-    let text = text.trim();
+    let normalized = ascii_digits(text);
+    let text = normalized.trim();
     let value: f64 = text.parse().map_err(|_| Unread::Form)?;
     // `inf` is written out; a number that comes out as infinite was too large.
     match value.is_infinite() && text.bytes().any(|byte| byte.is_ascii_digit()) {
@@ -152,7 +191,8 @@ pub fn decimal(text: &str) -> Read<i128> {
         let value = i128::from(value) * 10i128.pow(DECIMAL_SCALE - after as u32);
         return Ok(if negative { -value } else { value });
     }
-    let text = text.trim();
+    let normalized = ascii_digits(text);
+    let text = normalized.trim();
     let (negative, unsigned) = match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),
@@ -305,7 +345,8 @@ fn offset(text: &str) -> Option<i64> {
 /// A datetime in microseconds: a date, then `T` or a space, and a time of day. A date alone
 /// is its first moment. One with an offset from UTC is what the clocks of `zone` show then.
 pub fn datetime(text: &str, zone: Option<Zone>) -> Read<i64> {
-    let text = text.trim();
+    let normalized = ascii_digits(text);
+    let text = normalized.trim();
     let (date, rest) = leading_date(text).ok_or(Unread::Form)?;
     let midnight = i64::from(date.to_days()) * DAY;
     if rest.is_empty() {
@@ -326,7 +367,8 @@ pub fn datetime(text: &str, zone: Option<Zone>) -> Read<i64> {
 /// A date as days since 1970-01-01. That of a datetime is its day, which with an offset from
 /// UTC is the day in `zone`.
 pub fn date(text: &str, zone: Option<Zone>) -> Read<i32> {
-    let text = text.trim();
+    let normalized = ascii_digits(text);
+    let text = normalized.trim();
     match leading_date(text) {
         Some((date, "")) => Ok(date.to_days()),
         Some(_) => datetime(text, zone).map(|micros| micros.div_euclid(DAY) as i32),
@@ -406,12 +448,39 @@ mod tests {
     use Unread::*;
 
     #[test]
+    fn native_decimal_digits() {
+        assert_eq!(ascii_digits("ราคา ๑๒๓.４５ บาท"), "ราคา 123.45 บาท");
+        assert_eq!(ascii_digits("𝟘𝟗𝟚𝟛𝟜𝟝𝟨𝟩𝟪𝟫"), "0923456789");
+        assert_eq!(int("-१२४"), Ok(-124));
+        assert_eq!(float("۱۲.۵e٢"), Ok(1250.0));
+        assert_eq!(decimal("๒.๓๔"), Ok(2_340_000));
+        assert_eq!(decimal("๒.๓๔๕๖๗๘๙"), Err(Places));
+        assert_eq!(int("９２２３３７２０３６８５４７７５８０８"), Err(Range));
+        assert_eq!(duration("๑.๕"), Ok(1_500_000));
+        for word in ["จริง", " ใช่ ", "๑", "１"] {
+            assert_eq!(boolean(word), Ok(true));
+        }
+        for word in ["เท็จ", " ไม่ใช่ ", "๐", "٠"] {
+            assert_eq!(boolean(word), Ok(false));
+        }
+        assert_eq!(date("๒๐๒๔-๐๒-๒๙", None), date("2024-02-29", None));
+        assert_eq!(
+            datetime("২০২৬-০১-০৫ ১৪:৩০", None),
+            datetime("2026-01-05 14:30", None)
+        );
+        for untouched in ["123.45", "กรุงเทพ", "²Ⅲ½"] {
+            assert!(matches!(ascii_digits(untouched), Cow::Borrowed(_)));
+        }
+    }
+
+    #[test]
     fn ints() {
         let good = [
             ("0", 0),
             ("-5", -5),
             ("+5", 5),
             ("005", 5),
+            ("٣", 3),
             (" 12 ", 12),
             ("999999999999999", 999_999_999_999_999),
             ("9223372036854775807", i64::MAX),
@@ -421,7 +490,7 @@ mod tests {
             assert_eq!(int(text), Ok(value), "{text}");
         }
         for bad in [
-            "", " ", "-", "--5", "1e3", "1,234", "5_000", "0x10", "٣", "5.x",
+            "", " ", "-", "--5", "1e3", "1,234", "5_000", "0x10", "Ⅲ", "5.x",
         ] {
             assert_eq!(int(bad), Err(Form), "{bad}");
         }

@@ -1,0 +1,53 @@
+name: Performance
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "bench/**"
+      - ".github/workflows/performance.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: performance-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    name: Compare base and head on the same runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out base
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+      - name: Check out head
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Build base
+        working-directory: base
+        run: cargo +stable build --locked --release -p biggo-cli
+      - name: Build head
+        working-directory: head
+        run: cargo +stable build --locked --release -p biggo-cli
+      - name: Compare answers and elapsed times with the base workloads
+        shell: bash
+        run: |
+          set -eo pipefail
+          python3 head/bench/regression.py base/target/release/biggo head/target/release/biggo --bench base/bench | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Compare generated queries with DuckDB
+        run: |
+          python3 -m venv "$RUNNER_TEMP/oracle"
+          "$RUNNER_TEMP/oracle/bin/python" -m pip install --only-binary=:all: duckdb==1.4.4
+          "$RUNNER_TEMP/oracle/bin/python" head/bench/differential.py head/target/release/biggo --cases 15 --rows 120000 --seed 9047

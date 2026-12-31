@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Biggo · Data explorer</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f2f5f8;color:#192a3c;font:15px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{width:min(1080px,94%);margin:36px auto}
+h1,h2,p{margin:0}
+h1{font-size:clamp(26px,4vw,36px);letter-spacing:-.04em}
+h2{font-size:18px;overflow-wrap:anywhere}
+small,label{display:block;font-size:13px;font-weight:550;color:#4a6177}
+.brand{color:#00766d;font-weight:750;letter-spacing:.12em}
+section,.controls{background:white;border:1px solid #dae3eb;border-radius:16px;padding:22px;margin:16px 0}
+.flex,.controls,.stats{display:flex;gap:12px;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.controls>label,.stats>div{flex:1 1 138px;min-width:0}
+.stats{padding:8px 0 20px;margin-bottom:18px;border-bottom:1px solid #e0e7ed}
+strong{display:block;font-size:clamp(19px,3vw,27px);letter-spacing:-.025em;overflow-wrap:anywhere}
+button,select,input{font:inherit;color:inherit;border:1px solid #cad5df;background:#fff;padding:9px 12px;border-radius:8px}
+select,input{margin-top:5px;width:100%;font-size:15px;font-weight:400;color:#192a3c}
+button{cursor:pointer}
+button:disabled{opacity:.4;cursor:default}
+button[aria-pressed=true]{color:white;background:#006f67;border-color:#006f67}
+:focus-visible{outline:3px solid #3988df;outline-offset:2px}
+svg{width:100%;height:auto;display:block}
+svg text{font-size:13px;fill:#4a6177}
+#plot{overflow:auto}
+#plot svg{min-width:660px}
+.mark{cursor:crosshair;fill:#01887c;stroke:white;stroke-width:1}
+.mark:hover,.mark:focus{fill:#ba4c27;outline:none;stroke:#142c41;stroke-width:2}
+#detail{min-height:26px;color:#405a70;overflow-wrap:anywhere}
+table{border-collapse:collapse;width:100%;table-layout:fixed}
+td:first-child,svg text{unicode-bidi:plaintext}
+td,th{padding:10px 4px;text-align:right;border-bottom:1px solid #e3e9ef;overflow-wrap:anywhere}
+th:first-child,td:first-child{text-align:left;width:45%}
+tr:last-child td{border:0}
+tbody tr:hover{background:#ebf8f6}
+</style>
+<main>
+<div class="flex"><div><small class="brand">BIGGO</small><h1>Data explorer</h1></div><small id="source"></small></div>
+<div class="controls">
+<label>Group by<select id="group"></select></label>
+<label>Measure<select id="metric"></select></label>
+<label>Order<select id="order"><option>First seen</option><option>Highest total</option><option>Lowest total</option></select></label>
+<label>Filter labels<input dir="auto" type="search" id="filter" placeholder="Search…"></label>
+</div>
+<section>
+<div class="stats" aria-live="polite">
+<div><small>Total</small><strong id="total"></strong></div>
+<div><small>Mean per value</small><strong id="mean"></strong></div>
+<div><small>Values</small><strong id="count"></strong></div>
+<div><small>Groups</small><strong id="groups"></strong></div>
+</div>
+<div class="flex"><h2 dir="auto" id="heading"></h2>
+<div><button id="bar" aria-pressed="true">Bars</button> <button id="line" aria-pressed="false">Line</button></div></div>
+<div id="plot"></div>
+<p id="detail" aria-live="polite"></p>
+</section>
+<section>
+<div class="flex"><h2>Group totals</h2><div><button id="back">Previous</button> <span id="page"></span> <button id="next">Next</button></div></div>
+<table><thead><tr><th>Label</th><th>Values</th><th>Total</th><th>Mean</th></tr></thead><tbody id="body"></tbody></table>
+</section>
+<small>Empty measure cells are skipped. Statistics cover all matching groups. The chart and table show one page at a time.</small>
+</main>
+<script id="dataset" type="application/json">%%DATA%%</script>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const [columns, rows, metrics, digits = {}] = JSON.parse(byId("dataset").textContent);
+const group = byId("group"), metric = byId("metric"), order = byId("order"), search = byId("filter");
+const format = new Intl.NumberFormat("en", { maximumSignificantDigits: 8 });
+const show = n => Number.isFinite(n) ? format.format(n) : "Out of range";
+const pageSize = 16;
+const clusters = typeof Intl.Segmenter === "function" && new Intl.Segmenter(undefined, {granularity:"grapheme"});
+function shorten(text, max) {
+  if (text.length <= max || !clusters) return text;
+  let result = "", count = 0;
+  for (const {segment} of clusters.segment(text)) {
+    if (++count >= max) return result + "…";
+    result += segment;
+  }
+  return result;
+}
+let page = 0, lines = false;
+byId("source").textContent = show(rows.length) + " rows · " + columns.length + " columns";
+columns.forEach((name, i) => group.add(new Option(name, i)));
+group.add(new Option("Row number", -1));
+group.value = columns.findIndex((_, i) => !metrics.includes(i));
+metrics.forEach(i => metric.add(new Option(columns[i], i)));
+
+function chart(groups) {
+  const root = byId("plot"), detail = byId("detail");
+  root.replaceChildren();
+  detail.textContent = "Point to a value or focus it to inspect the group.";
+  if (!groups.length) { detail.textContent = "No matching numeric values."; return; }
+  const sums = groups.map(g => g.total);
+  if (!sums.every(Number.isFinite)) { detail.textContent = "Some totals exceed the chart range."; return; }
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("viewBox", "0 0 960 300");
+  svg.setAttribute("aria-label", "Group totals, also listed in the table");
+  root.append(svg);
+  function draw(tag, attrs, text) {
+    const el = document.createElementNS(svg.namespaceURI, tag);
+    for (const [key,value] of Object.entries(attrs)) el.setAttribute(key, value);
+    if (text !== undefined) el.textContent = text;
+    svg.append(el);
+    return el;
+  }
+  const scale = Math.max(...sums.map(Math.abs)) || 1;
+  const lo = Math.min(0, ...sums) / scale, hi = Math.max(0, ...sums) / scale || (lo ? 0 : 1);
+  const step = 834 / groups.length;
+  const x = i => 108 + (i+.5)*step, y = v => 248 - 215 * (v/scale-lo)/(hi-lo);
+  const axis = new Intl.NumberFormat("en", {notation:"compact", maximumSignificantDigits:3});
+  for (let i=0; i<=4; i++) {
+    const value = ((4-i)*lo/4 + i*hi/4)*scale;
+    const cy = y(value);
+    draw("line", {x1:108,x2:942,y1:cy,y2:cy,stroke:"#dee6ed"});
+    draw("text", {x:99,y:cy+4,"text-anchor":"end"}, Math.abs(value)>1e15 ? value.toExponential(1) : axis.format(value));
+  }
+  draw("line", {x1:108,x2:942,y1:y(0),y2:y(0),stroke:"#788b9c"});
+  if (lines) draw("polyline", {points:groups.map((g,i)=>x(i)+","+y(g.total)).join(" "),fill:"none",stroke:"#01887c","stroke-width":3});
+  groups.forEach((g,i) => {
+    const cy = y(g.total), width = Math.min(88,step*.7);
+    const el = lines ? draw("circle",{cx:x(i),cy,r:6}) :
+      draw("rect",{x:x(i)-width/2,y:Math.min(cy,y(0)),width,height:Math.max(1,Math.abs(y(0)-cy)),rx:3});
+    const text = g.label + " · " + show(g.total) + " from " + show(g.count) + " values";
+    el.setAttribute("class","mark");
+    el.setAttribute("tabindex","0");
+    el.setAttribute("aria-label",text);
+    el.onfocus = el.onmouseenter = () => {detail.textContent = text;};
+    const max = Math.floor(step/9);
+    draw("text", {x:x(i),y:275,"text-anchor":"middle"}, shorten(g.label,max));
+  });
+}
+
+// Preserve small values when the running total later cancels against a large one.
+function summary(label) {
+  return {label, count:0, sum:0, correction:0, total:0};
+}
+function add(s, value) {
+  const sum = s.sum + value;
+  s.correction += Math.abs(s.sum) >= Math.abs(value)
+    ? (s.sum - sum) + value : (value - sum) + s.sum;
+  s.sum = sum;
+  s.total = sum + s.correction;
+  s.count++;
+}
+
+function render() {
+  const grouped = new Map(), query = search.value.normalize().toLocaleLowerCase();
+  const all = summary("");
+  rows.forEach((row,i) => {
+    const label = group.value === "-1" ? String(i+1) : row[group.value];
+    const value = row[metric.value].trim().replace(/[^\\x00-\\x7f]/gu, c => digits[c] ?? c);
+    if (!value || !label.normalize().toLocaleLowerCase().includes(query)) return;
+    if (!grouped.has(label)) grouped.set(label, summary(label || "(empty)"));
+    add(grouped.get(label), Number(value));
+    add(all, Number(value));
+  });
+  const {total, count} = all;
+  const groups = [...grouped.values()];
+  if (order.selectedIndex) groups.sort((a,b) => order.selectedIndex === 1 ? b.total-a.total : a.total-b.total);
+  const pages = Math.max(1,Math.ceil(groups.length/pageSize));
+  page = Math.min(pages-1,Math.max(0,page));
+  const shown = groups.slice(page*pageSize,(page+1)*pageSize);
+  byId("total").textContent = show(total);
+  byId("mean").textContent = count ? show(total/count) : "—";
+  byId("count").textContent = show(count);
+  byId("groups").textContent = show(groups.length);
+  byId("heading").textContent = "Total " + columns[metric.value] + " by " + group.selectedOptions[0].text;
+  byId("back").disabled = !page;
+  byId("next").disabled = page+1 >= pages;
+  byId("page").textContent = (page+1) + " / " + pages;
+  byId("bar").setAttribute("aria-pressed", !lines);
+  byId("line").setAttribute("aria-pressed", lines);
+  chart(shown);
+  const body = byId("body");
+  body.replaceChildren();
+  for (const g of shown) {
+    const row = body.insertRow();
+    for (const text of [g.label, show(g.count), show(g.total), show(g.total/g.count)]) row.insertCell().textContent = text;
+  }
+}
+for (const control of [group,metric,order,search]) control.oninput = () => {page=0;render();};
+byId("bar").onclick = () => {lines=false;render();};
+byId("line").onclick = () => {lines=true;render();};
+byId("back").onclick = () => {page--;render();};
+byId("next").onclick = () => {page++;render();};
+render();
+</script>
+</html>
