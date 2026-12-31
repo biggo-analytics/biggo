@@ -22,7 +22,7 @@ folder, and `BIGGO_VERSION` a certain release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.sh \
-  | BIGGO_INSTALL="$HOME/bin" BIGGO_VERSION=v0.3.0 sh
+  | BIGGO_INSTALL="$HOME/bin" BIGGO_VERSION=v0.4.0 sh
 ```
 
 With [Homebrew](https://brew.sh), which then also brings later releases with `brew upgrade`:
@@ -41,7 +41,7 @@ biggo is a single executable. You do not need to install a database or any other
 These pages describe the code in the repository. Where that is ahead of the latest release,
 [Changes](../CHANGELOG.md) says what is different, under "Not released yet". To have that too,
 [build it yourself](#build-it-yourself). The pages of a release are at its tag, such as
-[v0.3.0](https://github.com/biggo-analytics/biggo/tree/v0.3.0/docs).
+[v0.4.0](https://github.com/biggo-analytics/biggo/tree/v0.4.0/docs).
 
 ### Build it yourself
 
@@ -171,7 +171,7 @@ and functions that you declare stay available until you exit:
 
 ```text
 $ biggo repl
-biggo 0.3.0 (:help for commands, Ctrl-D to exit)
+biggo 0.4.0 (:help for commands, Ctrl-D to exit)
 >> let x = 2
 >> x * 21
 42
@@ -217,6 +217,7 @@ step itself.
 
 | To learn about | Read |
 | --- | --- |
+| "How do I ...?", and what the SQL or the pandas that you know is in biggo | [Cookbook](11-cookbook.md) |
 | Syntax, variables, functions, `if`, `match`, lambdas | [The language](02-language.md) |
 | All data types and the type conversion rules | [The type system](03-types.md) |
 | `where`, `group`, `join`, `window`, `pivot`, and so on | [Working with tables](04-tables.md) |

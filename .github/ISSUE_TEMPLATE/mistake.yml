@@ -28,6 +28,6 @@ body:
     attributes:
       label: Version and system
       description: What `biggo version` prints, and the system it runs on.
-      placeholder: biggo 0.3.0, macOS 15 on Apple silicon
+      placeholder: biggo 0.4.0, macOS 15 on Apple silicon
     validations:
       required: true

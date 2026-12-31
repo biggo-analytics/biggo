@@ -2,9 +2,15 @@
 
 What is new in each version, and what a program that was written for the one before may need.
 
-## Not released yet
+## 0.4.0
 
-### New
+31 December 2026.
+
+Logic is written once and used on any table, files are read in the form in which other programs write
+them, and an editor knows a program as well as the checker does. A program written for 0.3.0 runs as
+before, except for what stands under "Changed".
+
+### New: the language
 
 - [Strings with values in them](docs/02-language.md#strings): `f"{region}: {qty} pieces"`, which works on
   columns too. A value that can be null is an error before the program runs.
@@ -23,10 +29,34 @@ What is new in each version, and what a program that was written for the one bef
 - [The comment above a declaration](docs/02-language.md#comment) says what it is for: an editor
   shows it with the declaration wherever the name is used, and `:help name` prints both at the
   prompt. For a built-in function an editor shows what the reference says.
-- [In an editor](docs/07-tools.md#language-server-and-editors): go to the declaration of a name, find
-  its uses, and give it another name in all files at once, which is refused where the program would
-  mean something else; the arguments of the function being written; the outline of a file; and beside
-  a pipeline the columns that each step gives.
+- `is_null(x)` takes a list, a record and a map too.
+
+### New: tables
+
+- [`join(b, on = customer_id == id)`](docs/04-tables.md#join) for a key that has a name in each table.
+  `left_on` and `right_on` work as before.
+- [`join(..., expect = "one")`](docs/04-tables.md#a-join-that-must-not-repeat-rows) stops the program
+  where a row has several partners, instead of counting it twice.
+- [`join(..., asof = day >= since)`](docs/04-tables.md#the-nearest-row-asof) takes the nearest row: the price
+  or the rate that was in force on a day.
+- [`agg(..., totals = true)`](docs/04-tables.md#totals) adds a row for each group of groups, and one for the
+  whole table.
+- [`complete` and `date_range`](docs/04-tables.md#rows-for-what-did-not-happen) add the rows for days,
+  months or products without any.
+- [Windows by time](docs/04-tables.md#the-last-days-over): `moving_sum(x, over = days(7))` adds up the last 7
+  days, however many rows those are. So do `moving_avg`, `moving_min` and `moving_max`, and the new
+  `moving_stddev` and `moving_count`.
+- [`recode` and `cut`](docs/04-tables.md#labels-for-codes-and-ranges): labels for codes, by a map, and the range
+  that a number falls in, as in `cut(age, [0, 18, 65])`. `names[code]` works on a column too.
+- `mode(x)`, the value that occurs most often in a group.
+- [`assert_unique` and `assert_no_nulls`](docs/04-tables.md#checking-a-table) say in the program what it
+  relies on, and [`scalar(t)`](docs/04-tables.md#tables-and-lists-of-records) gives the value of a table
+  that has only one.
+- `print(t, decimals = 2)` shows every number with a fraction with two digits after the point. `to_markdown`,
+  `to_html`, `write_markdown` and `write_html` take `decimals` too.
+
+### New: files
+
 - [Numbers and dates in the form a file has them](docs/05-data-sources.md#numbers-and-dates-in-another-form):
   `read_csv<Invoice>("invoices.csv", decimal = ",", date_format = "%d/%m/%Y")` reads `1.234,50 €` and
   `31/12/2026` straight into `decimal` and `date` columns. `datetime_format` does the same for times,
@@ -50,41 +80,26 @@ What is new in each version, and what a program that was written for the one bef
   the call.
 - [`explode(tags, json = true)`](docs/04-tables.md#explode-one-row--many-rows) makes a row of each
   item of a JSON list that stands in a column.
+- [`json_get(s, "user.name")`](docs/05-data-sources.md#json-inside-a-column) takes a value out of JSON that
+  stands in a column of strings. `try_json_get` gives null for a text that is not JSON.
 - [`write_excel(t, path, sheet = "Report")`](docs/05-data-sources.md#excel) puts a sheet into a
   workbook that is there already, or replaces the one of that name. The other sheets stay as they
   are, with their formulas, charts and colours.
 - [`exists`, `list_files`, `read_text` and `write_text`](docs/05-data-sources.md#files-as-values) work with
   files as values.
 - `parse_number` reads an amount whose currency stands outside of its parentheses: `(1,200.00) €`.
-- [`join(b, on = customer_id == id)`](docs/04-tables.md#join) for a key that has a name in each table.
-  `left_on` and `right_on` work as before.
-- [`join(..., expect = "one")`](docs/04-tables.md#a-join-that-must-not-repeat-rows) stops the program
-  where a row has several partners, instead of counting it twice.
-- [`join(..., asof = day >= since)`](docs/04-tables.md#the-nearest-row-asof) takes the nearest row: the price
-  or the rate that was in force on a day.
-- [`agg(..., totals = true)`](docs/04-tables.md#totals) adds a row for each group of groups, and one for the
-  whole table.
-- [`complete` and `date_range`](docs/04-tables.md#rows-for-what-did-not-happen) add the rows for days,
-  months or products without any.
-- [Windows by time](docs/04-tables.md#the-last-days-over): `moving_sum(x, over = days(7))` adds up the last 7
-  days, however many rows those are. So do `moving_avg`, `moving_min` and `moving_max`, and the new
-  `moving_stddev` and `moving_count`.
-- [`recode` and `cut`](docs/04-tables.md#labels-for-codes-and-ranges): labels for codes, by a map, and the range
-  that a number falls in, as in `cut(age, [0, 18, 65])`. `names[code]` works on a column too.
-- [`json_get(s, "user.name")`](docs/05-data-sources.md#json-inside-a-column) takes a value out of JSON that
-  stands in a column of strings. `try_json_get` gives null for a text that is not JSON.
-- `mode(x)`, the value that occurs most often in a group.
-- `is_null(x)` takes a list, a record and a map too.
-- `print(t, decimals = 2)` shows every number with a fraction with two digits after the point. `to_markdown`,
-  `to_html`, `write_markdown` and `write_html` take `decimals` too.
-- [`assert_unique` and `assert_no_nulls`](docs/04-tables.md#checking-a-table) say in the program what it
-  relies on, and [`scalar(t)`](docs/04-tables.md#tables-and-lists-of-records) gives the value of a table
-  that has only one.
-- [Homebrew](README.md#getting-started) installs biggo, on macOS and Linux:
-  `brew install biggo-analytics/biggo/biggo`, once this repository is added as a tap.
+
+### New: tools
+
+- [In an editor](docs/07-tools.md#language-server-and-editors): go to the declaration of a name, find
+  its uses, and give it another name in all files at once, which is refused where the program would
+  mean something else; the arguments of the function being written; the outline of a file; and beside
+  a pipeline the columns that each step gives.
 - [The extension for VS Code](docs/07-tools.md#vs-code) is a file of the release, tried in VS Code. The
   settings for [Neovim and Helix](docs/07-tools.md#other-editors) are tried in those, and show the
   columns after each step of a pipeline.
+- [Homebrew](README.md#getting-started) installs biggo, on macOS and Linux:
+  `brew install biggo-analytics/biggo/biggo`, once this repository is added as a tap.
 - [A cookbook](docs/11-cookbook.md): recipes for "How do I ...?", and tables that put SQL and pandas
   beside the biggo for the same thing.
 - [`biggo explain --timings`](docs/07-tools.md#where-the-time-goes) runs a program and shows, for each of
@@ -120,6 +135,12 @@ What is new in each version, and what a program that was written for the one bef
 
 - `biggo fmt` keeps a function that is the only argument of a call on the line of the call. It used to
   lay it out in one way, and the next time in the other.
+- A mistake in a column that `derive` adds is reported once. It used to be reported again wherever a
+  later column of the same `derive` uses that one.
+- An editor hears of the errors in an imported file, and of their end, also when the file is not
+  open and another program has changed it.
+- In a file that begins with a byte order mark, as some programs on Windows write one, a message
+  counts the columns of the first line without it.
 
 ## 0.3.0
 

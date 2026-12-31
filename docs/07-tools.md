@@ -247,7 +247,7 @@ would be done once.
 
 ```text
 $ biggo repl
-biggo 0.3.0 (:help for commands, Ctrl-D to exit)
+biggo 0.4.0 (:help for commands, Ctrl-D to exit)
 >> type Sale = { region: string, qty: int }
 >> let sales = read_csv<Sale>("docs/data/sales.csv")
 >> sales |> group(region) |> agg(units = sum(qty))

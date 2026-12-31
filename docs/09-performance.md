@@ -287,6 +287,10 @@ What changed:
 - **Results a batch at a time**: a sort, a window and a join hold each row once, and Excel files,
   reports and `assert_eq` go through a table instead of building all of it.
 
+0.4.0 takes as long as 0.3.0 for these queries and for the programs of the VM: run in turns, they differ
+by 3% at most. It writes CSV and JSON on all cores, and reads a JSON file that is one array on all cores
+too: 114 MB in 0.12 seconds, instead of 0.23.
+
 ## Slow spots and limitations
 
 - **Parquet is 2.7–2.9 times slower than DuckDB and Polars** (q5): the file has each text once, in a

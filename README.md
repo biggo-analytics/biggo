@@ -5,13 +5,13 @@ A program reads data in as tables, transforms them with pipelines, and prints or
 Everything is type-checked before the program runs, including the name and type of every column,
 and queries run on a columnar engine that uses every core of the machine.
 
-**Status:** version 0.3.0. It works as documented, but the language can still change. Its tests
+**Status:** version 0.4.0. It works as documented, but the language can still change. Its tests
 run on macOS, Linux and Windows; it has been used by hand on macOS (Apple Silicon) only. See the
 [known limitations](#known-limitations) and the [roadmap](ROADMAP.md).
 
 This page and the [documentation](docs) describe the code in this repository. Where that is ahead of the
 latest release, [CHANGELOG.md](CHANGELOG.md) says what is different, under "Not released yet". The pages
-of a release are at its tag, such as [v0.3.0](https://github.com/biggo-analytics/biggo/tree/v0.3.0).
+of a release are at its tag, such as [v0.4.0](https://github.com/biggo-analytics/biggo/tree/v0.4.0).
 
 ```biggo
 type Sale = { date: date, region: string, product: string, qty: int, price: float? }
@@ -259,9 +259,9 @@ start-up; the others' do not.
 | Count distinct (CSV) | 0.15 | 0.28 | 0.18 |
 | Decimal sum (CSV) | 0.12 | 0.24 | 0.13 |
 
-These are the times of the code in this repository on 30 December 2026, which is faster than the release
-0.2.0. In the 22 queries of TPC-H, which join up to eight tables, biggo gives the same answers as DuckDB
-and takes about twice as long.
+These are the times of 0.3.0, measured on 30 December 2026; 0.4.0 takes as long. In the 22 queries of
+TPC-H, which join up to eight tables, biggo gives the same answers as DuckDB and takes about twice as
+long.
 
 The method, the detailed results, scaling with thread count, the speed of the VM, and the slow
 spots are in [Performance](docs/09-performance.md).

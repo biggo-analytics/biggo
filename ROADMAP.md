@@ -3,7 +3,7 @@
 This document says what biggo can do today, lists everything it still needs, and gives the order
 in which that will be built.
 
-- The released version is **0.3.0**. What `main` has beyond it is in [CHANGELOG.md](CHANGELOG.md),
+- The released version is **0.4.0**. What `main` has beyond it is in [CHANGELOG.md](CHANGELOG.md),
   under "Not released yet". Until 1.0, the language and the commands can change without staying
   compatible with earlier versions.
 - Work is listed in the order it will be done. There are **no dates**, and the order can change
@@ -51,7 +51,7 @@ below, a line that starts with `[x]` is done, and a row of a table is still to d
 | Output | `print`, Markdown and HTML, and a `write_` function for CSV, Excel, Parquet, JSON Lines, SQLite, PostgreSQL and MySQL; rows added to a file or a table; standard output |
 | Engine | Column-at-a-time execution on Apache Arrow, a rule-based optimizer, every stage in parallel, the same result and the same errors for any number of threads |
 | Tools | `run` `repl` `check` `explain` `test` `fmt` `build` `infer` `help` `lsp` (errors, hover, completion, definitions, renaming, the columns after each step, formatting), an extension for VS Code, and settings for Neovim and Helix |
-| Testing | About 370 automated tests. One runs the 160 example programs in the documentation and compares their output with what the documentation shows; 120 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, and read damaged files; two read and write a real PostgreSQL and a real MySQL server in CI |
+| Testing | About 430 automated tests. One runs the 180 example programs in the documentation and compares their output with what the documentation shows; 120 more programs are compared with recorded output; others run random queries, once as a whole and once a step at a time, answer the 22 queries of TPC-H, read damaged files, and put mistakes into programs; two read and write a real PostgreSQL and a real MySQL server in CI |
 
 The main limitations today, which the rest of the plan comes from:
 
@@ -86,13 +86,13 @@ No new work may break any of these. When two of them conflict, the one listed fi
 
 | Release | Goal | What it contains | State |
 | --- | --- | --- | --- |
-| 0.2 | **The standard library.** What an analyst expects a data tool to have built in | Catalog sections 1 to 7, plus CI and prebuilt binaries from section 11 | built |
-| 0.3 | **Data in and out.** Read data where it lives, and hand results on | Sections 8 and 9 | built |
-| 0.4 | **A language with more reuse.** Write logic once, use it on any table | Section 10 | built |
+| 0.2 | **The standard library.** What an analyst expects a data tool to have built in | Catalog sections 1 to 7, plus CI and prebuilt binaries from section 11 | released |
+| 0.3 | **Data in and out.** Read data where it lives, and hand results on | Sections 8 and 9 | released |
+| 0.4 | **A language with more reuse.** Write logic once, use it on any table | Section 10 | released |
 | 0.5 | **A faster engine, and data larger than memory** | Section 12 | begun |
 | 1.0 | **Stable.** Programs keep working from one version to the next | Section 13 | not begun |
 
-"Built" means that everything in it that the catalog marks Must is there.
+A release is made when everything in it that the catalog marks Must is there.
 
 Tooling (section 11) moves along with every release.
 
