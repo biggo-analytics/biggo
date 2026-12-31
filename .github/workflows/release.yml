@@ -107,3 +107,36 @@ jobs:
           python3 .github/release-notes.py "$version" > notes.md
           gh release create "$GITHUB_REF_NAME" archives/* install.sh \
             --title "biggo $version" --notes-file notes.md
+
+  # The formula names the archives of a release with their checksums, so it is written after it.
+  formula:
+    name: Write the Homebrew formula
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: main
+      - name: Put it on the branch main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS --dir "$RUNNER_TEMP"
+          version="${GITHUB_REF_NAME#v}"
+          python3 .github/formula.py "$version" "$RUNNER_TEMP/SHA256SUMS" > Formula/biggo.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # When this job runs again, the formula is there already.
+          if ! git diff --quiet; then
+            git commit --message "Let Homebrew install biggo $version" -- Formula/biggo.rb
+            git push origin HEAD:main
+          fi
+
+  homebrew:
+    name: Homebrew
+    needs: formula
+    uses: ./.github/workflows/homebrew.yml
+    with:
+      ref: main

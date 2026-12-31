@@ -74,6 +74,13 @@ biggo repl                   # try things one line at a time
 biggo check hello.bgo        # type-check only
 ```
 
+Or with [Homebrew](https://brew.sh):
+
+```sh
+brew tap biggo-analytics/biggo https://github.com/biggo-analytics/biggo
+brew install biggo-analytics/biggo/biggo
+```
+
 To build it yourself, you need Rust (tested with 1.99 and with the newest stable version) and the
 system's C compiler:
 

@@ -25,6 +25,13 @@ curl -fsSL https://raw.githubusercontent.com/biggo-analytics/biggo/main/install.
   | BIGGO_INSTALL="$HOME/bin" BIGGO_VERSION=v0.3.0 sh
 ```
 
+With [Homebrew](https://brew.sh), which then also brings later releases with `brew upgrade`:
+
+```sh
+brew tap biggo-analytics/biggo https://github.com/biggo-analytics/biggo
+brew install biggo-analytics/biggo/biggo
+```
+
 For Windows, download `biggo-x86_64-pc-windows-msvc.zip` from the
 [releases](https://github.com/biggo-analytics/biggo/releases), and put the `biggo.exe` in it into a folder
 of your `PATH`.
