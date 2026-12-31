@@ -1,4 +1,6 @@
 .vscode/**
+.vscode-test/**
 .gitignore
 *.vsix
+sync-builtins.py
 test/**

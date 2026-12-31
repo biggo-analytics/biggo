@@ -1,0 +1,6 @@
+import "lib/tax.bgo"
+
+fn test_tax() {
+  assert_eq(with_tax(100.0, rate = 0.5), 150.0)
+  write_text("tested", "tested.txt")
+}

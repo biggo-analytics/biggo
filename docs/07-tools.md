@@ -766,18 +766,17 @@ in.
 
 ### VS Code
 
-The extension is in the [`editors/vscode`](../editors/vscode) folder. It provides syntax
-highlighting, bracket matching, every language server feature above, and the commands
-**biggo: Run File**, **biggo: Explain Query Plans of File**, **biggo: Run Tests**.
+The extension provides syntax highlighting, bracket matching, every language server feature above, and
+the commands **biggo: Run File**, **biggo: Explain Query Plans of File**, **biggo: Run Tests**. It is
+not in the Marketplace: take the file `biggo-vscode.vsix` from the
+[latest release](https://github.com/biggo-analytics/biggo/releases/latest), and give it to VS Code:
 
 ```sh
-cd editors/vscode
-npm install
-npx vsce package --allow-missing-repository --skip-license
-code --install-extension biggo-0.1.0.vsix
+code --install-extension biggo-vscode.vsix
 ```
 
-The extension runs `biggo` from `PATH`, or from the path set in the `biggo.path` setting.
+The extension runs `biggo` from `PATH`, or from the path set in the `biggo.path` setting. Its source is
+in the [`editors/vscode`](../editors/vscode) folder, whose README says how to build it.
 
 ### Other editors
 
@@ -791,9 +790,10 @@ vim.lsp.config("biggo", {
   root_markers = { ".git" },
 })
 vim.lsp.enable("biggo")
+vim.lsp.inlay_hint.enable() -- the columns after each step of a pipeline
 ```
 
-Helix (`~/.config/helix/languages.toml`):
+Helix, in `~/.config/helix/languages.toml`:
 
 ```toml
 [language-server.biggo]
@@ -809,7 +809,20 @@ indent = { tab-width = 2, unit = "  " }
 language-servers = ["biggo"]
 ```
 
-> Test status: the language server is tested automatically with real LSP messages (`cargo test -p biggo-lsp`),
-> and the VS Code grammar is tested with the same engine that VS Code uses (`vscode-textmate`).
-> The extension packages into a `.vsix` successfully, but it **has not been run in a real VS Code yet**.
-> The Neovim/Helix settings above are written from each editor's documentation and have not been run yet.
+and, for the messages of errors beside the text and the columns after each step of a pipeline, in
+`~/.config/helix/config.toml`:
+
+```toml
+[editor]
+end-of-line-diagnostics = "hint"
+
+[editor.inline-diagnostics]
+cursor-line = "warning"
+
+[editor.lsp]
+display-inlay-hints = true
+```
+
+The extension is tried in VS Code, and the settings above in Neovim and Helix, on every change of
+biggo: the CI opens a few programs in each editor and asks it for errors, definitions, hints and new
+names.

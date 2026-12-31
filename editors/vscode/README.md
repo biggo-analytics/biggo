@@ -27,25 +27,21 @@ always agree.
 
 ## Install
 
-The extension needs `biggo` itself. [Install a release](../../README.md#getting-started), or build
-it from the root of this repository and put it on your `PATH`:
+The extension needs `biggo` itself, on the `PATH`:
+[install a release](../../README.md#getting-started). Then take the file `biggo-vscode.vsix` from the
+[latest release](https://github.com/biggo-analytics/biggo/releases/latest):
 
 ```sh
-cargo build --release
-cp target/release/biggo ~/.local/bin/     # or anywhere on PATH
+code --install-extension biggo-vscode.vsix
 ```
 
-Then package and install the extension:
+Or pack it yourself, from this folder:
 
 ```sh
-cd editors/vscode
-npm install
-npx vsce package --allow-missing-repository --skip-license
+npm ci
+npm run package
 code --install-extension biggo-0.1.0.vsix
 ```
-
-To try it without installing, open this folder in VS Code and press `F5`: a second window
-opens with the extension loaded.
 
 ## Settings
 
@@ -62,33 +58,20 @@ standard input and output. The server wants the whole text of a file on every ch
 document sync). It sends diagnostics and answers requests for hover, completion, signature help,
 definition, references, highlights, rename, document symbols, inlay hints and formatting.
 
-Neovim 0.11 or later:
+The settings for [Neovim and Helix](../../docs/07-tools.md#other-editors) are in the documentation, and
+`editors/try.py` tries them in those editors.
 
-```lua
-vim.filetype.add({ extension = { bgo = "biggo" } })
-vim.lsp.config("biggo", {
-  cmd = { "biggo", "lsp" },
-  filetypes = { "biggo" },
-  root_markers = { ".git" },
-})
-vim.lsp.enable("biggo")
-```
+## Working on the extension
 
-Helix, in `~/.config/helix/languages.toml`:
+To try a change, open this folder in VS Code, run `npm ci` in it, and press `F5`: a second window opens
+with the extension loaded.
 
-```toml
-[language-server.biggo]
-command = "biggo"
-args = ["lsp"]
+`npm test` packs the extension, installs it in a VS Code of its own, opens the programs in `test/shop`,
+and asks for errors, hover, completion, definitions, new names, hints and formatting the way VS Code
+does. It needs `biggo` on the `PATH`, and downloads VS Code the first time. On a computer without a
+screen, start it with `xvfb-run -a npm test`.
 
-[[language]]
-name = "biggo"
-scope = "source.biggo"
-file-types = ["bgo"]
-comment-token = "//"
-indent = { tab-width = 2, unit = "  " }
-language-servers = ["biggo"]
-```
+`VSCODE_VERSION=1.82.0 npm test` tries the oldest version that the extension is for.
 
 ## Working on the grammar
 
@@ -99,7 +82,7 @@ compiler (`cargo test -p biggo-types`) fails if a built-in is missing from it.
 each token, so a change can be checked without opening an editor:
 
 ```sh
-npm install --no-save vscode-textmate vscode-oniguruma
+npm ci
 node test/tokens.js ../../testdata/sales.bgo         # every token and its scopes
 node test/tokens.js ../../testdata/sales.bgo plain   # the words that got no scope
 ```

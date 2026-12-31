@@ -93,9 +93,13 @@
     "vscode-languageclient": "^9.0.1"
   },
   "devDependencies": {
-    "@vscode/vsce": "^3.0.0"
+    "@vscode/test-electron": "^2.5.2",
+    "@vscode/vsce": "^3.0.0",
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.4.1"
   },
   "scripts": {
-    "package": "vsce package"
+    "package": "vsce package --skip-license",
+    "test": "node test/run.js"
   }
 }

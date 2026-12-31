@@ -1,0 +1,2 @@
+// With the tax of today.
+fn with_tax(amount: float, rate: float = 0.07) -> float { amount * (1 + rate) }

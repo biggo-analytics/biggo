@@ -1,7 +1,7 @@
 // Tokenizes a biggo file with the grammar of this extension, the way VS Code does, and
 // prints each token with its scopes. It is how the grammar is checked without an editor:
 //
-//   npm install --no-save vscode-textmate vscode-oniguruma
+//   npm ci
 //   node test/tokens.js ../../testdata/sales.bgo         # every token and its scopes
 //   node test/tokens.js ../../testdata/sales.bgo plain   # only the words left unscoped
 const fs = require("fs");

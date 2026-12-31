@@ -88,6 +88,12 @@ jobs:
         with:
           path: archives
           merge-multiple: true
+      - name: Pack the extension for VS Code
+        working-directory: editors/vscode
+        run: |
+          npm ci --ignore-scripts
+          npx vsce package --skip-license --no-git-tag-version --no-update-package-json \
+            --out "$GITHUB_WORKSPACE/archives/biggo-vscode.vsix" "${GITHUB_REF_NAME#v}"
       - name: Write the checksums
         run: cd archives && sha256sum biggo-* > SHA256SUMS
       - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2.4.0

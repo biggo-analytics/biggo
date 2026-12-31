@@ -116,8 +116,9 @@ jobs:
         with:
           command: check advisories
 
-  editor:
-    name: Editor grammar
+  # The extension runs in VS Code, and the settings of the documentation in the other editors.
+  editors:
+    name: Editors
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -125,3 +126,42 @@ jobs:
         run: |
           python3 editors/vscode/sync-builtins.py
           git diff --exit-code -- editors/vscode/syntaxes
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build biggo
+        run: |
+          cargo build --locked -p biggo-cli
+          echo "$PWD/target/debug" >> "$GITHUB_PATH"
+      - name: Pack the extension
+        working-directory: editors/vscode
+        run: |
+          npm ci --ignore-scripts
+          node test/tokens.js ../../testdata/sales.bgo plain
+          npm run package
+      - name: Try the extension in VS Code, the newest and the oldest that it is for
+        working-directory: editors/vscode
+        run: |
+          xvfb-run -a npm test
+          VSCODE_VERSION=1.82.0 xvfb-run -a npm test
+      - name: Try the settings for Neovim and Helix
+        if: ${{ !cancelled() }}
+        run: |
+          # Takes the archive at an address if it has this checksum, and unpacks it here.
+          take() {
+            curl -fsSL "$1" -o archive
+            echo "$2  archive" | sha256sum --check --quiet
+            tar -xf archive
+          }
+          mkdir "$RUNNER_TEMP/editors" && cd "$RUNNER_TEMP/editors"
+          neovim=https://github.com/neovim/neovim/releases/download
+          for release in \
+            v0.13.0:c5729f72f4e1928b5a986237f6b9e0751471724734389c3d6110dab857a805a0 \
+            v0.11.5:b2f91117be5b5ea39edd7297156dc2a4a8df4add6c95a90809a8df19e7ab6f52
+          do
+            take "$neovim/${release%:*}/nvim-linux-x86_64.tar.gz" "${release#*:}"
+            python3 "$GITHUB_WORKSPACE/editors/try.py" neovim nvim-linux-x86_64/bin/nvim
+            rm -r nvim-linux-x86_64
+          done
+          take https://github.com/helix-editor/helix/releases/download/25.07.1/helix-25.07.1-x86_64-linux.tar.xz \
+            3f08e63ecd388fff657ad39722f88bb03dcf326f1f2da2700d99e1dc40ab2e8b
+          python3 "$GITHUB_WORKSPACE/editors/try.py" helix helix-25.07.1-x86_64-linux/hx
